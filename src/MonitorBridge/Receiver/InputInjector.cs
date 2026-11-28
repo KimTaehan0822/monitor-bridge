@@ -42,8 +42,13 @@ internal sealed class InputInjector
     // 한/영, 한자, Pause and NumLock cannot be told apart (or typed at all) by scan code alone.
     static readonly HashSet<ushort> VkOnly = new() { 0x15, 0x19, 0x13, 0x90 };
 
+    /// <summary>The game PC's hook flags right Shift as extended, but E0 36 is no key on Windows: send it plain.</summary>
+    internal static (ushort Scan, bool Extended) Normalize(ushort scan, bool extended) =>
+        scan == 0x36 ? (scan, false) : (scan, extended);
+
     public void Key(ushort scan, bool extended, bool down, ushort vk = 0)
     {
+        (scan, extended) = Normalize(scan, extended);
         lock (_gate) { if (down) _keys.Add((scan, extended, vk)); else _keys.Remove((scan, extended, vk)); }
         bool byVk = vk != 0 && (scan == 0 || VkOnly.Contains(vk));
         uint flags = (byVk ? 0 : Win32.KEYEVENTF_SCANCODE) | (extended ? Win32.KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : Win32.KEYEVENTF_KEYUP);
