@@ -87,6 +87,14 @@ Once the gaming PC's mouse moves onto the streaming PC's screens, you can unplug
 - While you drag on the streaming PC (a mouse button held), the cursor also follows the streaming PC's Windows display arrangement, so you can drag a window straight between streaming monitors. Releasing the button goes back to the desk layout.
 - While not connected, the program doesn't touch any key or mouse input, hotkeys included. Other programs using the same keys keep working.
 
+### Using the hotkeys from a Stream Deck
+
+Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck **Hotkey** action.
+
+- **When assigning the key**: while Monitor Bridge runs it intercepts this key, so the Stream Deck hotkey box doesn't register it.
+- To assign it, **exit** Monitor Bridge from the streaming PC's tray for a moment, then type the key with a keyboard plugged into the streaming PC or the On-Screen Keyboard (search "On-Screen Keyboard" in the Start menu). Start Monitor Bridge again afterwards.
+- If you change a hotkey in the gaming PC's settings, change the Stream Deck key too.
+
 ## Moving files
 
 1. Copy files or folders (Ctrl+C) on the sending PC. **Copying alone sends nothing.** It only tells the other PC what you copied.
