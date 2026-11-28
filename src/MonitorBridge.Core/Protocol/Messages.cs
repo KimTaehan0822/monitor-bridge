@@ -34,5 +34,9 @@ public sealed record FileRequest(Guid Id) : Message;
 public sealed record Hello(string Build) : Message;
 /// <summary>This PC's file send speed limit (MB/s, 0 = none). Its own type so older builds simply ignore it.</summary>
 public sealed record PeerSpeed(int MBps) : Message;
+/// <summary>Game PC → stream PC on connect: its lock and quick-switch keys, so the stream PC can spot them too.</summary>
+public sealed record HotkeyConfig(string Lock, string Quick) : Message;
+/// <summary>Stream PC → game PC: the lock (Quick = false) or quick-switch key was pressed there, e.g. by a Stream Deck.</summary>
+public sealed record HotkeyRequest(bool Quick) : Message;
 /// <summary>A message type from a newer build. Decoded as this and ignored, so the link stays up.</summary>
 public sealed record UnknownMessage(byte Type) : Message;

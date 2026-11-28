@@ -23,6 +23,7 @@ internal sealed class ReceiverService : IDisposable
     readonly AuthLimiter _limiter = new(5, TimeSpan.FromMinutes(3)); // enhanced security mode only
     volatile bool _modeWarned; // the mode mismatch notice is shown once until a connection succeeds
     Host.LowLevelHooks? _localMouse;
+    readonly HotkeyRelay _relay = new();
 
     public event Action<bool>? ConnectedChanged;
     public event Action<Message>? MessageReceived;
@@ -46,13 +47,20 @@ internal sealed class ReceiverService : IDisposable
     }
 
     /// <summary>
-    /// This PC's own mouse moved (the hook skips input we inject for the game PC): show the cursor again,
-    /// so the stream PC stays usable even when the link misbehaves. Watch only, never swallow.
+    /// Input made on this PC (the hook skips what we inject for the game PC). Its own mouse shows the cursor again,
+    /// so the stream PC stays usable even when the link misbehaves. The game PC's lock and quick-switch keys pressed
+    /// here (a Stream Deck, this keyboard) go to the game PC and are swallowed; everything else passes.
     /// </summary>
-    static bool OnLocalInput(Host.HookEvent e)
+    bool OnLocalInput(Host.HookEvent e)
     {
+        if (e is Host.HookKey k)
+        {
+            if (_relay.OnKey(k.Vk, k.Down) is not { } req || _conn is not { } conn) return false;
+            ThreadPool.QueueUserWorkItem(_ => { try { conn.Send(req); } catch (Exception ex) { Log.Error(ex); } });
+            return true;
+        }
         // Restore reloads the cursor scheme, too slow for a hook callback: do it off the hook thread.
-        if (e is not Host.HookKey && CursorHider.IsHidden) ThreadPool.QueueUserWorkItem(_ => CursorHider.Restore());
+        if (CursorHider.IsHidden) ThreadPool.QueueUserWorkItem(_ => CursorHider.Restore());
         return false;
     }
 
@@ -161,6 +169,7 @@ internal sealed class ReceiverService : IDisposable
             case MouseWheel w: _injector.Wheel(w.Horizontal, w.Delta); break;
             case Key k: _injector.Key(k.ScanCode, k.Extended, k.Down, k.Vk); break;
             case ReleaseAll: _injector.ReleaseAll(); break;
+            case HotkeyConfig hc: _relay.Configure(hc); break;
             default: MessageReceived?.Invoke(m); break;
         }
     }

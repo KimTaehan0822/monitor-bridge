@@ -89,6 +89,7 @@ internal sealed class HostService : IDisposable
                 var conn = new PeerConnection(ch);
                 conn.Received += OnReceived;
                 _conn = conn;
+                try { conn.Send(new HotkeyConfig(_cfg.LockHotkey, _cfg.QuickSwitchHotkey)); } catch (Exception e) { Log.Error(e); }
                 _hooks.Invoke(() =>
                 {
                     // Nothing was tracked while disconnected; start from the real cursor and clean hotkey state.
@@ -147,6 +148,7 @@ internal sealed class HostService : IDisposable
             _remoteMonitors = list.Monitors;
             ApplyLayout();
         }
+        else if (m is HotkeyRequest hr) _hooks.Invoke(() => OnHotkeyRequest(hr.Quick));
         else MessageReceived?.Invoke(m);
     }
 
@@ -186,6 +188,31 @@ internal sealed class HostService : IDisposable
 
     // ---- hook thread ----
 
+    /// <summary>Game PC: unhook entirely (games). Stream PC: keep routing but stop at its monitor edges.</summary>
+    void PressLock()
+    {
+        if (!_router.IsRemote) { Lock(); return; }
+        // Unlocking on the stream PC ends the whole lock: coming back no longer relocks the game PC.
+        if (!_router.ToggleRemoteLock()) _relockOnReturn = false;
+        Execute(RouterResult.Swallow);
+    }
+
+    void PressQuick()
+    {
+        // The lock follows the cursor: leaving a stream-PC lock arrives locked on the game PC.
+        if (_router.RemoteLocked) _relockOnReturn = true;
+        QuickSwitch();
+    }
+
+    /// <summary>The stream PC saw our lock or quick-switch key (its Stream Deck or keyboard): act as if pressed here.</summary>
+    void OnHotkeyRequest(bool quick)
+    {
+        if (!_routing || _keysSuspended) return;
+        if (_locked) OnLockedHotkey(quick ? LowLevelHooks.QuickHotkeyId : LowLevelHooks.LockHotkeyId);
+        else if (quick) PressQuick();
+        else PressLock();
+    }
+
     bool Handle(HookEvent e)
     {
         if (!_routing) return false;
@@ -195,25 +222,8 @@ internal sealed class HostService : IDisposable
                 // While a hotkey box is capturing, our own hotkeys must reach it instead of firing.
                 bool lockHit = !_keysSuspended && _lock?.OnKey(k.Vk, k.Down) == true;
                 bool quickHit = !_keysSuspended && _quick?.OnKey(k.Vk, k.Down) == true;
-                // Game PC: unhook entirely (games). Stream PC: keep routing but stop at its monitor edges.
-                if (lockHit)
-                {
-                    if (!_router.IsRemote) Lock();
-                    else
-                    {
-                        // Unlocking on the stream PC ends the whole lock: coming back no longer relocks the game PC.
-                        if (!_router.ToggleRemoteLock()) _relockOnReturn = false;
-                        Execute(RouterResult.Swallow);
-                    }
-                    return true;
-                }
-                if (quickHit)
-                {
-                    // The lock follows the cursor: leaving a stream-PC lock arrives locked on the game PC.
-                    if (_router.RemoteLocked) _relockOnReturn = true;
-                    QuickSwitch();
-                    return true;
-                }
+                if (lockHit) { PressLock(); return true; }
+                if (quickHit) { PressQuick(); return true; }
                 return Execute(_router.OnKey(k.Scan, k.Extended, k.Down, (ushort)k.Vk));
             case HookMouseMove mv:
                 if (!_router.IsRemote) return Execute(_router.OnMouseMove(mv.X, mv.Y));
