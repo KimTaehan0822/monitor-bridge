@@ -7,6 +7,9 @@ namespace MonitorBridge.Receiver;
 /// <summary>Injects input with SendInput and remembers what is held so it can all be released.</summary>
 internal sealed class InputInjector
 {
+    /// <summary>Marks every input we inject, so our hooks skip it but still see input other programs (Stream Deck) inject.</summary>
+    public static readonly IntPtr Tag = 0x4D425247; // "MBRG"
+
     readonly HashSet<(ushort, bool, ushort)> _keys = new();
     readonly HashSet<MouseButtonKind> _buttons = new();
     readonly object _gate = new();
@@ -52,7 +55,7 @@ internal sealed class InputInjector
         lock (_gate) { if (down) _keys.Add((scan, extended, vk)); else _keys.Remove((scan, extended, vk)); }
         bool byVk = vk != 0 && (scan == 0 || VkOnly.Contains(vk));
         uint flags = (byVk ? 0 : Win32.KEYEVENTF_SCANCODE) | (extended ? Win32.KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : Win32.KEYEVENTF_KEYUP);
-        var input = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wVk = byVk ? vk : (ushort)0, wScan = scan, dwFlags = flags } } };
+        var input = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, u = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wVk = byVk ? vk : (ushort)0, wScan = scan, dwFlags = flags, dwExtraInfo = Tag } } };
         Win32.SendInput(1, new[] { input }, Marshal.SizeOf<Win32.INPUT>());
     }
 
@@ -67,7 +70,7 @@ internal sealed class InputInjector
 
     static void Mouse(int dx, int dy, uint data, uint flags)
     {
-        var input = new Win32.INPUT { type = Win32.INPUT_MOUSE, u = new Win32.InputUnion { mi = new Win32.MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags } } };
+        var input = new Win32.INPUT { type = Win32.INPUT_MOUSE, u = new Win32.InputUnion { mi = new Win32.MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags, dwExtraInfo = Tag } } };
         Win32.SendInput(1, new[] { input }, Marshal.SizeOf<Win32.INPUT>());
     }
 }

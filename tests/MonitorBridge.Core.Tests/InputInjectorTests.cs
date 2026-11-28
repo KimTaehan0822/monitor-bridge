@@ -18,4 +18,13 @@ public class InputInjectorTests
     [InlineData(0x36, false)] // right Shift, already plain
     public void OtherKeys_Unchanged(int scan, bool ext) =>
         Assert.Equal(((ushort)scan, ext), InputInjector.Normalize((ushort)scan, ext));
+
+    [Fact]
+    public void KeyHook_SkipsOnlyOurOwnInjectedKeys()
+    {
+        const uint injected = 0x10;
+        Assert.True(Host.LowLevelHooks.ShouldHandleKey(0, IntPtr.Zero));                    // a real key press
+        Assert.True(Host.LowLevelHooks.ShouldHandleKey(injected, IntPtr.Zero));             // Stream Deck, macro tools
+        Assert.False(Host.LowLevelHooks.ShouldHandleKey(injected, InputInjector.Tag));      // our own key-ups
+    }
 }

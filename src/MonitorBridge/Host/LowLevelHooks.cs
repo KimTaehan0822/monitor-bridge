@@ -159,13 +159,20 @@ internal sealed class LowLevelHooks : IDisposable
         return Win32.CallNextHookEx(_mouseHook, code, wParam, lParam);
     }
 
+    /// <summary>
+    /// Keys we injected ourselves are skipped; keys other programs inject (a Stream Deck pressing the quick-switch
+    /// key, macro tools) count as typed.
+    /// </summary>
+    internal static bool ShouldHandleKey(uint flags, IntPtr extraInfo) =>
+        (flags & Win32.LLKHF_INJECTED) == 0 || extraInfo != Receiver.InputInjector.Tag;
+
     IntPtr KeyProc(int code, IntPtr wParam, IntPtr lParam)
     {
         Volatile.Write(ref _lastCallbackTick, Environment.TickCount);
         if (code >= 0)
         {
             var s = Marshal.PtrToStructure<Win32.KBDLLHOOKSTRUCT>(lParam);
-            if ((s.flags & Win32.LLKHF_INJECTED) == 0)
+            if (ShouldHandleKey(s.flags, s.dwExtraInfo))
             {
                 int m = (int)wParam;
                 bool down = m is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN;
