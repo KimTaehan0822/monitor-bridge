@@ -19,13 +19,14 @@ public class AppConfigTests : IDisposable
         Assert.Equal(500, c.FileSizeLimitMB);
         Assert.Equal(30, c.FileSpeedLimitMBps);
         Assert.Equal(Role.Host, c.Role);
+        Assert.False(c.StreamDeckPlugin);
     }
 
     [Fact]
     public void SaveLoad_RoundTrip()
     {
         var p = PathOf("sub/config.json");
-        var c = new AppConfig { Role = Role.Receiver, Password = "pw", ReceiverAddress = "192.168.0.5", AutoStart = true, FileSpeedLimitMBps = 0 };
+        var c = new AppConfig { Role = Role.Receiver, Password = "pw", ReceiverAddress = "192.168.0.5", AutoStart = true, FileSpeedLimitMBps = 0, StreamDeckPlugin = true };
         c.Placements.Add(new Placement("game/X", 10, -20));
         c.Save(p);
         var back = AppConfig.Load(p);
@@ -33,6 +34,7 @@ public class AppConfigTests : IDisposable
         Assert.Equal("pw", back.Password);
         Assert.Equal("192.168.0.5", back.ReceiverAddress);
         Assert.True(back.AutoStart);
+        Assert.True(back.StreamDeckPlugin);
         Assert.Equal(0, back.FileSpeedLimitMBps); // 0 = no limit, kept as chosen
         Assert.Equal(new Placement("game/X", 10, -20), Assert.Single(back.Placements));
     }

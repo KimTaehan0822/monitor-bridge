@@ -22,6 +22,8 @@ public sealed class AppConfig
     public List<Placement> Placements { get; set; } = new();
     /// <summary>Stream PC: hide its cursor while the game PC's cursor is elsewhere, so it stays out of captures.</summary>
     public bool HideReceiverCursor { get; set; } = true;
+    /// <summary>The Stream Deck plugin is installed into the Stream Deck app on this PC.</summary>
+    public bool StreamDeckPlugin { get; set; }
     /// <summary>Password sealed on disk, 8+ characters, lockout after wrong tries. Both PCs must match.</summary>
     public bool EnhancedSecurity { get; set; }
     public const int EnhancedMinPassword = 8;

@@ -40,6 +40,7 @@ internal sealed class TrayContext : ApplicationContext
         _cfg = cfg;
         _pipe.Pressed += q => { if (_host is { } h) h.PressFromStreamDeck(q); else _receiver?.PressFromStreamDeck(q); };
         _pipe.Start();
+        if (cfg.StreamDeckPlugin) UpdateStreamDeck(); // a new Monitor Bridge brings a new plugin
         _icon.Icon = _disconnected;
         _icon.Text = "Monitor Bridge";
         _icon.ContextMenuStrip = new ContextMenuStrip();
@@ -256,6 +257,29 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
+    StreamDeckInstaller StreamDeck() => new(StreamDeckInstaller.DefaultPluginsRoot, StreamDeckInstaller.Embedded);
+
+    void UpdateStreamDeck() => Task.Run(() =>
+    {
+        try { if (StreamDeck().EnsureCurrent()) StreamDeckInstaller.RestartStreamDeck(); }
+        catch (Exception e) { Log.Error(e); Notify("스트림덱 플러그인을 설치하지 못했어요: " + e.Message); }
+    });
+
+    /// <summary>The settings checkbox changed: install or remove the plugin, then let the Stream Deck app reload.</summary>
+    void SetStreamDeck(bool on) => Task.Run(() =>
+    {
+        try
+        {
+            if (on) StreamDeck().Install(); else StreamDeck().Uninstall();
+            StreamDeckInstaller.RestartStreamDeck();
+        }
+        catch (Exception e)
+        {
+            Log.Error(e);
+            Notify((on ? "스트림덱 플러그인을 설치하지 못했어요: " : "스트림덱 플러그인을 지우지 못했어요: ") + e.Message);
+        }
+    });
+
     void Notify(string text) => OnUi(() => { _clickPath = null; _clickRestart = false; _icon.ShowBalloonTip(5000, "Monitor Bridge", text, ToolTipIcon.Info); });
 
     void OnUi(Action a) => _ui.Post(_ => a(), null);
@@ -281,6 +305,7 @@ internal sealed class TrayContext : ApplicationContext
                 next.AutoStart = AutoStart.IsEnabled();
                 Notify("자동 실행 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
             }
+            if (next.StreamDeckPlugin != _cfg.StreamDeckPlugin) SetStreamDeck(next.StreamDeckPlugin);
             if (_clipboard is not null && SameConnection(_cfg, next))
             {
                 // Nothing the link depends on changed: apply in place and keep the connection.
@@ -289,6 +314,7 @@ internal sealed class TrayContext : ApplicationContext
                 _cfg.FileSpeedLimitMBps = next.FileSpeedLimitMBps;
                 _cfg.AutoStart = next.AutoStart;
                 _cfg.HideReceiverCursor = next.HideReceiverCursor;
+                _cfg.StreamDeckPlugin = next.StreamDeckPlugin;
                 if (!next.HideReceiverCursor) CursorHider.Restore(); // turned off while hidden: show it now
                 if (_host is not null) _host.ApplyLayout(next.Placements);
                 else _cfg.Placements = next.Placements;

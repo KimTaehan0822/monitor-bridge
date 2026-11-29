@@ -31,4 +31,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="MonitorBridge.Core.Tests" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- Built by streamdeck/: npm run pack. -->
+    <EmbeddedResource Include="StreamDeck\monitor-bridge.streamDeckPlugin" LogicalName="StreamDeckPlugin" />
+  </ItemGroup>
 </Project>
