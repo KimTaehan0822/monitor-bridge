@@ -7,6 +7,7 @@ using MonitorBridge.Core.Net;
 using MonitorBridge.Core.Protocol;
 using Message = MonitorBridge.Core.Protocol.Message;
 using MonitorBridge.Core.Routing;
+using MonitorBridge.Core.StreamDeck;
 using MonitorBridge.Native;
 using MonitorBridge.Receiver;
 using MonitorBridge.Shared;
@@ -34,8 +35,11 @@ internal sealed class HostService : IDisposable
     bool _routing, _remoteLockShown;
     bool _keysSuspended; // hook thread only: a hotkey box in the settings window is waiting for a key
     bool _relockOnReturn; // hook thread only: left a game-PC lock with quick switch; lock again once back here
+    BridgeState? _lastState; // hook thread only: what the Stream Deck and the stream PC were last told
 
     public event Action<HostStatus>? StatusChanged;
+    /// <summary>Lock or active PC changed, for the Stream Deck buttons (raised on the hook thread).</summary>
+    public event Action<BridgeState>? BridgeStateChanged;
     /// <summary>Show a ripple at this host OS point (raised on the hook thread).</summary>
     public event Action<int, int>? Ripple;
     public event Action<Message>? MessageReceived;
@@ -98,6 +102,8 @@ internal sealed class HostService : IDisposable
                     Win32.GetCursorPos(out var p);
                     _router.Resync(p.X, p.Y);
                     _routing = true;
+                    _lastState = null; // a new stream PC has not been told anything yet
+                    PublishState();
                 });
                 authWarned = modeWarned = false;
                 Log.Info($"connected to {_cfg.ReceiverAddress}:{_cfg.Port}");
@@ -213,6 +219,20 @@ internal sealed class HostService : IDisposable
         else PressLock();
     }
 
+    /// <summary>A Stream Deck button on this PC: same as the stream PC relaying our hotkey.</summary>
+    public void PressFromStreamDeck(bool quick) => _hooks.Invoke(() => OnHotkeyRequest(quick));
+
+    /// <summary>Hook thread: tell the Stream Deck and the stream PC when the lock or the active PC changed.</summary>
+    void PublishState()
+    {
+        var conn = _conn;
+        var s = new BridgeState(conn is not null, _locked || _router.RemoteLocked, _router.IsRemote);
+        if (s == _lastState) return;
+        _lastState = s;
+        BridgeStateChanged?.Invoke(s);
+        conn?.Send(new PeerState(s.Locked, s.Remote));
+    }
+
     bool Handle(HookEvent e)
     {
         if (!_routing) return false;
@@ -268,6 +288,7 @@ internal sealed class HostService : IDisposable
             _relockOnReturn = false;
             Lock();
         }
+        PublishState();
         return r.Block;
     }
 
@@ -297,6 +318,7 @@ internal sealed class HostService : IDisposable
             _notify("가둔 동안 빠른 전환 키를 쓸 수 없어요. 다른 프로그램이 같은 키를 쓰고 있을 수 있어요.");
         _locked = true;
         StatusChanged?.Invoke(HostStatus.Locked);
+        PublishState();
     }
 
     /// <summary>Hook thread: a system hotkey fired while the game PC is locked.</summary>
@@ -337,6 +359,7 @@ internal sealed class HostService : IDisposable
         _hooks.Install();
         _locked = false;
         StatusChanged?.Invoke(_conn is null ? HostStatus.Disconnected : HostStatus.Connected);
+        PublishState();
     }
 
     /// <summary>

@@ -5,6 +5,7 @@ using Microsoft.Win32;
 using MonitorBridge.Core.Config;
 using MonitorBridge.Core.Net;
 using MonitorBridge.Core.Protocol;
+using MonitorBridge.Core.StreamDeck;
 using Message = MonitorBridge.Core.Protocol.Message;
 using MonitorBridge.Shared;
 
@@ -27,6 +28,8 @@ internal sealed class ReceiverService : IDisposable
 
     public event Action<bool>? ConnectedChanged;
     public event Action<Message>? MessageReceived;
+    /// <summary>What the Stream Deck buttons should show; raised on network threads.</summary>
+    public event Action<BridgeState>? BridgeStateChanged;
     public PeerConnection? Connection => _conn;
 
     public ReceiverService(AppConfig cfg, Action<string> notify)
@@ -62,6 +65,12 @@ internal sealed class ReceiverService : IDisposable
         // Restore reloads the cursor scheme, too slow for a hook callback: do it off the hook thread.
         if (CursorHider.IsHidden) ThreadPool.QueueUserWorkItem(_ => CursorHider.Restore());
         return false;
+    }
+
+    /// <summary>A Stream Deck button on this PC: the game PC acts as if its hotkey was pressed.</summary>
+    public void PressFromStreamDeck(bool quick)
+    {
+        try { _conn?.Send(new HotkeyRequest(quick)); } catch (Exception e) { Log.Error(e); }
     }
 
     void HideCursor()
@@ -141,6 +150,7 @@ internal sealed class ReceiverService : IDisposable
         HideCursor(); // the game PC holds the cursor until it sends CursorEnter
         Log.Info($"host connected from {tcp.Client.RemoteEndPoint}");
         ConnectedChanged?.Invoke(true);
+        BridgeStateChanged?.Invoke(new BridgeState(true, false, false)); // an older game PC never sends PeerState
         conn.Send(new MonitorList(MonitorEnumerator.GetMonitors().ToArray()));
         try { await conn.RunAsync(mine.Token); }
         catch (Exception e) { Log.Error(e); }
@@ -154,6 +164,7 @@ internal sealed class ReceiverService : IDisposable
                 CursorHider.Restore();
                 Log.Info("host disconnected");
                 ConnectedChanged?.Invoke(false);
+                BridgeStateChanged?.Invoke(BridgeState.Offline);
             }
         }
     }
@@ -170,6 +181,7 @@ internal sealed class ReceiverService : IDisposable
             case Key k: _injector.Key(k.ScanCode, k.Extended, k.Down, k.Vk); break;
             case ReleaseAll: _injector.ReleaseAll(); break;
             case HotkeyConfig hc: _relay.Configure(hc); break;
+            case PeerState ps: BridgeStateChanged?.Invoke(new BridgeState(true, ps.Locked, ps.Remote)); break;
             default: MessageReceived?.Invoke(m); break;
         }
     }

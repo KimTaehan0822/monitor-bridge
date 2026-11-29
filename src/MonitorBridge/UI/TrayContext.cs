@@ -20,6 +20,8 @@ internal sealed class TrayContext : ApplicationContext
     ReceiverService? _receiver;
     SettingsForm? _settings;
     ClipboardSync? _clipboard;
+    // One for the app's lifetime, so the Stream Deck plugin stays connected when settings restart the services.
+    readonly StreamDeckPipe _pipe = new(StreamDeckPipe.DefaultName);
     readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
     string _statusText = "Monitor Bridge";
     Core.Net.PeerConnection? _lastConn;
@@ -36,6 +38,8 @@ internal sealed class TrayContext : ApplicationContext
     public TrayContext(AppConfig cfg)
     {
         _cfg = cfg;
+        _pipe.Pressed += q => { if (_host is { } h) h.PressFromStreamDeck(q); else _receiver?.PressFromStreamDeck(q); };
+        _pipe.Start();
         _icon.Icon = _disconnected;
         _icon.Text = "Monitor Bridge";
         _icon.ContextMenuStrip = new ContextMenuStrip();
@@ -122,6 +126,7 @@ internal sealed class TrayContext : ApplicationContext
             {
                 _host = new HostService(_cfg, Notify);
                 _host.StatusChanged += s => OnUi(() => SetStatus(s));
+                _host.BridgeStateChanged += _pipe.Publish;
                 _host.MessageReceived += _clipboard.OnMessage;
                 _host.Ripple += (x, y) => OnUi(() => RippleWindow.Play(x, y));
                 _host.Start();
@@ -130,6 +135,7 @@ internal sealed class TrayContext : ApplicationContext
             {
                 _receiver = new ReceiverService(_cfg, Notify);
                 _receiver.ConnectedChanged += c => OnUi(() => SetStatus(c ? HostStatus.Connected : HostStatus.Disconnected));
+                _receiver.BridgeStateChanged += _pipe.Publish;
                 _receiver.MessageReceived += _clipboard.OnMessage;
                 // The game PC already moved the cursor here with CursorEnter.
                 _receiver.MessageReceived += m => { if (m is Core.Protocol.Highlight) OnUi(() => { Native.Win32.GetCursorPos(out var p); RippleWindow.Play(p.X, p.Y); }); };
@@ -163,6 +169,7 @@ internal sealed class TrayContext : ApplicationContext
         _clipboard = null;
         _host = null;
         _receiver = null;
+        _pipe.Publish(Core.StreamDeck.BridgeState.Offline);
     }
 
     void SetStatus(HostStatus s)
@@ -328,6 +335,7 @@ internal sealed class TrayContext : ApplicationContext
         _tick.Stop();
         _pasteChannel?.Dispose();
         StopServices();
+        _pipe.Dispose();
         CursorHider.Restore();
         _icon.Visible = false;
         ExitThread();
