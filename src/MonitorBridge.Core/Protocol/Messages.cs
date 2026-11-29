@@ -38,5 +38,7 @@ public sealed record PeerSpeed(int MBps) : Message;
 public sealed record HotkeyConfig(string Lock, string Quick) : Message;
 /// <summary>Stream PC → game PC: the lock (Quick = false) or quick-switch key was pressed there, e.g. by a Stream Deck.</summary>
 public sealed record HotkeyRequest(bool Quick) : Message;
+/// <summary>Game PC -> stream PC: whether the cursor is locked on either PC and whether it is on the stream PC (Stream Deck buttons).</summary>
+public sealed record PeerState(bool Locked, bool Remote) : Message;
 /// <summary>A message type from a newer build. Decoded as this and ignored, so the link stays up.</summary>
 public sealed record UnknownMessage(byte Type) : Message;
