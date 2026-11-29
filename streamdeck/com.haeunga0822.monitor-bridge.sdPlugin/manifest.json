@@ -1,0 +1,61 @@
+{
+	"$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+	"SDKVersion": 2,
+	"UUID": "com.haeunga0822.monitor-bridge",
+	"Name": "Monitor Bridge",
+	"Version": "0.4.3.0",
+	"Author": "김탄2",
+	"Icon": "imgs/plugin",
+	"Category": "Monitor Bridge",
+	"CategoryIcon": "imgs/category",
+	"Description": "Monitor Bridge의 가두기와 빠른 전환을 버튼으로 누르고, 가두기 상태와 마우스가 있는 PC를 버튼에 보여 줍니다.",
+	"URL": "https://github.com/KimTaehan0822/monitor-bridge",
+	"CodePath": "bin/plugin.js",
+	"Nodejs": {
+		"Version": "20"
+	},
+	"OS": [
+		{
+			"Platform": "windows",
+			"MinimumVersion": "10"
+		}
+	],
+	"Software": {
+		"MinimumVersion": "7.3"
+	},
+	"Actions": [
+		{
+			"Name": "가두기",
+			"UUID": "com.haeunga0822.monitor-bridge.lock",
+			"Icon": "imgs/action-lock",
+			"Tooltip": "마우스 가두기를 켜거나 끕니다",
+			"Controllers": [
+				"Keypad"
+			],
+			"DisableAutomaticStates": true,
+			"UserTitleEnabled": false,
+			"States": [
+				{
+					"Image": "imgs/offline-lock"
+				}
+			]
+		},
+		{
+			"Name": "빠른 전환",
+			"UUID": "com.haeunga0822.monitor-bridge.quick",
+			"Icon": "imgs/action-quick",
+			"Tooltip": "마우스를 다른 PC로 바로 옮깁니다",
+			"Controllers": [
+				"Keypad"
+			],
+			"DisableAutomaticStates": true,
+			"UserTitleEnabled": false,
+			"States": [
+				{
+					"Image": "imgs/offline-quick",
+					"TitleAlignment": "bottom"
+				}
+			]
+		}
+	]
+}

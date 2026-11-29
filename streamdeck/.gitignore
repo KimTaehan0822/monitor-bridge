@@ -1,0 +1,5 @@
+node_modules
+dist
+com.haeunga0822.monitor-bridge.sdPlugin/bin
+com.haeunga0822.monitor-bridge.sdPlugin/logs
+release
