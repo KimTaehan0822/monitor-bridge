@@ -107,7 +107,7 @@ internal sealed class SettingsForm : Form
         bool streamDeck = new Shared.StreamDeckInstaller(Shared.StreamDeckInstaller.DefaultPluginsRoot, Shared.StreamDeckInstaller.Embedded).StreamDeckPresent;
         _streamDeck.Checked = cfg.StreamDeckPlugin;
         _streamDeck.Enabled = streamDeck || cfg.StreamDeckPlugin; // still allows turning it off
-        _streamDeckHint.Text = streamDeck ? "스트림덱 앱에서 ‘Monitor Bridge’ 버튼을 끌어다 놓으면 돼요." : "스트림덱 앱이 없어요";
+        _streamDeckHint.Text = streamDeck ? "켜거나 끄고 저장하면 스트림덱 앱이 잠깐 꺼졌다가 다시 켜져요.\n스트림덱 앱에서 ‘Monitor Bridge’ 버튼을 끌어다 놓으면 돼요." : "스트림덱 앱이 없어요";
 
         var grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
