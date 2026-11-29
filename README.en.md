@@ -93,8 +93,10 @@ On the PC your Stream Deck is connected to (usually the streaming PC), turn on *
 
 - **The Stream Deck app restarts**: when you turn it on or off and save, the Stream Deck app closes for a moment and starts again so the plugin can change. Finish any edits in the Stream Deck app first.
 - In the Stream Deck app's action list, drag **가두기** (lock) and **빠른 전환** (quick switch) from the **Monitor Bridge** category onto keys. Pressing them works exactly like pressing the hotkeys on the gaming PC.
-- The **lock** key shows an orange padlock while the cursor is locked (on either PC).
-- The **quick switch** key shows the PC the mouse is on: "게임컴" (gaming PC) or "송출컴" (streaming PC).
+- The **lock** key has two states: "풀림" (unlocked) and "가둠" (locked, orange padlock). Locking on either PC shows "가둠".
+- The **quick switch** key has two states for the PC the mouse is on: "게임컴" (gaming PC) and "송출컴" (streaming PC). While the cursor is locked, an orange padlock appears at the bottom right of its image.
+- **Changing each state's image and name**: select the key in the Stream Deck app and states 1 and 2 appear in the settings below. You can set an image and title for each state.
+- **Note**: if you set your own image for a state, that key no longer shows the quick switch key's padlock or the grey picture while disconnected. Stream Deck does not let plugins draw over an image the user chose. Going back to the original image brings them back.
 - Both keys turn grey while Monitor Bridge is not running or the two PCs are not connected.
 - Changing the hotkeys on the gaming PC needs no change on the Stream Deck.
 - Turning it off and saving removes only this plugin. Other plugins and Stream Deck settings stay as they are.

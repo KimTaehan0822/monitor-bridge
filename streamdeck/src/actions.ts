@@ -21,8 +21,8 @@ export class BridgeAction extends SingletonAction<JsonObject> {
 	override onWillAppear(ev: WillAppearEvent<JsonObject>): void {
 		const v = viewFor(this.kind, this.state())
 		if (!ev.action.isKey()) return
+		ev.action.setState(v.state).catch(fail)
 		ev.action.setImage(v.image).catch(fail)
-		ev.action.setTitle(v.title).catch(fail)
 	}
 
 	/** Redraw every visible button of this kind. */
@@ -30,8 +30,8 @@ export class BridgeAction extends SingletonAction<JsonObject> {
 		const v = viewFor(this.kind, s)
 		for (const a of this.actions) {
 			if (!a.isKey()) continue
+			a.setState(v.state).catch(fail)
 			a.setImage(v.image).catch(fail)
-			a.setTitle(v.title).catch(fail)
 		}
 	}
 }

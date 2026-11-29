@@ -12,9 +12,15 @@ export function parseState(line: string): State | null {
 	}
 }
 
-/** Image and title for a button; grey with no title while Monitor Bridge or the link is down. */
-export function viewFor(kind: Kind, s: State | null): { image: string; title: string } {
-	if (!s || !s.connected) return { image: `imgs/offline-${kind}.svg`, title: '' }
-	if (kind === 'lock') return { image: s.locked ? 'imgs/lock-on.svg' : 'imgs/lock-off.svg', title: '' }
-	return s.active === 'stream' ? { image: 'imgs/stream.svg', title: '송출컴' } : { image: 'imgs/game.svg', title: '게임컴' }
+/**
+ * Which manifest state a key shows (lock: 0 off, 1 locked; quick: 0 gaming PC, 1 streaming PC). Each state's image
+ * and title come from the manifest or what the user set in the Stream Deck app. `image` overrides the state's image:
+ * grey while Monitor Bridge or the link is down, and a padlock badge on the quick key while locked (keys have only
+ * two states). Stream Deck ignores it where the user set their own image; undefined puts the state's image back.
+ */
+export function viewFor(kind: Kind, s: State | null): { state: 0 | 1; image?: string } {
+	if (!s || !s.connected) return { state: 0, image: `imgs/offline-${kind}.svg` }
+	if (kind === 'lock') return { state: s.locked ? 1 : 0 }
+	const state = s.active === 'stream' ? 1 : 0
+	return s.locked ? { state, image: `imgs/${s.active}-locked.svg` } : { state }
 }

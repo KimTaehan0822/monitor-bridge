@@ -33,10 +33,18 @@
 				"Keypad"
 			],
 			"DisableAutomaticStates": true,
-			"UserTitleEnabled": false,
 			"States": [
 				{
-					"Image": "imgs/offline-lock"
+					"Name": "풀림",
+					"Image": "imgs/lock-off",
+					"Title": "풀림",
+					"TitleAlignment": "bottom"
+				},
+				{
+					"Name": "가둠",
+					"Image": "imgs/lock-on",
+					"Title": "가둠",
+					"TitleAlignment": "bottom"
 				}
 			]
 		},
@@ -49,10 +57,17 @@
 				"Keypad"
 			],
 			"DisableAutomaticStates": true,
-			"UserTitleEnabled": false,
 			"States": [
 				{
-					"Image": "imgs/offline-quick",
+					"Name": "게임컴",
+					"Image": "imgs/game",
+					"Title": "게임컴",
+					"TitleAlignment": "bottom"
+				},
+				{
+					"Name": "송출컴",
+					"Image": "imgs/stream",
+					"Title": "송출컴",
 					"TitleAlignment": "bottom"
 				}
 			]

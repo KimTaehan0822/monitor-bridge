@@ -4,19 +4,25 @@ import { parseState, viewFor } from '../dist/view.js'
 
 const on = (locked, active) => ({ connected: true, locked, active })
 
-test('lock button shows the padlock when locked', () => {
-	assert.deepEqual(viewFor('lock', on(true, 'game')), { image: 'imgs/lock-on.svg', title: '' })
-	assert.deepEqual(viewFor('lock', on(false, 'game')), { image: 'imgs/lock-off.svg', title: '' })
+// Online keys pick a manifest state and carry no image, so each state's own (or user-set) image and title show.
+test('lock button: state 1 when locked', () => {
+	assert.deepEqual(viewFor('lock', on(true, 'game')), { state: 1 })
+	assert.deepEqual(viewFor('lock', on(false, 'stream')), { state: 0 })
 })
 
-test('quick button names the PC the cursor is on', () => {
-	assert.deepEqual(viewFor('quick', on(false, 'stream')), { image: 'imgs/stream.svg', title: '송출컴' })
-	assert.deepEqual(viewFor('quick', on(true, 'game')), { image: 'imgs/game.svg', title: '게임컴' })
+test('quick button: state 1 on the streaming PC', () => {
+	assert.deepEqual(viewFor('quick', on(false, 'stream')), { state: 1 })
+	assert.deepEqual(viewFor('quick', on(false, 'game')), { state: 0 })
 })
 
-test('offline is grey with no title', () => {
-	assert.deepEqual(viewFor('quick', null), { image: 'imgs/offline-quick.svg', title: '' })
-	assert.deepEqual(viewFor('lock', { connected: false, locked: true, active: 'stream' }), { image: 'imgs/offline-lock.svg', title: '' })
+test('quick button adds a padlock while locked', () => {
+	assert.deepEqual(viewFor('quick', on(true, 'game')), { state: 0, image: 'imgs/game-locked.svg' })
+	assert.deepEqual(viewFor('quick', on(true, 'stream')), { state: 1, image: 'imgs/stream-locked.svg' })
+})
+
+test('offline is a grey image over state 0', () => {
+	assert.deepEqual(viewFor('quick', null), { state: 0, image: 'imgs/offline-quick.svg' })
+	assert.deepEqual(viewFor('lock', { connected: false, locked: true, active: 'stream' }), { state: 0, image: 'imgs/offline-lock.svg' })
 })
 
 test('parseState reads only complete lines', () => {
