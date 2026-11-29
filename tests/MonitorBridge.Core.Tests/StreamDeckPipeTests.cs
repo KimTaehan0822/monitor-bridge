@@ -80,6 +80,26 @@ public class StreamDeckPipeTests
     }
 
     [Fact]
+    public async Task ThrowingHandlerKeepsTheClient()
+    {
+        var (p, name) = Server();
+        using var _ = p;
+        int calls = 0;
+        p.Pressed += _ => { if (Interlocked.Increment(ref calls) == 1) throw new InvalidOperationException("services restarting"); };
+        var (c, r) = await Connect(name);
+        using var __ = c;
+        await Line(r);
+        var w = new StreamWriter(c) { AutoFlush = true };
+        await w.WriteAsync("{\"press\":\"lock\"}\n");
+        await Task.Delay(200);
+        await w.WriteAsync("{\"press\":\"lock\"}\n");
+        for (int i = 0; i < 50 && Volatile.Read(ref calls) < 2; i++) await Task.Delay(50);
+        Assert.Equal(2, calls);
+        p.Publish(new BridgeState(true, true, false));
+        Assert.Contains("\"locked\":true", await Line(r));
+    }
+
+    [Fact]
     public async Task ClosedClientDoesNotBreakPublish()
     {
         var (p, name) = Server();

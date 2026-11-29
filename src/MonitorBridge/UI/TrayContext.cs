@@ -259,26 +259,31 @@ internal sealed class TrayContext : ApplicationContext
 
     StreamDeckInstaller StreamDeck() => new(StreamDeckInstaller.DefaultPluginsRoot, StreamDeckInstaller.Embedded);
 
-    void UpdateStreamDeck() => Task.Run(() =>
-    {
-        try { if (StreamDeck().EnsureCurrent()) StreamDeckInstaller.RestartStreamDeck(); }
-        catch (Exception e) { Log.Error(e); Notify("스트림덱 플러그인을 설치하지 못했어요: " + e.Message); }
-    });
+    // Plugin installs, updates and removals run one at a time (a quick on-off-on in settings queues up).
+    Task _streamDeckWork = Task.CompletedTask;
+    readonly object _streamDeckGate = new();
 
-    /// <summary>The settings checkbox changed: install or remove the plugin, then let the Stream Deck app reload.</summary>
-    void SetStreamDeck(bool on) => Task.Run(() =>
+    void QueueStreamDeck(Action work, string failure)
     {
-        try
-        {
-            if (on) StreamDeck().Install(); else StreamDeck().Uninstall();
-            StreamDeckInstaller.RestartStreamDeck();
-        }
-        catch (Exception e)
-        {
-            Log.Error(e);
-            Notify((on ? "스트림덱 플러그인을 설치하지 못했어요: " : "스트림덱 플러그인을 지우지 못했어요: ") + e.Message);
-        }
-    });
+        lock (_streamDeckGate)
+            _streamDeckWork = _streamDeckWork.ContinueWith(_ =>
+            {
+                try { work(); }
+                catch (Exception e) { Log.Error(e); Notify(failure + e.Message); }
+            }, TaskScheduler.Default);
+    }
+
+    /// <summary>Setting on: a new Monitor Bridge (or a failed first install) brings the plugin up to date.</summary>
+    void UpdateStreamDeck() => QueueStreamDeck(() =>
+    {
+        var sd = StreamDeck();
+        if (sd.InstalledVersion() != sd.PackagedVersion()) StreamDeckInstaller.WithStreamDeckClosed(() => sd.EnsureCurrent());
+    }, "스트림덱 플러그인을 설치하지 못했어요: ");
+
+    /// <summary>The settings checkbox changed: install or remove the plugin with the Stream Deck app closed.</summary>
+    void SetStreamDeck(bool on) => QueueStreamDeck(
+        () => StreamDeckInstaller.WithStreamDeckClosed(on ? StreamDeck().Install : StreamDeck().Uninstall),
+        on ? "스트림덱 플러그인을 설치하지 못했어요: " : "스트림덱 플러그인을 지우지 못했어요: ");
 
     void Notify(string text) => OnUi(() => { _clickPath = null; _clickRestart = false; _icon.ShowBalloonTip(5000, "Monitor Bridge", text, ToolTipIcon.Info); });
 

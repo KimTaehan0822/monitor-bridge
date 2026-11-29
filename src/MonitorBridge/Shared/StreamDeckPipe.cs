@@ -94,7 +94,8 @@ internal sealed class StreamDeckPipe : IDisposable
         {
             using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
             while (await reader.ReadLineAsync(stop.Token) is { } line)
-                if (PressParser.ParseQuick(line) is { } quick) Pressed?.Invoke(quick);
+                if (PressParser.ParseQuick(line) is { } quick)
+                    try { Pressed?.Invoke(quick); } catch (Exception e) { Log.Error(e); } // keep the plugin connected
         }
         catch (OperationCanceledException) { }
         catch (IOException) { }

@@ -73,13 +73,24 @@ public class StreamDeckInstallerTests : IDisposable
     [Fact]
     public void EnsureCurrent()
     {
-        Assert.False(Installer("0.5.0.0").EnsureCurrent()); // not installed: stays that way
-        Assert.False(Directory.Exists(Ours));
-        Installer("0.5.0.0").Install();
+        Assert.True(Installer("0.5.0.0").EnsureCurrent()); // turned on but missing (a failed first install): install
+        Assert.True(Directory.Exists(Ours));
         Assert.False(Installer("0.5.0.0").EnsureCurrent());
         var newer = Installer("0.5.1.0");
         Assert.True(newer.EnsureCurrent());
         Assert.Equal("0.5.1.0", newer.InstalledVersion());
+    }
+
+    [Fact]
+    public void UninstallWaitsForFilesStillInUse()
+    {
+        // The Stream Deck plugin's node process can still hold its log file for a moment after the app is closed.
+        var i = Installer();
+        i.Install();
+        var held = new FileStream(Path.Combine(Ours, "bin", "plugin.js"), FileMode.Open, FileAccess.Read, FileShare.None);
+        _ = Task.Delay(700).ContinueWith(_ => held.Dispose());
+        i.Uninstall();
+        Assert.False(Directory.Exists(Ours));
     }
 
     [Fact]

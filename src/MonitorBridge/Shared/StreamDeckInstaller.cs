@@ -71,37 +71,56 @@ internal sealed class StreamDeckInstaller
         Log.Info($"Stream Deck plugin {PackagedVersion()} installed");
     }
 
+    /// <summary>
+    /// Removes our folder. The plugin's node process can hold files in it for a moment after the Stream Deck app
+    /// closed, so a locked file is retried for up to 10 seconds.
+    /// </summary>
     public void Uninstall()
     {
-        if (Directory.Exists(Folder)) Directory.Delete(Folder, recursive: true);
+        for (int tries = 0; ; tries++)
+        {
+            try
+            {
+                if (Directory.Exists(Folder)) Directory.Delete(Folder, recursive: true);
+                return;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && tries < 40) { Thread.Sleep(250); }
+        }
     }
 
-    /// <summary>Installed but from another Monitor Bridge version: install this one. True when it did.</summary>
+    /// <summary>Called while the setting is on: missing or from another version, install this one. True when it did.</summary>
     public bool EnsureCurrent()
     {
-        var installed = InstalledVersion();
-        if (installed is null || installed == PackagedVersion()) return false;
+        if (InstalledVersion() == PackagedVersion()) return false;
         Install();
         return true;
     }
 
     /// <summary>
-    /// Restarts the Stream Deck app so it loads the change, only if it was running. This process runs elevated;
-    /// starting it through explorer.exe gives it the user's normal rights.
+    /// Runs a change to the plugin folder with the Stream Deck app closed: while it runs, its plugin keeps the folder
+    /// in use. Starts it again afterwards, only if it was running. This process runs elevated; starting it through
+    /// explorer.exe gives it the user's normal rights.
     /// </summary>
-    public static void RestartStreamDeck()
+    public static void WithStreamDeckClosed(Action change)
     {
-        var running = Process.GetProcessesByName("StreamDeck");
-        if (running.Length == 0) return;
         string? exe = null;
-        foreach (var p in running)
+        bool wasRunning = false;
+        foreach (var p in Process.GetProcessesByName("StreamDeck"))
         {
+            wasRunning = true;
             try { exe ??= p.MainModule?.FileName; } catch (Exception e) { Log.Error(e); }
             try { p.Kill(); p.WaitForExit(5000); } catch (Exception e) { Log.Error(e); }
             p.Dispose();
         }
-        exe ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Elgato", "StreamDeck", "StreamDeck.exe");
-        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{exe}\"") { UseShellExecute = false });
-        Log.Info("Stream Deck restarted");
+        try { change(); }
+        finally
+        {
+            if (wasRunning)
+            {
+                exe ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Elgato", "StreamDeck", "StreamDeck.exe");
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{exe}\"") { UseShellExecute = false });
+                Log.Info("Stream Deck restarted");
+            }
+        }
     }
 }
