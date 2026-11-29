@@ -7,7 +7,7 @@
 </head>
 <body>
 <h1>Monitor Bridge Manual (English)</h1>
-<p><time datetime="2026-11-30">2026-11-30 (v0.5.0)</time></p>
+<p><time datetime="2026-11-30">2026-11-30 (v0.5.1)</time></p>
 <p>A Windows program that lets one keyboard and mouse on your gaming PC also control your streaming PC. It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
 <p>Example: if your desk has <code>Stream 1 | Game | Stream 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
 <ul>
@@ -77,8 +77,10 @@
 <ul>
 <li><p><strong>The Stream Deck app restarts</strong>: when you turn it on or off and save, the Stream Deck app closes for a moment and starts again so the plugin can change. Finish any edits in the Stream Deck app first.</p></li>
 <li><p>In the Stream Deck app's action list, drag <strong>가두기</strong> (lock) and <strong>빠른 전환</strong> (quick switch) from the <strong>Monitor Bridge</strong> category onto keys. Pressing them works exactly like pressing the hotkeys on the gaming PC.</p></li>
-<li><p>The <strong>lock</strong> key shows an orange padlock while the cursor is locked (on either PC).</p></li>
-<li><p>The <strong>quick switch</strong> key shows the PC the mouse is on: "게임컴" (gaming PC) or "송출컴" (streaming PC).</p></li>
+<li><p>The <strong>lock</strong> key has two states: "풀림" (unlocked) and "가둠" (locked, orange padlock). Locking on either PC shows "가둠".</p></li>
+<li><p>The <strong>quick switch</strong> key has two states for the PC the mouse is on: "게임컴" (gaming PC) and "송출컴" (streaming PC). While the cursor is locked, an orange padlock appears at the bottom right of its image.</p></li>
+<li><p><strong>Changing each state's image and name</strong>: select the key in the Stream Deck app and states 1 and 2 appear in the settings below. You can set an image and title for each state.</p></li>
+<li><p><strong>Note</strong>: if you set your own image for a state, that key no longer shows the quick switch key's padlock or the grey picture while disconnected. Stream Deck does not let plugins draw over an image the user chose. Going back to the original image brings them back.</p></li>
 <li><p>Both keys turn grey while Monitor Bridge is not running or the two PCs are not connected.</p></li>
 <li><p>Changing the hotkeys on the gaming PC needs no change on the Stream Deck.</p></li>
 <li><p>Turning it off and saving removes only this plugin. Other plugins and Stream Deck settings stay as they are.</p></li>
