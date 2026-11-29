@@ -3,7 +3,7 @@
 	"SDKVersion": 2,
 	"UUID": "com.haeunga0822.monitor-bridge",
 	"Name": "Monitor Bridge",
-	"Version": "0.4.3.0",
+	"Version": "0.5.0.0",
 	"Author": "김탄2",
 	"Icon": "imgs/plugin",
 	"Category": "Monitor Bridge",

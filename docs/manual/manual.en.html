@@ -7,7 +7,7 @@
 </head>
 <body>
 <h1>Monitor Bridge Manual (English)</h1>
-<p><time datetime="2026-11-29">2026-11-29 (v0.4.3)</time></p>
+<p><time datetime="2026-11-30">2026-11-30 (v0.5.0)</time></p>
 <p>A Windows program that lets one keyboard and mouse on your gaming PC also control your streaming PC. It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
 <p>Example: if your desk has <code>Stream 1 | Game | Stream 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
 <ul>
@@ -72,8 +72,21 @@
 <li><p>While you drag on the streaming PC (a mouse button held), the cursor also follows the streaming PC's Windows display arrangement, so you can drag a window straight between streaming monitors. Releasing the button goes back to the desk layout.</p></li>
 <li><p>While not connected, the program doesn't touch any key or mouse input, hotkeys included. Other programs using the same keys keep working.</p></li>
 </ul>
+<h3>Stream Deck plugin</h3>
+<p>On the PC your Stream Deck is connected to (usually the streaming PC), turn on <strong>스트림덱 플러그인 설치</strong> (Install Stream Deck plugin) in the settings window and save. Monitor Bridge installs a plugin into the Stream Deck app, so no hotkey has to be set up.</p>
+<ul>
+<li><p><strong>The Stream Deck app restarts</strong>: when you turn it on or off and save, the Stream Deck app closes for a moment and starts again so the plugin can change. Finish any edits in the Stream Deck app first.</p></li>
+<li><p>In the Stream Deck app's action list, drag <strong>가두기</strong> (lock) and <strong>빠른 전환</strong> (quick switch) from the <strong>Monitor Bridge</strong> category onto keys. Pressing them works exactly like pressing the hotkeys on the gaming PC.</p></li>
+<li><p>The <strong>lock</strong> key shows an orange padlock while the cursor is locked (on either PC).</p></li>
+<li><p>The <strong>quick switch</strong> key shows the PC the mouse is on: "게임컴" (gaming PC) or "송출컴" (streaming PC).</p></li>
+<li><p>Both keys turn grey while Monitor Bridge is not running or the two PCs are not connected.</p></li>
+<li><p>Changing the hotkeys on the gaming PC needs no change on the Stream Deck.</p></li>
+<li><p>Turning it off and saving removes only this plugin. Other plugins and Stream Deck settings stay as they are.</p></li>
+<li><p>After you update Monitor Bridge, its first start updates the plugin to the same version, and the Stream Deck app restarts once then too.</p></li>
+<li><p>The lock state and mouse position on the keys need version 0.5.0 or later on both PCs. With an older gaming PC the keys still work but always show "lock off, gaming PC".</p></li>
+</ul>
 <h3>Using the hotkeys from a Stream Deck</h3>
-<p>Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck <strong>Hotkey</strong> action.</p>
+<p>You can also use hotkeys instead of the plugin. Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck <strong>Hotkey</strong> action.</p>
 <ul>
 <li><p><strong>When assigning the key</strong>: while Monitor Bridge runs it intercepts this key, so the Stream Deck hotkey box doesn't register it.</p></li>
 <li><p>To assign it, <strong>exit</strong> Monitor Bridge from the streaming PC's tray for a moment, then type the key with a keyboard plugged into the streaming PC or the On-Screen Keyboard (search "On-Screen Keyboard" in the Start menu). Start Monitor Bridge again afterwards.</p></li>
@@ -120,6 +133,7 @@
 <tr><td>Lock key / quick-switch key</td><td><code>Scroll Lock</code> / <code>Ctrl+Alt+`</code></td><td>Gaming PC only. Leave empty to turn the feature off</td></tr>
 <tr><td>File copy limit</td><td>500MB</td><td>Up to 100,000MB. The smaller of the two PCs applies</td></tr>
 <tr><td>파일 전송 속도 (file transfer speed)</td><td>30MB/s</td><td>Up to 1,000. 0 = no limit. The smaller of the two PCs applies. <strong>속도 기준 보기</strong> (show speed guide) opens the guide</td></tr>
+<tr><td>Install Stream Deck plugin</td><td>Off</td><td>Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment</td></tr>
 <tr><td>Auto start</td><td></td><td>Starts at Windows sign-in. Streaming PC as administrator</td></tr>
 <tr><td>모니터 배치 (monitor layout)</td><td></td><td>Gaming PC only. Match your desk</td></tr>
 </tbody></table>
@@ -174,7 +188,7 @@
 <p>Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.</p>
 </section>
 <section><h2>Notices</h2>
-<p>This program is released under the MIT license (see <code>LICENSE</code>). Notices for the .NET runtime bundled in the exe are in <code>THIRD-PARTY-NOTICES.txt</code>. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.</p>
+<p>This program is released under the MIT license (see <code>LICENSE</code>). Notices for the .NET runtime and the Stream Deck plugin libraries bundled in the exe are in <code>THIRD-PARTY-NOTICES.txt</code>. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.</p>
 </section>
 <section><h2>Contact</h2>
 <p>If you have a problem or a question, contact the author (Kimtan2).</p>

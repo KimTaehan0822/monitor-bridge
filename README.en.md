@@ -87,9 +87,23 @@ Once the gaming PC's mouse moves onto the streaming PC's screens, you can unplug
 - While you drag on the streaming PC (a mouse button held), the cursor also follows the streaming PC's Windows display arrangement, so you can drag a window straight between streaming monitors. Releasing the button goes back to the desk layout.
 - While not connected, the program doesn't touch any key or mouse input, hotkeys included. Other programs using the same keys keep working.
 
+### Stream Deck plugin
+
+On the PC your Stream Deck is connected to (usually the streaming PC), turn on **스트림덱 플러그인 설치** (Install Stream Deck plugin) in the settings window and save. Monitor Bridge installs a plugin into the Stream Deck app, so no hotkey has to be set up.
+
+- **The Stream Deck app restarts**: when you turn it on or off and save, the Stream Deck app closes for a moment and starts again so the plugin can change. Finish any edits in the Stream Deck app first.
+- In the Stream Deck app's action list, drag **가두기** (lock) and **빠른 전환** (quick switch) from the **Monitor Bridge** category onto keys. Pressing them works exactly like pressing the hotkeys on the gaming PC.
+- The **lock** key shows an orange padlock while the cursor is locked (on either PC).
+- The **quick switch** key shows the PC the mouse is on: "게임컴" (gaming PC) or "송출컴" (streaming PC).
+- Both keys turn grey while Monitor Bridge is not running or the two PCs are not connected.
+- Changing the hotkeys on the gaming PC needs no change on the Stream Deck.
+- Turning it off and saving removes only this plugin. Other plugins and Stream Deck settings stay as they are.
+- After you update Monitor Bridge, its first start updates the plugin to the same version, and the Stream Deck app restarts once then too.
+- The lock state and mouse position on the keys need version 0.5.0 or later on both PCs. With an older gaming PC the keys still work but always show "lock off, gaming PC".
+
 ### Using the hotkeys from a Stream Deck
 
-Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck **Hotkey** action.
+You can also use hotkeys instead of the plugin. Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck **Hotkey** action.
 
 - **When assigning the key**: while Monitor Bridge runs it intercepts this key, so the Stream Deck hotkey box doesn't register it.
 - To assign it, **exit** Monitor Bridge from the streaming PC's tray for a moment, then type the key with a keyboard plugged into the streaming PC or the On-Screen Keyboard (search "On-Screen Keyboard" in the Start menu). Start Monitor Bridge again afterwards.
@@ -141,6 +155,7 @@ Pressing the lock or quick-switch key from a Stream Deck connected to the stream
 | Lock key / quick-switch key | `Scroll Lock` / ``Ctrl+Alt+` `` | Gaming PC only. Leave empty to turn the feature off |
 | File copy limit | 500MB | Up to 100,000MB. The smaller of the two PCs applies |
 | 파일 전송 속도 (file transfer speed) | 30MB/s | Up to 1,000. 0 = no limit. The smaller of the two PCs applies. **속도 기준 보기** (show speed guide) opens the guide |
+| Install Stream Deck plugin | Off | Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment |
 | Auto start | | Starts at Windows sign-in. Streaming PC as administrator |
 | 모니터 배치 (monitor layout) | | Gaming PC only. Match your desk |
 
@@ -206,6 +221,8 @@ dotnet publish src/MonitorBridge -c Release -o publish   # publish/MonitorBridge
 node docs/manual/make-pdf.mjs                 # manual PDFs (needs Edge, Noto Sans KR/JP)
 ```
 
+If you changed the Stream Deck plugin (`streamdeck/` folder), first run `cd streamdeck; npm install; npm test; npm run pack` with Node.js 20 or later. The packed plugin is copied to `src/MonitorBridge/StreamDeck/` and built into the exe.
+
 ## Notices
 
-This program is released under the MIT license (see `LICENSE`). Notices for the .NET runtime bundled in the exe are in `THIRD-PARTY-NOTICES.txt`. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.
+This program is released under the MIT license (see `LICENSE`). Notices for the .NET runtime and the Stream Deck plugin libraries bundled in the exe are in `THIRD-PARTY-NOTICES.txt`. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.
