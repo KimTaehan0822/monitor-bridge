@@ -61,7 +61,7 @@ internal sealed class HostService : IDisposable
         _watchdog = new System.Threading.Timer(_ => CheckHooks(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
-    public void Start()
+    public void Start(bool locked = false)
     {
         _hooks.Install();
         SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
@@ -69,6 +69,7 @@ internal sealed class HostService : IDisposable
         _watchdog.Change(2000, 2000);
         _ = Task.Run(() => ConnectLoop(_cts.Token));
         StatusChanged?.Invoke(HostStatus.Disconnected);
+        if (locked) _hooks.Invoke(Lock); // after the Disconnected status, so the tray ends up showing the lock
     }
 
     VirtualLayout BuildLayout() => new(MonitorEnumerator.GetMonitors().Concat(_remoteMonitors), _cfg.Placements);

@@ -24,6 +24,8 @@ public sealed class AppConfig
     public bool HideReceiverCursor { get; set; } = true;
     /// <summary>The Stream Deck plugin is installed into the Stream Deck app on this PC.</summary>
     public bool StreamDeckPlugin { get; set; }
+    /// <summary>Game PC: lock the cursor here as soon as the app starts (not when settings restart the link).</summary>
+    public bool StartLocked { get; set; }
     /// <summary>Password sealed on disk, 8+ characters, lockout after wrong tries. Both PCs must match.</summary>
     public bool EnhancedSecurity { get; set; }
     public const int EnhancedMinPassword = 8;

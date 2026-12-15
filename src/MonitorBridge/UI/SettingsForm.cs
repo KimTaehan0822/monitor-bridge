@@ -46,6 +46,7 @@ internal sealed class SettingsForm : Form
             + "· 100메가 환경, 와이파이, 잘 모를 때: 5~10MB/s\n"
             + "· 방송하지 않을 때: 0 (제한 없음)",
     };
+    readonly CheckBox _startLocked = new() { Text = "프로그램이 켜질 때 마우스 가두기 켠 채로 시작", AutoSize = true };
     readonly CheckBox _streamDeck = new() { Text = "스트림덱 플러그인 설치", AutoSize = true };
     readonly Label _streamDeckHint = new() { AutoSize = true, ForeColor = SystemColors.GrayText };
     readonly CheckBox _autoStart = new() { Text = "윈도우 로그인 시 관리자 권한으로 자동 실행", AutoSize = true };
@@ -104,6 +105,7 @@ internal sealed class SettingsForm : Form
         _fileLimit.Value = Math.Clamp(cfg.FileSizeLimitMB, 1, MaxFileLimitMB);
         _speedLimit.Value = Math.Clamp(cfg.FileSpeedLimitMBps, 0, MaxSpeedMBps);
         _autoStart.Checked = cfg.AutoStart;
+        _startLocked.Checked = cfg.StartLocked;
         bool streamDeck = new Shared.StreamDeckInstaller(Shared.StreamDeckInstaller.DefaultPluginsRoot, Shared.StreamDeckInstaller.Embedded).StreamDeckPresent;
         _streamDeck.Checked = cfg.StreamDeckPlugin;
         _streamDeck.Enabled = streamDeck || cfg.StreamDeckPlugin; // still allows turning it off
@@ -159,6 +161,7 @@ internal sealed class SettingsForm : Form
         var quickLabel = Row("빠른 전환 키", quickRow)!;
         var keyHint = new Label { Text = "키를 비워 두면 그 기능은 쓰지 않아요.", AutoSize = true, ForeColor = SystemColors.GrayText };
         Row("", keyHint);
+        Row("", _startLocked);
         Row("파일 복사 한도", Inline(_fileLimit, Unit($"MB까지 상대 PC로 보냅니다 (최대 {MaxFileLimitMB:N0}MB)")));
         Row("", _limitWarn);
         Row("파일 전송 속도", Inline(_speedLimit, Unit("MB/s까지 보냅니다 (0 = 제한 없음)")));
@@ -194,7 +197,7 @@ internal sealed class SettingsForm : Form
         var stack = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Location = new Point(16, 16) };
         stack.Controls.Add(grid);
         // Host-only rows hide both halves; an all-hidden AutoSize row collapses to nothing.
-        var extra = new List<Control> { addressLabel, addressRow, lockLabel, lockRow, quickLabel, quickRow, keyHint };
+        var extra = new List<Control> { addressLabel, addressRow, lockLabel, lockRow, quickLabel, quickRow, keyHint, _startLocked };
         if (layout is not null)
         {
             _canvas = new LayoutCanvas(layout, hostPcId)
@@ -350,6 +353,7 @@ internal sealed class SettingsForm : Form
             FileSpeedLimitMBps = (int)_speedLimit.Value,
             AutoStart = _autoStart.Checked,
             StreamDeckPlugin = _streamDeck.Checked,
+            StartLocked = _startLocked.Checked,
             Placements = _canvas?.Placements.ToList() ?? _source.Placements,
         };
         DialogResult = DialogResult.OK;

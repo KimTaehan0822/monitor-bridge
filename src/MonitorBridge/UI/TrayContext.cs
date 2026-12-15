@@ -29,6 +29,7 @@ internal sealed class TrayContext : ApplicationContext
     string? _clickPath; // what clicking the current balloon opens
     bool _clickRestart; // clicking the current balloon restarts as admin
     bool _adminNotified; // the not-admin balloon is shown once per run
+    bool _started; // services ran once: later restarts (settings saved) keep the lock off
     IDisposable? _pasteChannel;
     bool _asking; // one paste question at a time (several selected folders launch several requests)
     string? _peerBuild;     // what the other PC runs, once it told us on this connection
@@ -130,7 +131,7 @@ internal sealed class TrayContext : ApplicationContext
                 _host.BridgeStateChanged += _pipe.Publish;
                 _host.MessageReceived += _clipboard.OnMessage;
                 _host.Ripple += (x, y) => OnUi(() => RippleWindow.Play(x, y));
-                _host.Start();
+                _host.Start(_cfg.StartLocked && !_started);
             }
             else
             {
@@ -143,6 +144,7 @@ internal sealed class TrayContext : ApplicationContext
                 _receiver.Start();
                 SetStatus(HostStatus.Disconnected);
             }
+            _started = true;
             if (!AutoStart.IsAdmin() && !_adminNotified)
             {
                 _adminNotified = true;
@@ -320,6 +322,7 @@ internal sealed class TrayContext : ApplicationContext
                 _cfg.AutoStart = next.AutoStart;
                 _cfg.HideReceiverCursor = next.HideReceiverCursor;
                 _cfg.StreamDeckPlugin = next.StreamDeckPlugin;
+                _cfg.StartLocked = next.StartLocked;
                 if (!next.HideReceiverCursor) CursorHider.Restore(); // turned off while hidden: show it now
                 if (_host is not null) _host.ApplyLayout(next.Placements);
                 else _cfg.Placements = next.Placements;
