@@ -3,7 +3,7 @@
 	"SDKVersion": 2,
 	"UUID": "com.haeunga0822.monitor-bridge",
 	"Name": "Monitor Bridge",
-	"Version": "0.5.1.0",
+	"Version": "0.5.2.0",
 	"Author": "김탄2",
 	"Icon": "imgs/plugin",
 	"Category": "Monitor Bridge",
@@ -12,7 +12,7 @@
 	"URL": "https://github.com/KimTaehan0822/monitor-bridge",
 	"CodePath": "bin/plugin.js",
 	"Nodejs": {
-		"Version": "20"
+		"Version": "24"
 	},
 	"OS": [
 		{

@@ -155,6 +155,7 @@ You can also use hotkeys instead of the plugin. Pressing the lock or quick-switc
 | 향상된 보안 모드 (enhanced security mode) | Off | Both PCs must have it on to connect. Stores the password encrypted and requires 8+ characters. The streaming PC blocks an address for 3 minutes after 5 wrong passwords |
 | 이 PC 커서 숨기기 (hide this PC's cursor) | On | Streaming PC only. Off = never hide the streaming PC's cursor. Even when on, moving the streaming PC's own mouse shows it right away |
 | Lock key / quick-switch key | `Scroll Lock` / ``Ctrl+Alt+` `` | Gaming PC only. Leave empty to turn the feature off |
+| Start locked | Off | Gaming PC only. When on, the cursor lock turns on as soon as Monitor Bridge starts (auto start too). Saving settings does not lock it |
 | File copy limit | 500MB | Up to 100,000MB. The smaller of the two PCs applies |
 | 파일 전송 속도 (file transfer speed) | 30MB/s | Up to 1,000. 0 = no limit. The smaller of the two PCs applies. **속도 기준 보기** (show speed guide) opens the guide |
 | Install Stream Deck plugin | Off | Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment |
