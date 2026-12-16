@@ -14,6 +14,37 @@ internal static class AutoStart
 
     public static bool IsEnabled() => Run("schtasks", $"/Query /TN {TaskName}") == 0;
 
+    /// <summary>
+    /// The task runs this exe. A new version unzipped into a new folder leaves the task on the old exe,
+    /// so Windows would start the old version at logon.
+    /// </summary>
+    public static bool PointsHere() => SamePath(TaskCommand(), Environment.ProcessPath!);
+
+    /// <summary>Read through the Task Scheduler API: schtasks output would garble non-ASCII paths (Korean user names).</summary>
+    static string? TaskCommand()
+    {
+        try
+        {
+            dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!)!;
+            svc.Connect();
+            return CommandFromXml((string)svc.GetFolder(@"\").GetTask(TaskName).Xml);
+        }
+        catch (Exception e) { Log.Info($"autostart task not readable: {e.Message}"); return null; }
+    }
+
+    internal static string? CommandFromXml(string xml)
+    {
+        try
+        {
+            var doc = System.Xml.Linq.XDocument.Parse(xml.Trim());
+            return doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Command")?.Value.Trim();
+        }
+        catch (System.Xml.XmlException) { return null; }
+    }
+
+    internal static bool SamePath(string? command, string exe) =>
+        command is not null && string.Equals(command.Trim('"'), exe, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Running elevated. Without it Windows blocks our injected input into elevated windows (installers, admin OBS).</summary>
     public static bool IsAdmin() => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
 
@@ -40,7 +71,7 @@ internal static class AutoStart
     /// <summary>Applies the setting, asking for elevation (UAC) when needed. Returns false if it could not be applied.</summary>
     public static bool Set(bool enabled)
     {
-        if (enabled == IsEnabled()) return true;
+        if (enabled == IsEnabled() && (!enabled || PointsHere())) return true;
         if (!IsAdmin())
         {
             try

@@ -97,9 +97,18 @@ internal sealed class TrayContext : ApplicationContext
         _tick.Start();
         if (cfg.PasswordUnreadable)
             Notify("저장된 비밀번호를 이 PC에서 열 수 없어요(다른 PC나 다른 윈도우 계정에서 옮겨 온 설정). 비밀번호를 다시 입력해 주세요.");
+        FixAutoStartPath();
         if (string.IsNullOrEmpty(cfg.Password) || (cfg.EnhancedSecurity && cfg.Password.Length < AppConfig.EnhancedMinPassword))
             _ui.Post(_ => ShowSettings(), null);
         else StartServices();
+    }
+
+    /// <summary>A new version unzipped into another folder: point Windows' logon start at this exe, not the old one.</summary>
+    void FixAutoStartPath()
+    {
+        if (!AutoStart.IsEnabled() || AutoStart.PointsHere()) return;
+        if (AutoStart.IsAdmin() && AutoStart.ApplyElevated(true)) { Log.Info("autostart now runs this exe"); return; }
+        Notify("윈도우가 켜질 때 예전 폴더의 Monitor Bridge가 실행돼요. 설정 창에서 저장을 누르면 지금 이 프로그램으로 바꿔요.");
     }
 
     /// <summary>Restart as admin; this instance exits once the new one is starting.</summary>
@@ -307,7 +316,7 @@ internal sealed class TrayContext : ApplicationContext
             if (_settings.RestartRequested) { RestartElevated(); return; } // nothing saved
             if (answer != DialogResult.OK || _settings.Result is null) return;
             var next = _settings.Result;
-            if (next.AutoStart != AutoStart.IsEnabled() && !AutoStart.Set(next.AutoStart))
+            if (!AutoStart.Set(next.AutoStart)) // also moves an existing logon start to this exe
             {
                 next.AutoStart = AutoStart.IsEnabled();
                 Notify("자동 실행 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
