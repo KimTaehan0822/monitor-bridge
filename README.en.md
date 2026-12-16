@@ -188,6 +188,7 @@ The connection uses TCP port `24850`.
 | Installer/uninstaller windows or programs like OBS ignore input | That program runs as administrator but Monitor Bridge on the streaming PC does not (for example, started by double-clicking the exe). A notice appears at start and settings show a red note | Turn on **관리자 권한으로 자동 실행** on the streaming PC and restart the PC, or right-click the exe → **Run as administrator** |
 | Lock/quick-switch keys and cursor moves do nothing in a game (only after Alt+Tab) | Monitor Bridge on the gaming PC runs without admin rights. A notice appears at start and the tray menu and settings show it | Click **관리자 권한으로 다시 켜기** (restart as admin) in the notice, tray menu or settings. To do it every time, turn on auto start |
 | No cursor on the stream PC when no mouse is plugged into it (control still works) | Windows draws no cursor while no mouse is connected | From 0.6.0 Monitor Bridge on the stream PC turns on Windows **Mouse Keys** then, so the cursor shows. It is turned back off when a mouse is plugged in again or the app exits. With Num Lock on, the numpad still types numbers |
+| After updating, Windows still starts the old version | Auto start runs the exe in the old folder (each version unzips to a differently named folder) | From 0.6.1 starting the new exe moves auto start to it. Without admin rights a notice appears; press **저장** (save) in settings to move it |
 | Right-click item missing | Windows 11's new menu, or the program never ran | **Show more options** or Shift+right-click; run Monitor Bridge once |
 | "Monitor Bridge가 실행 중이 아니에요" (not running) | Off on that PC | Start it on that PC first |
 | File copy fails | Over the limit, not enough free space | Check both limits. Files are first written to a hidden folder (`.MonitorBridge-받는중`) inside the target folder, so that drive needs the space |
@@ -210,7 +211,7 @@ If something goes wrong, check `%AppData%\MonitorBridge\log.txt`. Settings are s
 ## Updating
 
 1. Exit Monitor Bridge from the tray on both PCs.
-2. Overwrite `MonitorBridge.exe` on both PCs with the new file, in the same place, so the firewall rule and auto start stay.
+2. Overwrite `MonitorBridge.exe` on both PCs with the new file, in the same place, so the firewall rule and auto start stay. If you unzip it to another folder instead, from 0.6.1 the new exe moves auto start to itself when it starts (without admin rights a notice appears; press save in settings).
 3. Start it again, streaming PC first, then gaming PC.
 
 Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.

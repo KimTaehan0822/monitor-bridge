@@ -7,7 +7,7 @@
 </head>
 <body>
 <h1>Monitor Bridge Manual (English)</h1>
-<p><time datetime="2026-12-16">2026-12-16 (v0.6.0)</time></p>
+<p><time datetime="2026-12-16">2026-12-16 (v0.6.1)</time></p>
 <p>A Windows program that lets one keyboard and mouse on your gaming PC also control your streaming PC. It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
 <p>Example: if your desk has <code>Stream 1 | Game | Stream 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
 <ul>
@@ -163,6 +163,7 @@
 <tr><td>Installer/uninstaller windows or programs like OBS ignore input</td><td>That program runs as administrator but Monitor Bridge on the streaming PC does not (for example, started by double-clicking the exe). A notice appears at start and settings show a red note</td><td>Turn on <strong>관리자 권한으로 자동 실행</strong> on the streaming PC and restart the PC, or right-click the exe → <strong>Run as administrator</strong></td></tr>
 <tr><td>Lock/quick-switch keys and cursor moves do nothing in a game (only after Alt+Tab)</td><td>Monitor Bridge on the gaming PC runs without admin rights. A notice appears at start and the tray menu and settings show it</td><td>Click <strong>관리자 권한으로 다시 켜기</strong> (restart as admin) in the notice, tray menu or settings. To do it every time, turn on auto start</td></tr>
 <tr><td>No cursor on the stream PC when no mouse is plugged into it (control still works)</td><td>Windows draws no cursor while no mouse is connected</td><td>From 0.6.0 Monitor Bridge on the stream PC turns on Windows <strong>Mouse Keys</strong> then, so the cursor shows. It is turned back off when a mouse is plugged in again or the app exits. With Num Lock on, the numpad still types numbers</td></tr>
+<tr><td>After updating, Windows still starts the old version</td><td>Auto start runs the exe in the old folder (each version unzips to a differently named folder)</td><td>From 0.6.1 starting the new exe moves auto start to it. Without admin rights a notice appears; press <strong>저장</strong> (save) in settings to move it</td></tr>
 <tr><td>Right-click item missing</td><td>Windows 11's new menu, or the program never ran</td><td><strong>Show more options</strong> or Shift+right-click; run Monitor Bridge once</td></tr>
 <tr><td>"Monitor Bridge가 실행 중이 아니에요" (not running)</td><td>Off on that PC</td><td>Start it on that PC first</td></tr>
 <tr><td>File copy fails</td><td>Over the limit, not enough free space</td><td>Check both limits. Files are first written to a hidden folder (<code>.MonitorBridge-받는중</code>) inside the target folder, so that drive needs the space</td></tr>
@@ -186,7 +187,7 @@
 <section><h2>Updating</h2>
 <ol>
 <li><p>Exit Monitor Bridge from the tray on both PCs.</p></li>
-<li><p>Overwrite <code>MonitorBridge.exe</code> on both PCs with the new file, in the same place, so the firewall rule and auto start stay.</p></li>
+<li><p>Overwrite <code>MonitorBridge.exe</code> on both PCs with the new file, in the same place, so the firewall rule and auto start stay. If you unzip it to another folder instead, from 0.6.1 the new exe moves auto start to itself when it starts (without admin rights a notice appears; press save in settings).</p></li>
 <li><p>Start it again, streaming PC first, then gaming PC.</p></li>
 </ol>
 <p>Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.</p>
