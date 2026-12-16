@@ -18,6 +18,7 @@ internal sealed class ReceiverService : IDisposable
     readonly Action<string> _notify;
     readonly CancellationTokenSource _cts = new();
     readonly InputInjector _injector = new();
+    readonly MouseKeysGuard _mouseKeys = MouseKeysGuard.ForThisPc(); // no mouse plugged in: Windows hides the cursor
     TcpListener? _listener;
     volatile PeerConnection? _conn;
     CancellationTokenSource? _connCts;
@@ -173,7 +174,7 @@ internal sealed class ReceiverService : IDisposable
     {
         switch (m)
         {
-            case CursorEnter e: CursorHider.Restore(); _injector.MoveTo(e.OsX, e.OsY); break;
+            case CursorEnter e: _mouseKeys.Update(); CursorHider.Restore(); _injector.MoveTo(e.OsX, e.OsY); break;
             case CursorMove mv: _injector.MoveTo(mv.OsX, mv.OsY); break;
             case CursorLeave: HideCursor(); break;
             case MouseButton b: _injector.Button(b.Button, b.Down); break;
@@ -197,5 +198,6 @@ internal sealed class ReceiverService : IDisposable
         _localMouse?.Dispose();
         _injector.ReleaseAll();
         CursorHider.Restore();
+        _mouseKeys.Release();
     }
 }
