@@ -138,6 +138,7 @@ internal sealed class TrayContext : ApplicationContext
             };
             if (_cfg.Role == Role.Host)
             {
+                CloseUacLink(); // turned into the game PC: its prompts take its own mouse
                 _host = new HostService(_cfg, Notify);
                 _host.StatusChanged += s => OnUi(() => SetStatus(s));
                 _host.BridgeStateChanged += _pipe.Publish;

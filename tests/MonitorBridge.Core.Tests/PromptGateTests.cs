@@ -5,7 +5,8 @@ namespace MonitorBridge.Core.Tests;
 public class PromptGateTests
 {
     [Theory]
-    [InlineData("Winlogon", true, false, true)]
+    [InlineData("Winlogon", true, true, true)]
+    [InlineData("Winlogon", true, false, false)] // locked or Ctrl+Alt+Del while a prompt still runs
     [InlineData("Winlogon", false, false, false)] // lock screen, sign-in screen
     [InlineData("Default", true, true, true)]
     [InlineData("Default", true, false, false)]
