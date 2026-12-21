@@ -138,9 +138,18 @@
 <tr><td>파일 전송 속도（ファイル転送速度）</td><td>30MB/s</td><td>最大 1,000。0 = 制限なし。2台のうち小さいほうが使われます。<strong>속도 기준 보기</strong>（速度の目安を表示）で目安が開きます</td></tr>
 <tr><td>Stream Deck プラグインをインストール</td><td>オフ</td><td>Stream Deck アプリにロック・クイック切り替えのキーを入れる。オン・オフして保存すると Stream Deck アプリがいったん閉じて再起動</td></tr>
 <tr><td>自動起動</td><td></td><td>Windows サインイン時に起動。配信PCは管理者として</td></tr>
+<tr><td>사용자 계정 컨트롤 창도 게임컴에서 조작（UAC 画面もゲーミングPCで操作）</td><td>オフ</td><td>配信PCのみ。オンにすると配信PCに管理者の確認画面（UAC）が出ても、ゲーミングPCのマウスとキーボードで押せます。下の <strong>UAC 画面の操作</strong> を参照</td></tr>
 <tr><td>모니터 배치（モニター配置）</td><td></td><td>ゲーミングPCのみ。実際の机と同じ順に</td></tr>
 </tbody></table>
 <p>接続には TCP ポート <code>24850</code> を使います。</p>
+<h3>UAC 画面の操作</h3>
+<p>管理者の確認画面は Windows が保護しているため、管理者として動くプログラムでも入力を送れません。この設定をオンにすると、SYSTEM 権限で動く小さなヘルパーが、確認画面が出ている間だけ代わりに入力します。</p>
+<ul>
+<li><p>オンにするとサービス <code>MonitorBridgeUac</code> を登録し、ヘルパーを <code>C:\Program Files\Monitor Bridge</code> に置きます。ヘルパーは配信PCの Monitor Bridge が管理者として動いている間だけ動き、Monitor Bridge を終了すると一緒に終わります。</p></li>
+<li><p>Monitor Bridge が管理者権限でない場合、オンにするときに管理者の確認が一度出ます。この画面はまだゲーミングPCから押せないので、配信PCにつないだマウスで <strong>はい</strong> を押してください。</p></li>
+<li><p><strong>注意:</strong> オンにすると、ゲーミングPCを操作する人が配信PCの管理者の確認で <strong>はい</strong> を押せます。ゲーミングPCを他の人と共有するならオフのままにしてください。</p></li>
+<li><p><strong>Monitor Bridge を削除する前に、この設定をオフにしてください。</strong> オフにするとサービスとヘルパーのファイルが消えます。</p></li>
+</ul>
 </section>
 <section><h2>トレイアイコン</h2>
 <table><thead><tr><th>色 / メニュー</th><th>意味</th></tr></thead><tbody>
@@ -172,13 +181,14 @@
 <tr><td>「향상된 보안 모드를 켜 주세요」（強化セキュリティモードをオンに）</td><td>片方のPCだけ強化セキュリティモードがオン</td><td>両方オンにするか、両方オフにする</td></tr>
 <tr><td>「비밀번호가 5번 틀려서 3분 동안 연결을 막았어요」（3分間ブロック）</td><td>強化セキュリティモードでパスワードを5回間違えた</td><td>パスワードを合わせてから3分待つ</td></tr>
 <tr><td>「저장된 비밀번호를 이 PC에서 열 수 없어요」（保存したパスワードを開けない）</td><td>強化セキュリティモードで保存した設定ファイルを別のPCや別の Windows アカウントに移した</td><td>設定でパスワードを入れ直す</td></tr>
+<tr><td>配信PCに管理者の確認画面（UAC）が出るとマウスが止まる</td><td>その画面は Windows が保護しているため、Monitor Bridge が管理者として動いていても入力が届きません</td><td>配信PCの設定で <strong>사용자 계정 컨트롤 창도 게임컴에서 조작</strong> をオンにする。配信PCの Monitor Bridge は管理者として動いている必要があります</td></tr>
 <tr><td>Ctrl+Alt+Del の後でキーが押されたまま</td><td>その画面ではキーを離した信号が見えない</td><td>Ctrl と Alt を一度ずつ押して離す</td></tr>
 </tbody></table>
 <p>問題があれば <code>%AppData%\MonitorBridge\log.txt</code> を確認してください。設定は同じフォルダーの <code>config.json</code> に保存されます。</p>
 </section>
 <section><h2>対応していないこと</h2>
 <ul>
-<li><p>UAC（管理者の確認）画面、Ctrl+Alt+Del 画面、サインイン画面の操作</p></li>
+<li><p>Ctrl+Alt+Del 画面、サインイン画面、ロック画面の操作（UAC 画面は設定をオンにすれば操作できます）</p></li>
 <li><p>配信PCに移った状態でのゲーム（ゲームはゲーミングPCで、ロックキーをオンに）</p></li>
 <li><p>3台以上のPC</p></li>
 <li><p>同じルーター（LAN）の外からの接続</p></li>

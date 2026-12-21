@@ -137,9 +137,18 @@
 <tr><td>파일 전송 속도</td><td>30MB/s</td><td>최대 1,000. 0 = 제한 없음. 두 PC 중 작은 쪽이 적용됨. <strong>속도 기준 보기</strong>를 누르면 기준이 펼쳐짐</td></tr>
 <tr><td>스트림덱 플러그인 설치</td><td>꺼짐</td><td>스트림덱 앱에 가두기·빠른 전환 버튼을 설치. 켜거나 끄고 저장하면 스트림덱 앱이 잠깐 꺼졌다가 다시 켜짐</td></tr>
 <tr><td>자동 실행</td><td></td><td>윈도우 로그인 때 실행. 송출컴은 관리자 권한으로</td></tr>
+<tr><td>사용자 계정 컨트롤 창도 게임컴에서 조작</td><td>꺼짐</td><td>송출컴에서만. 켜면 송출컴에 관리자 확인 창(사용자 계정 컨트롤)이 떠도 게임컴 마우스와 키보드로 누를 수 있음. 아래 <strong>사용자 계정 컨트롤 창 조작</strong> 참고</td></tr>
 <tr><td>모니터 배치</td><td></td><td>게임컴에서만. 실제 책상 위 순서대로</td></tr>
 </tbody></table>
 <p>연결에는 TCP 포트 <code>24850</code>을 씁니다.</p>
+<h3>사용자 계정 컨트롤 창 조작</h3>
+<p>송출컴에 관리자 확인 창이 뜨면 윈도우가 그 창을 보호해서, 관리자 권한 프로그램도 입력을 넣을 수 없습니다. 이 설정을 켜면 시스템 권한으로 도는 작은 도우미가 확인 창이 떠 있는 동안에만 대신 입력을 넣습니다.</p>
+<ul>
+<li><p>켜면 서비스 <code>MonitorBridgeUac</code>를 등록하고 도우미 파일을 <code>C:\Program Files\Monitor Bridge</code>에 넣습니다. 도우미는 송출컴 Monitor Bridge가 관리자 권한으로 켜져 있을 때만 돌고, Monitor Bridge가 꺼지면 같이 꺼집니다.</p></li>
+<li><p>Monitor Bridge가 관리자 권한이 아니면 켤 때 관리자 권한 확인 창이 한 번 뜹니다. 이 창은 아직 게임컴으로 누를 수 없으니 송출컴에 연결된 마우스로 <strong>예</strong>를 누르세요.</p></li>
+<li><p><strong>주의:</strong> 켜 두면 게임컴을 조작하는 사람이 송출컴의 관리자 확인 창에서 <strong>예</strong>를 누를 수 있습니다. 게임컴을 다른 사람과 같이 쓰면 켜지 마세요.</p></li>
+<li><p><strong>Monitor Bridge를 지우기 전에 이 설정을 먼저 끄세요.</strong> 끄면 서비스와 도우미 파일이 지워집니다.</p></li>
+</ul>
 </section>
 <section><h2>트레이 아이콘</h2>
 <table><thead><tr><th>색 / 메뉴</th><th>뜻</th></tr></thead><tbody>
@@ -171,13 +180,14 @@
 <tr><td>"향상된 보안 모드를 켜 주세요" 알림</td><td>한쪽 PC만 향상된 보안 모드를 켬</td><td>두 PC 모두 켜거나 모두 끄기</td></tr>
 <tr><td>"비밀번호가 5번 틀려서 3분 동안 연결을 막았어요"</td><td>향상된 보안 모드에서 비밀번호가 계속 틀림</td><td>두 PC 비밀번호를 맞춘 뒤 3분 기다리기</td></tr>
 <tr><td>"저장된 비밀번호를 이 PC에서 열 수 없어요"</td><td>향상된 보안 모드로 저장한 설정 파일을 다른 PC나 다른 윈도우 계정으로 옮겨 옴</td><td>설정 창에서 비밀번호를 다시 넣기</td></tr>
+<tr><td>송출컴에 관리자 확인 창(사용자 계정 컨트롤)이 뜨면 마우스가 멈춤</td><td>확인 창은 윈도우가 보호하는 화면이라 Monitor Bridge가 관리자 권한이어도 입력이 닿지 않습니다</td><td>송출컴 설정에서 <strong>사용자 계정 컨트롤 창도 게임컴에서 조작</strong>을 켜기. 송출컴 Monitor Bridge가 관리자 권한이어야 합니다</td></tr>
 <tr><td>Ctrl+Alt+Del 뒤에 키가 눌린 것처럼 동작</td><td>그 화면에서는 키를 뗀 신호를 볼 수 없음</td><td>Ctrl과 Alt를 한 번씩 눌렀다 떼기</td></tr>
 </tbody></table>
 <p>문제가 생기면 <code>%AppData%\MonitorBridge\log.txt</code>를 확인하세요. 설정은 같은 폴더의 <code>config.json</code>에 저장됩니다.</p>
 </section>
 <section><h2>지원하지 않는 것</h2>
 <ul>
-<li><p>UAC(관리자 권한 확인) 창, Ctrl+Alt+Del 화면, 로그인 화면 조작</p></li>
+<li><p>Ctrl+Alt+Del 화면, 로그인 화면, 잠금 화면 조작 (사용자 계정 컨트롤 창은 설정에서 켜면 조작할 수 있습니다)</p></li>
 <li><p>송출컴으로 넘어간 상태에서 게임하기 (게임은 게임컴에서 하고 가두기 키를 켜 두세요)</p></li>
 <li><p>PC 3대 이상</p></li>
 <li><p>같은 공유기(LAN) 밖에서 연결하기</p></li>

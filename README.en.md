@@ -160,9 +160,19 @@ You can also use hotkeys instead of the plugin. Pressing the lock or quick-switc
 | 파일 전송 속도 (file transfer speed) | 30MB/s | Up to 1,000. 0 = no limit. The smaller of the two PCs applies. **속도 기준 보기** (show speed guide) opens the guide |
 | Install Stream Deck plugin | Off | Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment |
 | Auto start | | Starts at Windows sign-in. Streaming PC as administrator |
+| 사용자 계정 컨트롤 창도 게임컴에서 조작 (control UAC prompts from the gaming PC) | Off | Streaming PC only. Lets the gaming PC's mouse and keyboard click admin prompts (UAC) on the streaming PC. See **Controlling UAC prompts** below |
 | 모니터 배치 (monitor layout) | | Gaming PC only. Match your desk |
 
 The connection uses TCP port `24850`.
+
+### Controlling UAC prompts
+
+Windows protects the admin prompt, so even a program running as administrator cannot send input to it. With this setting on, a small helper running as SYSTEM types the input instead, only while a prompt is open.
+
+- Turning it on registers the service `MonitorBridgeUac` and puts the helper in `C:\Program Files\Monitor Bridge`. The helper runs only while Monitor Bridge runs as administrator on the streaming PC, and it stops when Monitor Bridge stops.
+- If Monitor Bridge is not running as administrator, an admin prompt appears once when you turn it on. The gaming PC cannot click that one yet: click **Yes** with a mouse plugged into the streaming PC.
+- **Caution:** with it on, whoever uses the gaming PC can click **Yes** on the streaming PC's admin prompts. Leave it off if you share the gaming PC.
+- **Turn this setting off before you delete Monitor Bridge.** Turning it off removes the service and the helper file.
 
 ## Tray icon
 
@@ -197,13 +207,14 @@ The connection uses TCP port `24850`.
 | "향상된 보안 모드를 켜 주세요" (turn on enhanced security mode) | Only one PC has enhanced security mode on | Turn it on, or off, on both PCs |
 | "비밀번호가 5번 틀려서 3분 동안 연결을 막았어요" (blocked for 3 minutes) | Wrong password 5 times in enhanced security mode | Make the passwords match, then wait 3 minutes |
 | "저장된 비밀번호를 이 PC에서 열 수 없어요" (saved password can't be opened) | A config saved in enhanced security mode was moved from another PC or Windows account | Enter the password again in the settings |
+| The mouse freezes when an admin prompt (UAC) opens on the streaming PC | Windows protects that prompt, so input does not reach it even when Monitor Bridge runs as administrator | Turn on **사용자 계정 컨트롤 창도 게임컴에서 조작** on the streaming PC. Monitor Bridge there must run as administrator |
 | Keys act stuck after Ctrl+Alt+Del | Key releases can't be seen on that screen | Press and release Ctrl and Alt once |
 
 If something goes wrong, check `%AppData%\MonitorBridge\log.txt`. Settings are saved in `config.json` in the same folder.
 
 ## Not supported
 
-- UAC prompts, the Ctrl+Alt+Del screen, the sign-in screen
+- The Ctrl+Alt+Del screen, the sign-in screen, the lock screen (UAC prompts work once you turn on the setting)
 - Gaming while the cursor is on the streaming PC (game on the gaming PC with the lock key on)
 - Three or more PCs
 - Connecting outside the same router (LAN)
