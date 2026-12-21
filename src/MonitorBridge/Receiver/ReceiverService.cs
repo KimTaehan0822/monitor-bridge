@@ -18,6 +18,9 @@ internal sealed class ReceiverService : IDisposable
     readonly Action<string> _notify;
     readonly CancellationTokenSource _cts = new();
     readonly InputInjector _injector = new();
+    readonly IInputSink _input; // _injector, or a route that hands input to the UAC helper while a prompt is open
+    readonly UacLink? _uac;
+    readonly InputRoute? _route;
     readonly MouseKeysGuard _mouseKeys = MouseKeysGuard.ForThisPc(); // no mouse plugged in: Windows hides the cursor
     TcpListener? _listener;
     volatile PeerConnection? _conn;
@@ -33,10 +36,19 @@ internal sealed class ReceiverService : IDisposable
     public event Action<BridgeState>? BridgeStateChanged;
     public PeerConnection? Connection => _conn;
 
-    public ReceiverService(AppConfig cfg, Action<string> notify)
+    /// <param name="uac">Pipe to the UAC prompt helper when that setting is on; owned by the caller.</param>
+    public ReceiverService(AppConfig cfg, Action<string> notify, UacLink? uac = null)
     {
         _cfg = cfg;
         _notify = notify;
+        _uac = uac;
+        if (uac is null) _input = _injector;
+        else
+        {
+            _route = new InputRoute(_injector, uac);
+            uac.PromptChanged += _route.SetPrompt;
+            _input = _route;
+        }
     }
 
     public void Start()
@@ -161,7 +173,7 @@ internal sealed class ReceiverService : IDisposable
             if (ReferenceEquals(_conn, conn))
             {
                 _conn = null;
-                _injector.ReleaseAll();
+                _input.ReleaseAll();
                 CursorHider.Restore();
                 Log.Info("host disconnected");
                 ConnectedChanged?.Invoke(false);
@@ -174,13 +186,13 @@ internal sealed class ReceiverService : IDisposable
     {
         switch (m)
         {
-            case CursorEnter e: _mouseKeys.Update(); CursorHider.Restore(); _injector.MoveTo(e.OsX, e.OsY); break;
-            case CursorMove mv: _injector.MoveTo(mv.OsX, mv.OsY); break;
+            case CursorEnter e: _mouseKeys.Update(); CursorHider.Restore(); _input.MoveTo(e.OsX, e.OsY); break;
+            case CursorMove mv: _input.MoveTo(mv.OsX, mv.OsY); break;
             case CursorLeave: HideCursor(); break;
-            case MouseButton b: _injector.Button(b.Button, b.Down); break;
-            case MouseWheel w: _injector.Wheel(w.Horizontal, w.Delta); break;
-            case Key k: _injector.Key(k.ScanCode, k.Extended, k.Down, k.Vk); break;
-            case ReleaseAll: _injector.ReleaseAll(); break;
+            case MouseButton b: _input.Button(b.Button, b.Down); break;
+            case MouseWheel w: _input.Wheel(w.Horizontal, w.Delta); break;
+            case Key k: _input.Key(k.ScanCode, k.Extended, k.Down, k.Vk); break;
+            case ReleaseAll: _input.ReleaseAll(); break;
             case HotkeyConfig hc: _relay.Configure(hc); break;
             case PeerState ps: BridgeStateChanged?.Invoke(new BridgeState(true, ps.Locked, ps.Remote)); break;
             default: MessageReceived?.Invoke(m); break;
@@ -193,10 +205,11 @@ internal sealed class ReceiverService : IDisposable
     public void Dispose()
     {
         SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+        if (_uac is not null && _route is not null) _uac.PromptChanged -= _route.SetPrompt;
         _cts.Cancel();
         _listener?.Stop();
         _localMouse?.Dispose();
-        _injector.ReleaseAll();
+        _input.ReleaseAll();
         CursorHider.Restore();
         _mouseKeys.Release();
     }
