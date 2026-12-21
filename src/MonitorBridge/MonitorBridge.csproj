@@ -2,6 +2,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MonitorBridge.Core\MonitorBridge.Core.csproj" />
+    <!-- Built first, then its exe is embedded below. It is a net48 exe of its own: none of our publish settings go to it. -->
+    <ProjectReference Include="..\MonitorBridge.UacHelper\MonitorBridge.UacHelper.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" SetTargetFramework="TargetFramework=net48" UndefineProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;IncludeNativeLibrariesForSelfExtract;EnableCompressionInSingleFile" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -35,5 +37,6 @@
   <ItemGroup>
     <!-- Built by streamdeck/: npm run pack. -->
     <EmbeddedResource Include="StreamDeck\monitor-bridge.streamDeckPlugin" LogicalName="StreamDeckPlugin" />
+    <EmbeddedResource Include="..\MonitorBridge.UacHelper\bin\$(Configuration)\net48\MonitorBridge.UacHelper.exe" LogicalName="UacHelper" />
   </ItemGroup>
 </Project>

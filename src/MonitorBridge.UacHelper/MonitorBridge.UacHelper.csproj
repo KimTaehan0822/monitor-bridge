@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Runs as SYSTEM: plain .NET Framework exe, nothing unpacked to a temp folder at run time. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyTitle>Monitor Bridge UAC helper</AssemblyTitle>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+    <Reference Include="System.ServiceProcess" />
+  </ItemGroup>
+
+  <!-- Same input code as Monitor Bridge itself, so coordinates, keys and Tag never drift apart. -->
+  <ItemGroup>
+    <Compile Include="..\MonitorBridge\Native\Win32.cs" Link="Shared\Win32.cs" />
+    <Compile Include="..\MonitorBridge\Receiver\InputInjector.cs" Link="Shared\InputInjector.cs" />
+    <Compile Include="..\MonitorBridge\Receiver\IInputSink.cs" Link="Shared\IInputSink.cs" />
+    <Compile Include="..\MonitorBridge.Core\Protocol\MouseButtonKind.cs" Link="Shared\MouseButtonKind.cs" />
+    <Compile Include="..\MonitorBridge.Core\Uac\UacCommand.cs" Link="Shared\UacCommand.cs" />
+    <Compile Include="..\MonitorBridge.Core\Uac\PromptGate.cs" Link="Shared\PromptGate.cs" />
+  </ItemGroup>
+</Project>
