@@ -2,8 +2,6 @@ using MonitorBridge.Core.Layout;
 
 namespace MonitorBridge.Core.Protocol;
 
-public enum MouseButtonKind : byte { Left, Right, Middle, X1, X2 }
-
 public abstract record Message;
 public sealed record MonitorList(MonitorInfo[] Monitors) : Message;
 public sealed record CursorEnter(int OsX, int OsY) : Message;

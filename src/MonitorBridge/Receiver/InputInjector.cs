@@ -5,10 +5,10 @@ using MonitorBridge.Native;
 namespace MonitorBridge.Receiver;
 
 /// <summary>Injects input with SendInput and remembers what is held so it can all be released.</summary>
-internal sealed class InputInjector
+internal sealed class InputInjector : IInputSink
 {
     /// <summary>Marks every input we inject, so our hooks skip it but still see input other programs (Stream Deck) inject.</summary>
-    public static readonly IntPtr Tag = 0x4D425247; // "MBRG"
+    public static readonly IntPtr Tag = (IntPtr)0x4D425247; // "MBRG"
 
     readonly HashSet<(ushort, bool, ushort)> _keys = new();
     readonly HashSet<MouseButtonKind> _buttons = new();
