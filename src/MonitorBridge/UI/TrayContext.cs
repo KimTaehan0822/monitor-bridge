@@ -22,6 +22,9 @@ internal sealed class TrayContext : ApplicationContext
     ClipboardSync? _clipboard;
     // One for the app's lifetime, so the Stream Deck plugin stays connected when settings restart the services.
     readonly StreamDeckPipe _pipe = new(StreamDeckPipe.DefaultName);
+    // Lives as long as the app, like the Stream Deck pipe: saving settings does not restart the helper.
+    UacLink? _uac;
+    readonly Lazy<UacHelperSetup> _uacSetup = new(UacHelperSetup.ForThisPc);
     readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
     string _statusText = "Monitor Bridge";
     Core.Net.PeerConnection? _lastConn;
@@ -144,7 +147,8 @@ internal sealed class TrayContext : ApplicationContext
             }
             else
             {
-                _receiver = new ReceiverService(_cfg, Notify);
+                SyncUacLink();
+                _receiver = new ReceiverService(_cfg, Notify, _uac);
                 _receiver.ConnectedChanged += c => OnUi(() => SetStatus(c ? HostStatus.Connected : HostStatus.Disconnected));
                 _receiver.BridgeStateChanged += _pipe.Publish;
                 _receiver.MessageReceived += _clipboard.OnMessage;
@@ -171,6 +175,27 @@ internal sealed class TrayContext : ApplicationContext
             Log.Error(e);
             Notify($"포트 {_cfg.Port}을(를) 열지 못했어요. 다른 프로그램이 쓰고 있는지 확인하거나 설정에서 포트를 바꿔 주세요.");
         }
+    }
+
+    /// <summary>The UAC helper link exists only on an elevated stream PC with the setting on.</summary>
+    void SyncUacLink()
+    {
+        bool want = _cfg.Role == Role.Receiver && AutoStart.IsAdmin() && _uacSetup.Value.IsInstalled();
+        if (want && _uac is null)
+        {
+            int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            _uac = new UacLink(UacLink.DefaultName, () => _uacSetup.Value.UpdateAndStart(session),
+                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+                Notify, TimeSpan.FromSeconds(5));
+            _uac.Start();
+        }
+        else if (!want) CloseUacLink();
+    }
+
+    void CloseUacLink()
+    {
+        _uac?.Dispose();
+        _uac = null;
     }
 
     void StopServices()
@@ -322,7 +347,14 @@ internal sealed class TrayContext : ApplicationContext
                 Notify("자동 실행 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
             }
             if (next.StreamDeckPlugin != _cfg.StreamDeckPlugin) SetStreamDeck(next.StreamDeckPlugin);
-            if (_clipboard is not null && SameConnection(_cfg, next))
+            bool uacChanged = next.Role == Role.Receiver && _settings.UacHelper != _uacSetup.Value.IsInstalled();
+            if (uacChanged)
+            {
+                if (!_settings.UacHelper) CloseUacLink(); // the helper ends with its pipe; then its files can go
+                if (!_uacSetup.Value.Set(_settings.UacHelper))
+                    Notify("사용자 계정 컨트롤 창 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
+            }
+            if (_clipboard is not null && SameConnection(_cfg, next) && !uacChanged)
             {
                 // Nothing the link depends on changed: apply in place and keep the connection.
                 // The services hold this same _cfg object, so update it rather than replacing it.
@@ -378,6 +410,7 @@ internal sealed class TrayContext : ApplicationContext
         _tick.Stop();
         _pasteChannel?.Dispose();
         StopServices();
+        CloseUacLink();
         _pipe.Dispose();
         CursorHider.Restore();
         _icon.Visible = false;

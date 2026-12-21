@@ -17,6 +17,8 @@ static class Program
         if (args.Contains("--selftest")) { SelfTest(); return; }
         int auto = Array.IndexOf(args, "--autostart");
         if (auto >= 0 && auto + 1 < args.Length) { Environment.Exit(UI.AutoStart.ApplyElevated(args[auto + 1] == "on") ? 0 : 1); return; }
+        int uac = Array.IndexOf(args, "--uac-helper");
+        if (uac >= 0 && uac + 1 < args.Length) { Environment.Exit(UacHelperSetup.ForThisPc().ApplyElevated(args[uac + 1] == "on") ? 0 : 1); return; }
         int render = Array.IndexOf(args, "--render-settings");
         if (render >= 0 && render + 1 < args.Length) { RenderSettings(args[render + 1], args.Contains("--receiver"), args.Contains("--same-limit"), args.Contains("--speed-guide"), args.Contains("--enhanced")); return; }
         int rc = Array.IndexOf(args, "--render-confirm");

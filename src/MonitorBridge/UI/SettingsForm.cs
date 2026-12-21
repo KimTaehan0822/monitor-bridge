@@ -50,6 +50,12 @@ internal sealed class SettingsForm : Form
     readonly CheckBox _streamDeck = new() { Text = "스트림덱 플러그인 설치", AutoSize = true };
     readonly Label _streamDeckHint = new() { AutoSize = true, ForeColor = SystemColors.GrayText };
     readonly CheckBox _autoStart = new() { Text = "윈도우 로그인 시 관리자 권한으로 자동 실행", AutoSize = true };
+    readonly CheckBox _uacHelper = new() { Text = "사용자 계정 컨트롤 창도 게임컴에서 조작", AutoSize = true };
+    readonly Label _uacHint = new()
+    {
+        Text = "켜면 게임컴에서 이 PC의 관리자 확인 창을 누를 수 있어요.\n게임컴을 다른 사람과 같이 쓰면 켜지 마세요.",
+        AutoSize = true, MaximumSize = new Size(520, 0), ForeColor = SystemColors.GrayText,
+    };
     static readonly Color Warn = ColorTranslator.FromHtml("#C0392B");
     readonly Label _error = new() { AutoSize = true, ForeColor = Warn };
     readonly Label _limitWarn = new() { AutoSize = true, ForeColor = Warn, Visible = false };
@@ -73,6 +79,8 @@ internal sealed class SettingsForm : Form
     public AppConfig? Result { get; private set; }
     /// <summary>Closed with the restart-as-admin button: nothing is saved, the caller restarts the app.</summary>
     public bool RestartRequested { get; private set; }
+    /// <summary>The UAC prompt checkbox when saved. Lives in the installed service, not in AppConfig.</summary>
+    public bool UacHelper { get; private set; }
     /// <summary>True while a hotkey box is waiting for a key: the game PC must not act on its own hotkeys then.</summary>
     public event Action<bool>? CapturingKeys;
 
@@ -105,6 +113,7 @@ internal sealed class SettingsForm : Form
         _fileLimit.Value = Math.Clamp(cfg.FileSizeLimitMB, 1, MaxFileLimitMB);
         _speedLimit.Value = Math.Clamp(cfg.FileSpeedLimitMBps, 0, MaxSpeedMBps);
         _autoStart.Checked = cfg.AutoStart;
+        _uacHelper.Checked = Shared.UacHelperSetup.ForThisPc().IsInstalled();
         _startLocked.Checked = cfg.StartLocked;
         bool streamDeck = new Shared.StreamDeckInstaller(Shared.StreamDeckInstaller.DefaultPluginsRoot, Shared.StreamDeckInstaller.Embedded).StreamDeckPresent;
         _streamDeck.Checked = cfg.StreamDeckPlugin;
@@ -174,6 +183,8 @@ internal sealed class SettingsForm : Form
         Row("", _streamDeck);
         Row("", _streamDeckHint);
         Row("", _autoStart);
+        Row("", _uacHelper);
+        Row("", _uacHint);
         _adminWarn.Margin = Padding.Empty;
         _adminRestart.Margin = new Padding(0, 4, 0, 0);
         _adminBox.Controls.Add(_adminWarn);
@@ -311,6 +322,7 @@ internal sealed class SettingsForm : Form
     {
         foreach (var c in _hostOnly) c.Visible = _host.Checked;
         _hideCursor.Visible = _hideCursorHint.Visible = _receiver.Checked; // only the stream PC hides its own cursor
+        _uacHelper.Visible = _uacHint.Visible = _receiver.Checked; // prompts on the game PC take its own mouse
         // Both PCs need admin rights: games (game PC) and installers / admin OBS (stream PC) ignore us otherwise.
         _adminBox.Visible = !AutoStart.IsAdmin();
         _adminWarn.Text = Shared.AdminNotice.Settings(_host.Checked ? Role.Host : Role.Receiver);
@@ -356,6 +368,7 @@ internal sealed class SettingsForm : Form
             StartLocked = _startLocked.Checked,
             Placements = _canvas?.Placements.ToList() ?? _source.Placements,
         };
+        UacHelper = _uacHelper.Checked;
         DialogResult = DialogResult.OK;
     }
 
