@@ -1,0 +1,283 @@
+use crate::layout::monitor_info::Placement;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Seals and opens the password on disk (DPAPI on Windows, see `mb_win::dpapi`).
+pub trait Vault {
+    fn protect(&self, text: &str) -> String;
+    /// `None` when the text was sealed on another PC or account, or is not sealed text at all.
+    fn try_unprotect(&self, sealed: &str) -> Option<String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Role {
+    #[default]
+    Host,
+    Receiver,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AppConfig {
+    pub role: Role,
+    pub password: String,
+    pub receiver_address: String,
+    pub port: i32,
+    pub lock_hotkey: String,
+    pub quick_switch_hotkey: String,
+    #[serde(rename = "FileSizeLimitMB")]
+    pub file_size_limit_mb: i32,
+    /// Most MB/s this PC sends files at; 0 = no limit.
+    #[serde(rename = "FileSpeedLimitMBps")]
+    pub file_speed_limit_mbps: i32,
+    pub auto_start: bool,
+    pub placements: Vec<Placement>,
+    /// Stream PC: hide its cursor while the game PC's cursor is elsewhere.
+    pub hide_receiver_cursor: bool,
+    pub stream_deck_plugin: bool,
+    /// Game PC: lock the cursor here as soon as the app starts.
+    pub start_locked: bool,
+    /// Password sealed on disk, 8+ characters, lockout after wrong tries. Both PCs must match.
+    pub enhanced_security: bool,
+    #[serde(skip)]
+    password_unreadable: bool,
+    /// The file as read, so keys this build does not know survive a save (a C# build can still read them).
+    #[serde(skip)]
+    raw: Map<String, Value>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            role: Role::Host,
+            password: String::new(),
+            receiver_address: String::new(),
+            port: 24850,
+            lock_hotkey: "Scroll".into(),
+            quick_switch_hotkey: "Ctrl+Alt+Oem3".into(),
+            file_size_limit_mb: 500,
+            file_speed_limit_mbps: 30,
+            auto_start: false,
+            placements: Vec::new(),
+            hide_receiver_cursor: true,
+            stream_deck_plugin: false,
+            start_locked: false,
+            enhanced_security: false,
+            password_unreadable: false,
+            raw: Map::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub const ENHANCED_MIN_PASSWORD: usize = 8;
+
+    /// The sealed password could not be opened here (config copied from another PC or account).
+    pub fn password_unreadable(&self) -> bool {
+        self.password_unreadable
+    }
+
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+        base.join("MonitorBridge").join("config.json")
+    }
+
+    /// Missing file gives defaults; a corrupt file is moved to .bak and defaults are returned.
+    pub fn load(path: &Path, vault: &dyn Vault) -> AppConfig {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return AppConfig::default();
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        let parsed = serde_json::from_str::<Value>(text).and_then(|v| {
+            let cfg = if v.is_null() { AppConfig::default() } else { serde_json::from_value::<AppConfig>(v.clone())? };
+            Ok((cfg, v))
+        });
+        let Ok((mut cfg, v)) = parsed else {
+            let mut bak = path.as_os_str().to_owned();
+            bak.push(".bak");
+            let _ = std::fs::rename(path, bak);
+            return AppConfig::default();
+        };
+        if let Value::Object(map) = v {
+            if let Some(Value::String(s)) = map.get("ProtectedPassword").filter(|s| s.as_str().is_some_and(|s| !s.is_empty())) {
+                let plain = vault.try_unprotect(s);
+                cfg.password_unreadable = plain.is_none();
+                cfg.password = plain.unwrap_or_default();
+            }
+            cfg.raw = map;
+        }
+        cfg
+    }
+
+    pub fn save(&self, path: &Path, vault: &dyn Vault) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut map = self.raw.clone();
+        let Value::Object(known) = serde_json::to_value(self)? else { unreachable!() };
+        map.extend(known);
+        map.remove("ProtectedPassword");
+        if self.enhanced_security {
+            let sealed = vault.protect(&self.password);
+            if sealed.is_empty() {
+                return Err(io::Error::other("비밀번호를 암호화하지 못했어요"));
+            }
+            map.insert("Password".into(), "".into()); // older builds read this one; empty makes them ask for the password
+            map.insert("ProtectedPassword".into(), sealed.into());
+        }
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(map))?)?;
+        std::fs::rename(tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not real encryption: "sealed:" + text, so tests need no Windows.
+    struct Fake;
+    impl Vault for Fake {
+        fn protect(&self, t: &str) -> String { format!("sealed:{t}") }
+        fn try_unprotect(&self, s: &str) -> Option<String> { s.strip_prefix("sealed:").map(String::from) }
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mb-cfg-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn load_missing_file_returns_defaults() {
+        let c = AppConfig::load(&dir("missing").join("none.json"), &Fake);
+        assert_eq!(c.port, 24850);
+        assert_eq!(c.lock_hotkey, "Scroll");
+        assert_eq!(c.quick_switch_hotkey, "Ctrl+Alt+Oem3");
+        assert_eq!(c.file_size_limit_mb, 500);
+        assert_eq!(c.file_speed_limit_mbps, 30);
+        assert_eq!(c.role, Role::Host);
+        assert!(c.hide_receiver_cursor);
+        assert!(!c.stream_deck_plugin);
+        assert!(!c.start_locked); // older configs keep starting unlocked
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let p = dir("rt").join("sub/config.json");
+        let mut c = AppConfig {
+            role: Role::Receiver, password: "pw".into(), receiver_address: "192.168.0.5".into(),
+            auto_start: true, file_speed_limit_mbps: 0, stream_deck_plugin: true, start_locked: true,
+            ..Default::default()
+        };
+        c.placements.push(Placement { key: "game/X".into(), x: 10, y: -20 });
+        c.save(&p, &Fake).unwrap();
+        let back = AppConfig::load(&p, &Fake);
+        assert_eq!(back.role, Role::Receiver);
+        assert_eq!(back.password, "pw");
+        assert_eq!(back.receiver_address, "192.168.0.5");
+        assert!(back.auto_start && back.stream_deck_plugin && back.start_locked);
+        assert_eq!(back.file_speed_limit_mbps, 0); // 0 = no limit, kept as chosen
+        assert_eq!(back.placements, vec![Placement { key: "game/X".into(), x: 10, y: -20 }]);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("\"Role\": \"Receiver\"") && text.contains("\"FileSizeLimitMB\": 500") && text.contains("\"FileSpeedLimitMBps\": 0"));
+        assert!(!text.starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn save_load_empty_hotkeys_stay_empty() {
+        let p = dir("hk").join("hk.json");
+        AppConfig { lock_hotkey: "".into(), quick_switch_hotkey: "".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        let back = AppConfig::load(&p, &Fake);
+        assert_eq!(back.lock_hotkey, ""); // "not used", not the default Scroll Lock
+        assert_eq!(back.quick_switch_hotkey, "");
+    }
+
+    #[test]
+    fn defaults_speed_is_30() {
+        assert_eq!(AppConfig::default().file_speed_limit_mbps, 30);
+    }
+
+    #[test]
+    fn load_old_file_without_speed_uses_30() {
+        let p = dir("old").join("old.json");
+        std::fs::write(&p, r#"{ "Role": "Receiver", "FileSizeLimitMB": 800 }"#).unwrap();
+        let back = AppConfig::load(&p, &Fake);
+        assert_eq!(back.file_size_limit_mb, 800);
+        assert_eq!(back.file_speed_limit_mbps, 30); // not 0, which would mean no limit
+    }
+
+    #[test]
+    fn load_reads_file_with_bom() {
+        let p = dir("bom").join("c.json");
+        std::fs::write(&p, "\u{feff}{ \"Port\": 1234 }").unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).port, 1234);
+    }
+
+    #[test]
+    fn corrupt_file_moves_to_bak() {
+        let p = dir("bad").join("config.json");
+        std::fs::write(&p, "{ not json").unwrap();
+        let c = AppConfig::load(&p, &Fake);
+        assert_eq!(c.port, 24850);
+        assert!(p.with_extension("json.bak").exists());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn unknown_keys_are_kept() {
+        let p = dir("unk").join("config.json");
+        std::fs::write(&p, r#"{ "Port": 1, "FutureThing": { "a": [1, 2] }, "Other": "x" }"#).unwrap();
+        let mut c = AppConfig::load(&p, &Fake);
+        c.port = 2;
+        c.save(&p, &Fake).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["FutureThing"]["a"][1], 2);
+        assert_eq!(v["Other"], "x");
+        assert_eq!(v["Port"], 2);
+    }
+
+    #[test]
+    fn korean_path_roundtrip() {
+        let p = dir("kr").join("김태한").join("MonitorBridge").join("config.json");
+        AppConfig { receiver_address: "송출컴".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).receiver_address, "송출컴");
+    }
+
+    #[test]
+    fn enhanced_saves_empty_password_and_sealed() {
+        let p = dir("enh").join("config.json");
+        AppConfig { enhanced_security: true, password: "longpassword".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("\"Password\": \"\""));
+        assert!(text.contains("\"ProtectedPassword\": \"sealed:longpassword\""));
+        let back = AppConfig::load(&p, &Fake);
+        assert_eq!(back.password, "longpassword");
+        assert!(!back.password_unreadable());
+    }
+
+    #[test]
+    fn unreadable_sealed_password_is_flagged() {
+        let p = dir("unr").join("config.json");
+        std::fs::write(&p, r#"{ "EnhancedSecurity": true, "ProtectedPassword": "garbage" }"#).unwrap();
+        let back = AppConfig::load(&p, &Fake);
+        assert_eq!(back.password, "");
+        assert!(back.password_unreadable());
+    }
+
+    #[test]
+    fn turning_enhanced_off_drops_the_sealed_copy() {
+        let p = dir("off").join("config.json");
+        std::fs::write(&p, r#"{ "ProtectedPassword": "sealed:old" }"#).unwrap();
+        let mut c = AppConfig::load(&p, &Fake);
+        c.password = "new".into();
+        c.save(&p, &Fake).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("ProtectedPassword"));
+        assert!(text.contains("\"Password\": \"new\""));
+    }
+}
