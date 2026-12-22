@@ -20,19 +20,20 @@ pub enum LocalAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouterResult {
     pub block: bool,
-    pub to_remote: Vec<Message>,
+    /// (pc_id of the PC to send to, message)
+    pub out: Vec<(String, Message)>,
     pub local: Vec<LocalAction>,
 }
 
 impl RouterResult {
     fn pass() -> Self {
-        Self { block: false, to_remote: vec![], local: vec![] }
+        Self { block: false, out: vec![], local: vec![] }
     }
     fn swallow() -> Self {
-        Self { block: true, to_remote: vec![], local: vec![] }
+        Self { block: true, out: vec![], local: vec![] }
     }
-    fn forward(m: Message) -> Self {
-        Self { block: true, to_remote: vec![m], local: vec![] }
+    fn forward(pc_id: &str, m: Message) -> Self {
+        Self { block: true, out: vec![(pc_id.into(), m)], local: vec![] }
     }
 }
 
@@ -148,7 +149,7 @@ impl InputRouter {
         let (_, ox, oy) = self.layout.to_os(target);
         self.prev_os = (ox, oy);
         self.edge_pushes = 0;
-        RouterResult { block: true, to_remote: vec![], local: vec![LocalAction::Warp { os_x: ox, os_y: oy }] }
+        RouterResult { block: true, out: vec![], local: vec![LocalAction::Warp { os_x: ox, os_y: oy }] }
     }
 
     /// The move stays on the host. A point outside every monitor gets clamped by Windows, so remember the clamped point.
@@ -173,7 +174,7 @@ impl InputRouter {
         self.position = target;
         RouterResult {
             block: true,
-            to_remote: vec![Message::CursorEnter { os_x: ox, os_y: oy }],
+            out: vec![(self.active_pc_id.clone(), Message::CursorEnter { os_x: ox, os_y: oy })],
             local: vec![release, LocalAction::ParkAndHide { os_x: self.park.0, os_y: self.park.1 }],
         }
     }
@@ -190,22 +191,40 @@ impl InputRouter {
         if tm.info.pc_id == self.host_pc_id {
             return self.leave_remote(target, true);
         }
-        // shortcut: one remote PC only; a second remote PC's monitor is treated as the same peer. Upgrade with multi-PC support.
+        if tm.info.pc_id != self.active_pc_id {
+            return self.cross_remote(target); // never mid-drag: the remote OS layout holds only the active PC
+        }
         self.position = target;
-        RouterResult::forward(Message::CursorMove { os_x: ox, os_y: oy })
+        RouterResult::forward(&self.active_pc_id, Message::CursorMove { os_x: ox, os_y: oy })
+    }
+
+    /// Receiver to receiver: the game PC's cursor stays parked and hidden.
+    fn cross_remote(&mut self, target: VPoint) -> RouterResult {
+        self.end_remote_lock();
+        self.last.insert(self.active_pc_id.clone(), self.position);
+        self.take_held(); // the PC being left releases via ReleaseAll
+        let (tm, ox, oy) = self.layout.to_os(target);
+        let left = std::mem::replace(&mut self.active_pc_id, tm.info.pc_id);
+        self.position = target;
+        let out = vec![
+            (left.clone(), Message::ReleaseAll),
+            (left, Message::CursorLeave),
+            (self.active_pc_id.clone(), Message::CursorEnter { os_x: ox, os_y: oy }),
+        ];
+        RouterResult { block: true, out, local: vec![] }
     }
 
     fn leave_remote(&mut self, host_target: VPoint, notify_remote: bool) -> RouterResult {
         self.end_remote_lock();
         self.last.insert(self.active_pc_id.clone(), self.position);
         self.take_held(); // remote side releases via ReleaseAll
-        self.active_pc_id = self.host_pc_id.clone();
+        let left = std::mem::replace(&mut self.active_pc_id, self.host_pc_id.clone());
         self.position = host_target;
         let (_, ox, oy) = self.layout.to_os(host_target);
         self.prev_os = (ox, oy);
         self.edge_pushes = 0;
-        let to_remote = if notify_remote { vec![Message::ReleaseAll, Message::CursorLeave] } else { vec![] };
-        RouterResult { block: true, to_remote, local: vec![LocalAction::UnparkAndShow { os_x: ox, os_y: oy }] }
+        let out = if notify_remote { vec![(left.clone(), Message::ReleaseAll), (left, Message::CursorLeave)] } else { vec![] };
+        RouterResult { block: true, out, local: vec![LocalAction::UnparkAndShow { os_x: ox, os_y: oy }] }
     }
 
     fn take_held(&mut self) -> LocalAction {
@@ -230,11 +249,11 @@ impl InputRouter {
         } else if self.drag_os && self.held_buttons.is_empty() {
             self.leave_remote_os();
         }
-        if self.is_remote() { RouterResult::forward(Message::MouseButton { button: b, down }) } else { RouterResult::pass() }
+        if self.is_remote() { RouterResult::forward(&self.active_pc_id, Message::MouseButton { button: b, down }) } else { RouterResult::pass() }
     }
 
     pub fn on_wheel(&mut self, horizontal: bool, delta: i32) -> RouterResult {
-        if self.is_remote() { RouterResult::forward(Message::MouseWheel { horizontal, delta }) } else { RouterResult::pass() }
+        if self.is_remote() { RouterResult::forward(&self.active_pc_id, Message::MouseWheel { horizontal, delta }) } else { RouterResult::pass() }
     }
 
     pub fn on_key(&mut self, scan: u16, extended: bool, down: bool, vk: u16) -> RouterResult {
@@ -244,7 +263,7 @@ impl InputRouter {
             return if self.is_remote() { RouterResult::swallow() } else { RouterResult::pass() };
         }
         if self.is_remote() {
-            RouterResult::forward(Message::Key { scan_code: scan, extended, down, vk })
+            RouterResult::forward(&self.active_pc_id, Message::Key { scan_code: scan, extended, down, vk })
         } else {
             RouterResult::pass()
         }
@@ -319,40 +338,74 @@ impl InputRouter {
         }
     }
 
-    pub fn quick_switch(&mut self) -> RouterResult {
-        if self.drag_os {
-            return RouterResult::swallow(); // leaving mid-drag would drop the dragged window; a lock is left (leave_remote unlocks)
+    /// Goes to the PC after the current one in `order` (the PC table, game PC included), skipping PCs without a monitor.
+    pub fn cycle(&mut self, order: &[String]) -> RouterResult {
+        let n = order.len();
+        let start = order.iter().position(|p| *p == self.active_pc_id).map_or(0, |i| i + 1);
+        let next = (0..n).map(|k| &order[(start + k) % n]).find(|p| **p != self.active_pc_id && self.has_monitor(p));
+        match next {
+            Some(pc) => self.switch_to(&pc.clone()),
+            None => RouterResult::pass(),
         }
-        if self.is_remote() {
-            let t = self.last_or_center(&self.host_pc_id.clone());
+    }
+
+    /// Jumps to that PC's last spot, or the center of its first monitor. A lock is left (leaving unlocks).
+    pub fn switch_to(&mut self, pc_id: &str) -> RouterResult {
+        if pc_id == self.active_pc_id || !self.has_monitor(pc_id) {
+            return RouterResult::pass();
+        }
+        if self.drag_os {
+            return RouterResult::swallow(); // leaving mid-drag would drop the dragged window
+        }
+        if pc_id == self.host_pc_id {
+            let t = self.last_or_center(pc_id);
             return self.leave_remote(t, true);
         }
-        let Some(remote) = self.layout.monitors.iter().find(|m| m.info.pc_id != self.host_pc_id).map(|m| m.info.pc_id.clone()) else {
-            return RouterResult::pass();
-        };
+        if self.is_remote() {
+            self.end_remote_lock(); // position back on the desk layout before it is remembered
+            let t = self.last_or_center(pc_id);
+            return self.cross_remote(t);
+        }
         let host_mon = self.layout.monitor_at(self.position);
-        let t = self.last_or_center(&remote);
+        let t = self.last_or_center(pc_id);
         self.enter_remote(t, self.position, host_mon)
     }
 
+    /// The game PC first, then every other PC with a monitor, in layout order.
+    pub fn pc_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.host_pc_id.clone()];
+        for m in &self.layout.monitors {
+            if !ids.contains(&m.info.pc_id) {
+                ids.push(m.info.pc_id.clone());
+            }
+        }
+        ids
+    }
+
+    fn has_monitor(&self, pc_id: &str) -> bool {
+        self.layout.monitors.iter().any(|m| m.info.pc_id == pc_id)
+    }
+
+    /// Callers check `has_monitor` first.
     fn last_or_center(&self, pc_id: &str) -> VPoint {
         match self.last.get(pc_id) {
             Some(p) if self.layout.monitor_at(*p).is_some_and(|m| m.info.pc_id == pc_id) => *p,
-            _ => self.layout.monitors.iter().find(|m| m.info.pc_id == pc_id).expect("monitor of pc").center(),
+            _ => self.layout.monitors.iter().find(|m| m.info.pc_id == pc_id).map_or(self.position, |m| m.center()),
         }
     }
 
-    /// Returns the cursor to the host and drops remote monitors until the next layout arrives.
-    pub fn on_disconnected(&mut self) -> RouterResult {
-        let res = if self.is_remote() {
+    /// Drops that PC's monitors until its next layout arrives. The cursor comes home only if it was there.
+    pub fn on_disconnected(&mut self, pc_id: &str) -> RouterResult {
+        if pc_id == self.host_pc_id {
+            return RouterResult::pass();
+        }
+        let res = if self.active_pc_id == pc_id {
             let t = self.last_or_center(&self.host_pc_id.clone());
             self.leave_remote(t, false)
         } else {
             RouterResult::pass()
         };
-        let host_only: Vec<_> = self.layout.monitors.iter().filter(|m| m.info.pc_id == self.host_pc_id).cloned().collect();
-        let placements = host_only.iter().map(|m| Placement { key: m.info.key(), x: m.x, y: m.y }).collect();
-        self.layout = VirtualLayout::new(host_only.into_iter().map(|m| m.info).collect(), placements);
+        self.layout.monitors.retain(|m| m.info.pc_id != pc_id);
         res
     }
 
@@ -406,14 +459,18 @@ mod tests {
         (r, res)
     }
 
-    fn single(v: &[Message]) -> &Message {
+    /// The one message sent, which must go to the stream PC.
+    fn single(v: &[(String, Message)]) -> &Message {
         assert_eq!(v.len(), 1, "{v:?}");
-        &v[0]
+        assert_eq!(v[0].0, "stream");
+        &v[0].1
     }
+    fn two() -> Vec<String> { vec!["game".into(), "stream".into()] }
+    fn to(pc: &str, m: Message) -> (String, Message) { (pc.into(), m) }
     fn mv(x: i32, y: i32) -> Message { M::CursorMove { os_x: x, os_y: y } }
     fn unpark(x: i32, y: i32) -> LocalAction { LocalAction::UnparkAndShow { os_x: x, os_y: y } }
     fn key(scan: u16, down: bool, vk: u16) -> Message { M::Key { scan_code: scan, extended: false, down, vk } }
-    fn release_cursor() -> Vec<Message> { vec![M::ReleaseAll, M::CursorLeave] }
+    fn release_cursor() -> Vec<(String, Message)> { vec![to("stream", M::ReleaseAll), to("stream", M::CursorLeave)] }
     fn release_keys(r: &RouterResult) -> Vec<(u16, bool)> {
         let v: Vec<_> = r.local.iter().filter_map(|a| match a { LocalAction::ReleaseLocalKeys { keys, .. } => Some(keys.clone()), _ => None }).collect();
         assert_eq!(v.len(), 1);
@@ -423,7 +480,7 @@ mod tests {
     #[test]
     fn move_inside_host_passes() {
         let res = new_router().on_mouse_move(200, 300);
-        assert!(!res.block && res.to_remote.is_empty() && res.local.is_empty());
+        assert!(!res.block && res.out.is_empty() && res.local.is_empty());
     }
 
     #[test]
@@ -431,7 +488,7 @@ mod tests {
         let (r, res) = cross_to_a();
         assert!(res.block);
         assert_eq!(r.active_pc_id(), "stream");
-        assert_eq!(single(&res.to_remote), &M::CursorEnter { os_x: 1919, os_y: 320 });
+        assert_eq!(single(&res.out), &M::CursorEnter { os_x: 1919, os_y: 320 });
         assert!(res.local.contains(&LocalAction::ParkAndHide { os_x: 1280, os_y: 720 }));
     }
 
@@ -444,7 +501,7 @@ mod tests {
         assert_eq!(r.active_pc_id(), "game");
         let res = r.on_mouse_move(0, 500);
         assert_eq!(r.active_pc_id(), "stream");
-        assert_eq!(single(&res.to_remote), &M::CursorEnter { os_x: 1919, os_y: 320 });
+        assert_eq!(single(&res.out), &M::CursorEnter { os_x: 1919, os_y: 320 });
     }
 
     #[test]
@@ -476,7 +533,7 @@ mod tests {
         r.on_key(0x1D, false, true, 0);
         let res = r.on_session_interrupted();
         assert_eq!(r.active_pc_id(), "game");
-        assert_eq!(res.to_remote, release_cursor());
+        assert_eq!(res.out, release_cursor());
         assert!(res.local.contains(&unpark(0, 500)));
     }
 
@@ -517,7 +574,7 @@ mod tests {
         let (mut r, _) = cross_to_a();
         let res = r.on_mouse_move(1270, 720);
         assert!(res.block);
-        assert_eq!(single(&res.to_remote), &mv(1909, 320));
+        assert_eq!(single(&res.out), &mv(1909, 320));
     }
 
     #[test]
@@ -526,7 +583,7 @@ mod tests {
         let res = r.on_mouse_move(1285, 720);
         assert!(res.block);
         assert_eq!(r.active_pc_id(), "game");
-        assert_eq!(res.to_remote, release_cursor());
+        assert_eq!(res.out, release_cursor());
         assert!(res.local.contains(&unpark(4, 500)));
     }
 
@@ -558,7 +615,7 @@ mod tests {
         r.on_mouse_move(2559, 500);
         let res = r.on_mouse_move(2560, 500);
         assert_eq!(r.active_pc_id(), "stream");
-        assert_eq!(single(&res.to_remote), &M::CursorEnter { os_x: 1920, os_y: 320 }); // C's own OS origin is 1920,0
+        assert_eq!(single(&res.out), &M::CursorEnter { os_x: 1920, os_y: 320 }); // C's own OS origin is 1920,0
     }
 
     #[test]
@@ -569,17 +626,17 @@ mod tests {
         let cross = r.on_mouse_move(-1, 500);
         assert!(release_keys(&cross).contains(&(0x1D, false)));
         let up = r.on_key(0x1D, false, false, 0);
-        assert!(up.block && up.to_remote.is_empty());
+        assert!(up.block && up.out.is_empty());
     }
 
     #[test]
     fn remote_keys_and_buttons_are_forwarded() {
         let (mut r, _) = cross_to_a();
-        assert_eq!(single(&r.on_key(0x1E, false, true, 0).to_remote), &key(0x1E, true, 0));
-        assert_eq!(single(&r.on_key(0x72, false, true, 0x15).to_remote), &key(0x72, true, 0x15)); // 한/영 keeps its VK
-        assert_eq!(single(&r.on_key(0x1E, false, false, 0).to_remote), &key(0x1E, false, 0));
-        assert_eq!(single(&r.on_button(Left, true).to_remote), &M::MouseButton { button: Left, down: true });
-        assert_eq!(single(&r.on_wheel(false, 120).to_remote), &M::MouseWheel { horizontal: false, delta: 120 });
+        assert_eq!(single(&r.on_key(0x1E, false, true, 0).out), &key(0x1E, true, 0));
+        assert_eq!(single(&r.on_key(0x72, false, true, 0x15).out), &key(0x72, true, 0x15)); // 한/영 keeps its VK
+        assert_eq!(single(&r.on_key(0x1E, false, false, 0).out), &key(0x1E, false, 0));
+        assert_eq!(single(&r.on_button(Left, true).out), &M::MouseButton { button: Left, down: true });
+        assert_eq!(single(&r.on_wheel(false, 120).out), &M::MouseWheel { horizontal: false, delta: 120 });
     }
 
     #[test]
@@ -588,7 +645,7 @@ mod tests {
         let mut r = new_router();
         r.on_key(0x1D, false, true, 0);
         r.on_key(0x38, true, true, 0);
-        let res = r.quick_switch();
+        let res = r.cycle(&two());
         let mut keys = release_keys(&res);
         keys.sort();
         assert_eq!(keys, vec![(0x1D, false), (0x38, true)]);
@@ -599,28 +656,28 @@ mod tests {
     fn quick_switch_returns_to_last_position() {
         let (mut r, _) = cross_to_a();
         r.on_mouse_move(1280 - 919, 720 - 20); // A at virtual (1000,300)
-        let back = r.quick_switch();
+        let back = r.cycle(&two());
         assert_eq!(r.active_pc_id(), "game");
         assert!(back.local.contains(&unpark(0, 500)));
-        let again = r.quick_switch();
+        let again = r.cycle(&two());
         assert_eq!(r.active_pc_id(), "stream");
-        assert_eq!(single(&again.to_remote), &M::CursorEnter { os_x: 1000, os_y: 300 });
+        assert_eq!(single(&again.out), &M::CursorEnter { os_x: 1000, os_y: 300 });
     }
 
     #[test]
     fn quick_switch_no_remote_does_nothing() {
         let mut r = InputRouter::new(VirtualLayout::new(vec![b()], vec![]), "game", vp(5, 5));
-        let res = r.quick_switch();
+        let res = r.cycle(&two());
         assert_eq!(r.active_pc_id(), "game");
-        assert!(res.to_remote.is_empty());
+        assert!(res.out.is_empty());
     }
 
     #[test]
     fn disconnect_while_remote_returns_to_host() {
         let (mut r, _) = cross_to_a();
-        let res = r.on_disconnected();
+        let res = r.on_disconnected("stream");
         assert_eq!(r.active_pc_id(), "game");
-        assert!(res.to_remote.is_empty());
+        assert!(res.out.is_empty());
         assert!(res.local.contains(&unpark(0, 500)));
         // With the receiver gone, the left edge no longer crosses.
         r.on_mouse_move(0, 500);
@@ -633,7 +690,7 @@ mod tests {
         let without_a = VirtualLayout::new(vec![b(), c()], vec![p(&b(), 1920, -180), p(&c(), 4480, 0)]);
         let res = r.on_layout_changed(without_a);
         assert_eq!(r.active_pc_id(), "game");
-        assert_eq!(res.to_remote, release_cursor());
+        assert_eq!(res.out, release_cursor());
         assert!(res.local.contains(&unpark(0, 500)));
     }
 
@@ -645,7 +702,7 @@ mod tests {
         let res = r.on_layout_changed(host_only);
         assert_eq!(r.active_pc_id(), "game");
         assert!(!r.is_remote());
-        assert_eq!(res.to_remote, release_cursor());
+        assert_eq!(res.out, release_cursor());
         assert!(res.local.contains(&unpark(0, 500)));
     }
 
@@ -655,8 +712,8 @@ mod tests {
         assert!(r.toggle_remote_lock());
         let res = r.on_mouse_move(1285, 720); // push right: into C, not the game monitor
         assert_eq!(r.active_pc_id(), "stream");
-        assert_eq!(single(&res.to_remote), &mv(1924, 320));
-        assert_eq!(single(&r.on_mouse_move(1270, 720).to_remote), &mv(1914, 320)); // and back into A
+        assert_eq!(single(&res.out), &mv(1924, 320));
+        assert_eq!(single(&r.on_mouse_move(1270, 720).out), &mv(1914, 320)); // and back into A
     }
 
     #[test]
@@ -664,7 +721,7 @@ mod tests {
         let (mut r, _) = cross_to_a();
         r.toggle_remote_lock();
         r.on_mouse_move(1280 - 1919, 720); // to A's left edge
-        assert_eq!(single(&r.on_mouse_move(1270, 720).to_remote), &mv(0, 320));
+        assert_eq!(single(&r.on_mouse_move(1270, 720).out), &mv(0, 320));
         assert_eq!(r.active_pc_id(), "stream");
     }
 
@@ -675,19 +732,19 @@ mod tests {
         r.on_mouse_move(1285, 720); // now on C at OS (1924,320) = virtual (4484,320)
         r.toggle_remote_lock();
         assert_eq!(r.position(), vp(4484, 320));
-        r.quick_switch();
-        assert_eq!(single(&r.quick_switch().to_remote), &M::CursorEnter { os_x: 1924, os_y: 320 });
+        r.cycle(&two());
+        assert_eq!(single(&r.cycle(&two()).out), &M::CursorEnter { os_x: 1924, os_y: 320 });
     }
 
     #[test]
     fn remote_lock_quick_switch_leaves_and_unlocks() {
         let (mut r, _) = cross_to_a();
         r.toggle_remote_lock();
-        let res = r.quick_switch();
-        assert!(res.to_remote.contains(&M::CursorLeave));
+        let res = r.cycle(&two());
+        assert!(res.out.contains(&("stream".into(), M::CursorLeave)));
         assert_eq!(r.active_pc_id(), "game");
         assert!(!r.remote_locked());
-        r.quick_switch(); // back to the stream PC: its lock is not restored
+        r.cycle(&two()); // back to the stream PC: its lock is not restored
         assert_eq!(r.active_pc_id(), "stream");
         assert!(!r.remote_locked());
     }
@@ -715,7 +772,7 @@ mod tests {
         let (mut r, _) = cross_to_a();
         r.on_button(Left, true);
         let res = r.on_mouse_move(1285, 720); // push right while dragging: into C, not the game monitor
-        assert_eq!(single(&res.to_remote), &mv(1924, 320));
+        assert_eq!(single(&res.out), &mv(1924, 320));
         assert_eq!(r.active_pc_id(), "stream");
         assert!(!r.remote_locked()); // no lock icon for a drag
     }
@@ -745,7 +802,7 @@ mod tests {
         r.on_button(Left, true);
         r.on_button(Left, false);
         assert!(r.remote_locked());
-        assert_eq!(single(&r.on_mouse_move(1285, 720).to_remote), &mv(1924, 320));
+        assert_eq!(single(&r.on_mouse_move(1285, 720).out), &mv(1924, 320));
     }
 
     #[test]
@@ -755,7 +812,7 @@ mod tests {
         assert!(r.toggle_remote_lock());
         r.on_button(Left, false);
         assert!(r.remote_locked());
-        assert_eq!(single(&r.on_mouse_move(1285, 720).to_remote), &mv(1924, 320));
+        assert_eq!(single(&r.on_mouse_move(1285, 720).out), &mv(1924, 320));
         assert!(!r.toggle_remote_lock());
     }
 
@@ -766,7 +823,7 @@ mod tests {
         r.on_button(Left, true);
         assert!(!r.toggle_remote_lock()); // unlocked with the window still held
         assert!(!r.remote_locked());
-        assert_eq!(single(&r.on_mouse_move(1285, 720).to_remote), &mv(1924, 320)); // not dropped on the game PC
+        assert_eq!(single(&r.on_mouse_move(1285, 720).out), &mv(1924, 320)); // not dropped on the game PC
         r.on_button(Left, false);
         assert_eq!(r.position(), vp(4484, 320)); // desk layout after the release
     }
@@ -775,8 +832,8 @@ mod tests {
     fn drag_blocks_quick_switch() {
         let (mut r, _) = cross_to_a();
         r.on_button(Left, true);
-        let res = r.quick_switch();
-        assert!(res.block && res.to_remote.is_empty());
+        let res = r.cycle(&two());
+        assert!(res.block && res.out.is_empty());
         assert_eq!(r.active_pc_id(), "stream");
     }
 
@@ -791,5 +848,155 @@ mod tests {
         assert_eq!(r.active_pc_id(), "stream");
         r.on_mouse_move(1285, 720);
         assert_eq!(r.active_pc_id(), "game"); // desk layout again: right of A is the game monitor
+    }
+
+    // ---- several receivers: A(stream1) | B(game) | C(stream2) | D(pc3) ----
+
+    fn four() -> Vec<String> { ["game", "stream1", "stream2", "pc3"].map(String::from).to_vec() }
+
+    /// Enters C (stream2) from the game PC's right edge at virtual (4480,320); park (1280,720).
+    fn in_c() -> InputRouter {
+        let mut r = InputRouter::new(layout4(), "game", vp(100, 100));
+        r.on_mouse_move(2559, 500);
+        r.on_mouse_move(2560, 500);
+        assert_eq!(r.active_pc_id(), "stream2");
+        r
+    }
+
+    #[test]
+    fn crosses_between_two_receivers() {
+        let mut r = in_c();
+        let res = r.on_mouse_move(1280 + 1920, 720); // C is 1920 wide: one past its right edge is D
+        assert!(res.block);
+        assert_eq!(r.active_pc_id(), "pc3");
+        assert_eq!(res.out, vec![to("stream2", M::ReleaseAll), to("stream2", M::CursorLeave), to("pc3", M::CursorEnter { os_x: 0, os_y: 320 })]);
+        assert!(!res.local.iter().any(|a| matches!(a, LocalAction::UnparkAndShow { .. } | LocalAction::ParkAndHide { .. })));
+        assert_eq!(r.park_point(), (1280, 720)); // the game PC's cursor stays parked
+        assert_eq!(r.on_mouse_move(1290, 720).out, vec![to("pc3", M::CursorMove { os_x: 10, os_y: 320 })]);
+    }
+
+    #[test]
+    fn crossing_between_receivers_forgets_held_keys() {
+        let mut r = in_c();
+        r.on_key(0x1D, false, true, 0);
+        r.on_mouse_move(1280 + 1920, 720);
+        let up = r.on_key(0x1D, false, false, 0);
+        assert!(up.block && up.out.is_empty()); // the key-up stays away from pc3
+    }
+
+    #[test]
+    fn no_cross_between_receivers_mid_drag() {
+        let mut r = in_c();
+        r.on_button(Left, true);
+        let res = r.on_mouse_move(1280 + 1920, 720);
+        assert_eq!(r.active_pc_id(), "stream2");
+        assert_eq!(res.out, vec![to("stream2", M::CursorMove { os_x: 1919, os_y: 320 })]);
+    }
+
+    #[test]
+    fn cycle_visits_in_order_and_skips_offline() {
+        let mut l = layout4();
+        l.monitors.retain(|m| m.info.pc_id != "stream2");
+        let mut r = InputRouter::new(l, "game", vp(100, 100));
+        let res = r.cycle(&four());
+        assert_eq!(r.active_pc_id(), "stream1");
+        assert_eq!(res.out, vec![to("stream1", M::CursorEnter { os_x: 960, os_y: 540 })]);
+        let res = r.cycle(&four());
+        assert_eq!(r.active_pc_id(), "pc3");
+        assert_eq!(res.out, vec![to("stream1", M::ReleaseAll), to("stream1", M::CursorLeave), to("pc3", M::CursorEnter { os_x: 960, os_y: 540 })]);
+        let res = r.cycle(&four());
+        assert_eq!(r.active_pc_id(), "game");
+        assert_eq!(res.out, vec![to("pc3", M::ReleaseAll), to("pc3", M::CursorLeave)]);
+        assert!(res.local.contains(&unpark(100, 100)));
+    }
+
+    #[test]
+    fn cycle_with_two_pcs_equals_old_quick_switch() {
+        // Old quick_switch: host -> the first remote PC's last spot (or its first monitor's center) -> host.
+        let mut r = new_router();
+        let go = r.cycle(&two());
+        assert_eq!(r.active_pc_id(), "stream");
+        assert_eq!(single(&go.out), &M::CursorEnter { os_x: 960, os_y: 540 });
+        assert!(go.local.contains(&LocalAction::ParkAndHide { os_x: 1280, os_y: 720 }));
+        let back = r.cycle(&two());
+        assert_eq!(r.active_pc_id(), "game");
+        assert_eq!(back.out, release_cursor());
+        assert!(back.local.contains(&unpark(100, 100)));
+    }
+
+    #[test]
+    fn cycle_with_nowhere_to_go_does_nothing() {
+        let mut r = new_router();
+        let res = r.cycle(&["game".to_string(), "gone".to_string()]);
+        assert_eq!(r.active_pc_id(), "game");
+        assert!(res.out.is_empty());
+    }
+
+    #[test]
+    fn switch_to_returns_to_last_spot() {
+        let mut r = in_c();
+        r.on_mouse_move(1280 + 100, 720 + 10); // C at virtual (4580,330) = OS (100,330)
+        let res = r.switch_to("pc3");
+        assert_eq!(r.active_pc_id(), "pc3");
+        assert_eq!(res.out, vec![to("stream2", M::ReleaseAll), to("stream2", M::CursorLeave), to("pc3", M::CursorEnter { os_x: 960, os_y: 540 })]);
+        let res = r.switch_to("stream2");
+        assert_eq!(res.out, vec![to("pc3", M::ReleaseAll), to("pc3", M::CursorLeave), to("stream2", M::CursorEnter { os_x: 100, os_y: 330 })]);
+        let home = r.switch_to("game");
+        assert_eq!(r.active_pc_id(), "game");
+        assert!(home.local.contains(&unpark(2559, 500)));
+    }
+
+    #[test]
+    fn switch_to_current_pc_does_nothing() {
+        let mut r = in_c();
+        let res = r.switch_to("stream2");
+        assert!(res.out.is_empty() && res.local.is_empty());
+        assert_eq!(r.active_pc_id(), "stream2");
+        let mut h = InputRouter::new(layout4(), "game", vp(100, 100));
+        assert_eq!(h.switch_to("game"), RouterResult::pass());
+        assert_eq!(h.switch_to("unknown"), RouterResult::pass()); // no monitor: nowhere to go
+    }
+
+    #[test]
+    fn switch_to_mid_drag_is_swallowed() {
+        let mut r = in_c();
+        r.on_button(Left, true);
+        assert_eq!(r.switch_to("pc3"), RouterResult::swallow());
+        assert_eq!(r.active_pc_id(), "stream2");
+    }
+
+    #[test]
+    fn disconnect_of_other_pc_keeps_cursor() {
+        let mut r = in_c();
+        let res = r.on_disconnected("pc3");
+        assert_eq!(r.active_pc_id(), "stream2");
+        assert!(res.out.is_empty() && res.local.is_empty());
+        assert_eq!(r.on_mouse_move(1280 + 1920, 720).out, vec![to("stream2", M::CursorMove { os_x: 1919, os_y: 320 })]); // D is gone
+        assert_eq!(r.switch_to("pc3"), RouterResult::pass());
+    }
+
+    #[test]
+    fn disconnect_of_active_pc_returns_home() {
+        let mut r = in_c();
+        let res = r.on_disconnected("stream2");
+        assert_eq!(r.active_pc_id(), "game");
+        assert!(res.out.is_empty());
+        assert!(res.local.contains(&unpark(2559, 500)));
+        // stream1 is still reachable on the left
+        r.on_mouse_move(0, 500);
+        r.on_mouse_move(-1, 500);
+        assert_eq!(r.active_pc_id(), "stream1");
+    }
+
+    #[test]
+    fn lock_then_cycle_unlocks_and_moves() {
+        let mut r = in_c();
+        assert!(r.toggle_remote_lock());
+        let res = r.cycle(&four());
+        assert_eq!(r.active_pc_id(), "pc3");
+        assert!(!r.remote_locked());
+        assert_eq!(res.out, vec![to("stream2", M::ReleaseAll), to("stream2", M::CursorLeave), to("pc3", M::CursorEnter { os_x: 960, os_y: 540 })]);
+        r.on_mouse_move(1270, 720); // pc3's monitor follows the desk layout again: left of D is C
+        assert_eq!(r.active_pc_id(), "pc3");
     }
 }

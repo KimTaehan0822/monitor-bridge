@@ -425,7 +425,7 @@ impl HookState {
     fn on_disconnected(&mut self) {
         self.conn = None;
         self.routing = false;
-        let r = self.router.on_disconnected();
+        let r = disconnect_all(&mut self.router);
         self.execute(&r);
     }
 
@@ -478,8 +478,8 @@ impl HookState {
     }
 
     fn execute(&mut self, r: &RouterResult) -> bool {
-        for m in &r.to_remote {
-            self.send(m.clone());
+        for (_, m) in &r.out {
+            self.send(m.clone()); // shortcut: one link, so every PC's messages go to it; per-PC links come with the host rewrite
         }
         let d = &self.sh.desktop;
         for a in &r.local {
@@ -547,7 +547,7 @@ impl HookState {
         if !self.router.toggle_remote_lock() {
             self.relock_on_return = false;
         }
-        self.execute(&RouterResult { block: true, to_remote: vec![], local: vec![] });
+        self.execute(&RouterResult { block: true, out: vec![], local: vec![] });
     }
 
     fn press_quick(&mut self) {
@@ -573,7 +573,8 @@ impl HookState {
     }
 
     fn quick_switch(&mut self) {
-        let r = self.router.quick_switch();
+        let order = self.router.pc_ids();
+        let r = self.router.cycle(&order);
         self.execute(&r);
         for a in &r.local {
             match *a {
@@ -627,7 +628,7 @@ impl HookState {
             // Stay locked on the stream PC too: only the quick-switch key brings the cursor back, not an edge.
             if self.router.is_remote() {
                 self.router.toggle_remote_lock();
-                self.execute(&RouterResult { block: true, to_remote: vec![], local: vec![] });
+                self.execute(&RouterResult { block: true, out: vec![], local: vec![] });
             }
             return;
         }
@@ -784,7 +785,7 @@ impl HostService {
             h.invoke(Box::new(move || {
                 let st = HOOK.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take()));
                 if let Some(mut s) = st {
-                    let r = s.router.on_disconnected();
+                    let r = disconnect_all(&mut s.router);
                     s.execute(&r);
                 }
                 let _ = tx.send(());
@@ -846,6 +847,18 @@ impl Drop for HostService {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The one link is gone: every remote PC's monitors leave the layout, and the cursor comes home if it was away.
+fn disconnect_all(router: &mut InputRouter) -> RouterResult {
+    let mut r = RouterResult { block: false, out: vec![], local: vec![] };
+    for pc in router.pc_ids().into_iter().skip(1) {
+        let x = router.on_disconnected(&pc);
+        r.block |= x.block;
+        r.out.extend(x.out);
+        r.local.extend(x.local);
+    }
+    r
 }
 
 #[cfg(test)]

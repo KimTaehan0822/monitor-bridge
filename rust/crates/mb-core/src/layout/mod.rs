@@ -20,4 +20,9 @@ pub(crate) mod fixtures {
             vec![p(&a(), 0, 0), p(&b(), 1920, -180), p(&c(), 4480, 0)],
         )
     }
+    /// A(stream1) | B(game) | C(stream2) | D(pc3): the same desk with each receiver its own PC.
+    pub fn layout4() -> VirtualLayout {
+        let (a, c, d) = (mon("stream1", r"\\.\DISPLAY1", 1920, 1080, 0, 0, 1.0), mon("stream2", r"\\.\DISPLAY1", 1920, 1080, 0, 0, 1.0), mon("pc3", r"\\.\DISPLAY1", 1920, 1080, 0, 0, 1.0));
+        VirtualLayout::new(vec![a.clone(), b(), c.clone(), d.clone()], vec![p(&a, 0, 0), p(&b(), 1920, -180), p(&c, 4480, 0), p(&d, 6400, 0)])
+    }
 }
