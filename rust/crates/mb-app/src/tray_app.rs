@@ -587,7 +587,7 @@ impl App {
             let c = clip.clone();
             r.on_message(move |m| c.on_message("", m));
             let c = clip.clone();
-            r.on_pc_list(move |list| c.set_pcs(list));
+            r.on_pc_list(move |list| c.on_pc_list(list));
             let c = clip.clone();
             r.on_file_link(move |link| c.on_file_link(link));
             // The game PC already moved the cursor here.

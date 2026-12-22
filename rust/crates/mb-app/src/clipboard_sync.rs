@@ -470,6 +470,17 @@ impl ClipboardSync {
         *lock(&self.inner.routes.pcs) = pcs;
     }
 
+    /// A receiver's `PcList`: an offer relayed from a PC no longer in it (gone offline) can't be fetched, so it is
+    /// dropped and a paste says nothing is on offer. ("" is the game PC itself.) The game PC keeps its own rule:
+    /// an offer stays until that PC re-announces.
+    pub fn on_pc_list(&self, pcs: Vec<PcEntry>) {
+        if let Some((pc, _)) = self.inner.files.pending().filter(|(pc, _)| !pc.is_empty() && !pcs.iter().any(|p| p.pc_id == *pc)) {
+            let none = Message::FileListOffer { id: [0; 16], count: 0, total_bytes: 0, first_name: String::new() };
+            let _ = self.file_q.send(FileJob::Msg(pc, none)); // clears only that PC's offer, in order with its messages
+        }
+        self.set_pcs(pcs);
+    }
+
     /// A file link another receiver opened to this PC; runs it here until it ends (call on the link's own thread).
     /// Only a receiver of the game PC's PC list (not the game PC, the list's first entry) may link here.
     pub fn on_file_link(&self, link: FileLink) {
@@ -1027,6 +1038,25 @@ mod tests {
         wait_for("second notice", || (unreachable() == 2).then_some(()));
         assert_eq!(opened.load(SeqCst), 2);
         assert_eq!(UNREACHABLE, "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.");
+    }
+
+    #[test]
+    fn offer_from_a_pc_that_went_offline_is_dropped() {
+        let opened = Arc::new(AtomicI32::new(0));
+        let o = opened.clone();
+        let (_game, _rx1, rx2, _) = three(Box::new(move |_| {
+            o.fetch_add(1, SeqCst);
+            Err(LinkError::Unreachable)
+        }));
+        // RX1 is off: the game PC's next PcList leaves it out.
+        rx2.sync.on_pc_list(pcs().into_iter().filter(|p| p.pc_id != "RX1").collect());
+        wait_for("offer dropped", || rx2.sync.pending().is_none().then_some(()));
+        let dest = rx2.dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        rx2.sync.paste_into(&dest, |_, _| true);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(*rx2.notices.lock().unwrap(), [NOTHING_OFFERED], "not the firewall notice");
+        assert_eq!(opened.load(SeqCst), 0);
     }
 
     #[test]

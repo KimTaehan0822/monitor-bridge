@@ -404,6 +404,7 @@ fn run_connection(sh: &Arc<Shared>, idx: usize, ch: SecureChannel, address: &str
         sh.invoke(move || with_state(|s| s.on_link_gone(idx)));
         if !sh.stopped.load(SeqCst) {
             sh.apply_layout(None);
+            sh.send_pc_list(); // the others stop offering that PC (files, "PC로 이동")
         }
         sh.status(sh.host_status());
     }
@@ -1701,6 +1702,16 @@ pub(crate) mod tests {
         quick(&fx);
         r3.wait("RX3 entered, skipping RX2", enter);
         assert!(!r2.has(enter));
+        fx.host.stop();
+    }
+
+    #[test]
+    fn offline_pc_leaves_the_pc_list() {
+        let (r1, r2, _r3, fx) = three();
+        r1.wait("the list with RX2", |m| matches!(m, Message::PcList(l) if l.iter().any(|p| p.pc_id == "RX2")));
+        r1.clear();
+        r2.hang_up();
+        r1.wait("a list without RX2", |m| matches!(m, Message::PcList(l) if l.len() == 3 && !l.iter().any(|p| p.pc_id == "RX2")));
         fx.host.stop();
     }
 

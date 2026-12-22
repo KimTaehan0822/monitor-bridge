@@ -36,7 +36,7 @@ pub(super) struct HostLink {
 pub(super) struct PcSlot {
     pub peer: Peer,
     pub status: PcStatus,
-    /// The `pc_id` it had this run, kept while it is away (for the PC list).
+    /// The `pc_id` it had this run, kept while it is away (for the PC table).
     pub pc_id: Option<String>,
     pub old_notified: bool,
 }
@@ -164,19 +164,24 @@ impl Shared {
         }
     }
 
-    /// The game PC, then every PC whose `pc_id` is known, in table order; to the links of new builds.
+    /// The game PC, then every PC connected now (named), in table order; to the links of new builds. Sent again
+    /// when a PC joins or leaves, so receivers never try a PC that is off.
     pub(super) fn send_pc_list(&self) {
         let port = u16::try_from(self.cfg.port).unwrap_or_default();
+        let (named, conns): (Vec<String>, Vec<_>) = {
+            let links = lock(&self.links);
+            let named = links.iter().filter_map(|l| l.pc_id.clone()).collect();
+            (named, links.iter().filter(|l| l.new_build && l.pc_id.is_some()).map(|l| l.conn.clone()).collect())
+        };
         let list: Vec<PcEntry> = {
             let slots = lock(&self.slots);
             let me = PcEntry { pc_id: self.pc_id.clone(), name: "게임컴".into(), hotkey: String::new(), address: String::new() };
             let pcs = slots.iter().filter_map(|s| {
-                let address = s.peer.endpoint(port).0;
-                Some(PcEntry { pc_id: s.pc_id.clone()?, name: s.peer.name.clone(), hotkey: s.peer.hotkey.clone(), address })
+                let pc_id = s.pc_id.clone().filter(|id| named.contains(id))?;
+                Some(PcEntry { pc_id, name: s.peer.name.clone(), hotkey: s.peer.hotkey.clone(), address: s.peer.endpoint(port).0 })
             });
             std::iter::once(me).chain(pcs).take(8).collect() // the decoder refuses more than 8
         };
-        let conns: Vec<_> = lock(&self.links).iter().filter(|l| l.new_build && l.pc_id.is_some()).map(|l| l.conn.clone()).collect();
         for c in conns {
             let _ = c.send(Message::PcList(list.clone()));
         }
