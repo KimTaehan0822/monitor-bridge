@@ -71,6 +71,29 @@
 					"TitleAlignment": "bottom"
 				}
 			]
+		},
+		{
+			"Name": "PC로 이동",
+			"UUID": "com.haeunga0822.monitor-bridge.goto",
+			"Icon": "imgs/action-goto",
+			"Tooltip": "마우스를 고른 PC로 바로 옮깁니다",
+			"PropertyInspectorPath": "pi/goto.html",
+			"Controllers": [
+				"Keypad"
+			],
+			"DisableAutomaticStates": true,
+			"States": [
+				{
+					"Name": "다른 PC",
+					"Image": "imgs/goto-off",
+					"TitleAlignment": "bottom"
+				},
+				{
+					"Name": "이 PC에 있음",
+					"Image": "imgs/goto-on",
+					"TitleAlignment": "bottom"
+				}
+			]
 		}
 	]
 }

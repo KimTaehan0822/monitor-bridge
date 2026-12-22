@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>PC로 이동</title>
+<style>
+	body { margin: 0; padding: 8px 12px; background: #2d2d2d; color: #d8d8d8; font: 12px "Segoe UI", "Malgun Gothic", sans-serif; }
+	label { display: flex; align-items: center; gap: 12px; }
+	select { flex: 1; padding: 4px; background: #3d3d3d; color: inherit; border: 1px solid #555; border-radius: 3px; font: inherit; }
+	p { color: #9a9a9a; }
+</style>
+</head>
+<body>
+<label>이동할 PC <select id="pc" disabled></select></label>
+<p id="hint">Monitor Bridge에 연결되면 PC 목록이 보여요.</p>
+<script>
+	const select = document.getElementById('pc')
+	const hint = document.getElementById('hint')
+	let pcId = ''
+	let pcs = []
+
+	function draw() {
+		const options = [new Option('PC를 고르세요', '')].concat(pcs.map((p) => new Option(p.name, p.id)))
+		if (pcId && !pcs.some((p) => p.id === pcId)) options.push(new Option(pcId + ' (지금 목록에 없음)', pcId))
+		select.replaceChildren(...options)
+		select.value = pcId
+		select.disabled = pcs.length === 0
+		hint.hidden = pcs.length > 0
+	}
+
+	// Called by the Stream Deck app once this page has loaded.
+	function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
+		const action = JSON.parse(actionInfo)
+		pcId = action.payload.settings.pcId || ''
+		const ws = new WebSocket('ws://127.0.0.1:' + port)
+		const send = (message) => ws.send(JSON.stringify(message))
+		ws.onopen = () => {
+			send({ event: registerEvent, uuid })
+			send({ event: 'sendToPlugin', action: action.action, context: uuid, payload: { get: 'pcs' } })
+		}
+		ws.onmessage = (e) => {
+			const message = JSON.parse(e.data)
+			if (message.event !== 'sendToPropertyInspector' || !Array.isArray(message.payload.pcs)) return
+			pcs = message.payload.pcs
+			draw()
+		}
+		select.onchange = () => {
+			pcId = select.value
+			send({ event: 'setSettings', context: uuid, payload: { pcId } })
+		}
+		draw()
+	}
+</script>
+</body>
+</html>

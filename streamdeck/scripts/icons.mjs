@@ -28,7 +28,17 @@ function icon(c, { lock = false, lockColor = c, active = null, outline = WHITE, 
 		(lock ? padlock(lockColor) : '') + `</svg>\n`
 }
 
+// "PC로 이동": one PC in the middle, filled while the mouse is on it.
+function single(c, { filled = false, outline = WHITE, box = KEY_BOX } = {}) {
+	return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}">` + screen(10, c, filled, false) +
+		`<polygon points="${CURSOR}" fill="${c}" stroke="${outline}" stroke-width="1.2" stroke-linejoin="round"/></svg>\n`
+}
+
 const files = {
+	'goto-off': single(TEAL),
+	'goto-on': single(TEAL, { filled: true }),
+	'offline-goto': single(GREY),
+	'action-goto': single(WHITE, { outline: '#2D2D2D', box: FULL_BOX }),
 	'lock-off': icon(TEAL),
 	'lock-on': icon(AMBER, { lock: true }),
 	game: icon(TEAL, { active: 'game' }),

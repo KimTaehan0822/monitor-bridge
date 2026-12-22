@@ -11,6 +11,7 @@ const bridge = new Bridge()
 const actions = [
 	new BridgeAction('com.haeunga0822.monitor-bridge.lock', 'lock', bridge, () => state),
 	new BridgeAction('com.haeunga0822.monitor-bridge.quick', 'quick', bridge, () => state),
+	new BridgeAction('com.haeunga0822.monitor-bridge.goto', 'goto', bridge, () => state),
 ]
 bridge.onState((s) => {
 	if (s === null || state === null) streamDeck.logger.info(s === null ? 'Monitor Bridge disconnected' : 'Monitor Bridge connected')

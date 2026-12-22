@@ -1,26 +1,38 @@
 /** What Monitor Bridge sends on the pipe, one JSON line per change. */
-export type State = { connected: boolean; locked: boolean; active: 'game' | 'stream' }
-export type Kind = 'lock' | 'quick'
+/** `pcs` (game PC first), `activeId` and `activeName` are empty with an older Monitor Bridge. */
+export type State = { connected: boolean; locked: boolean; active: 'game' | 'stream'; pcs: Pc[]; activeId: string; activeName: string }
+export type Pc = { id: string; name: string }
+export type Kind = 'lock' | 'quick' | 'goto'
 
 export function parseState(line: string): State | null {
 	try {
 		const v = JSON.parse(line) as Partial<State> | null
 		if (!v || typeof v.connected !== 'boolean' || typeof v.locked !== 'boolean' || (v.active !== 'game' && v.active !== 'stream')) return null
-		return { connected: v.connected, locked: v.locked, active: v.active }
+		const str = (x: unknown) => (typeof x === 'string' ? x : '')
+		const pcs = (Array.isArray(v.pcs) ? v.pcs : []).flatMap((p) => (typeof p?.id === 'string' && typeof p.name === 'string' ? [{ id: p.id, name: p.name }] : []))
+		return { connected: v.connected, locked: v.locked, active: v.active, pcs, activeId: str(v.activeId), activeName: str(v.activeName) }
 	} catch {
 		return null
 	}
 }
 
 /**
- * Which manifest state a key shows (lock: 0 off, 1 locked; quick: 0 gaming PC, 1 streaming PC). Each state's image
+ * Which manifest state a key shows (lock: 0 off, 1 locked; quick: 0 gaming PC, 1 streaming PC; goto: 1 while its PC
+ * `pcId` has the mouse, grey if that PC is not in the list). Each state's image
  * and title come from the manifest or what the user set in the Stream Deck app. `image` overrides the state's image:
  * grey while Monitor Bridge or the link is down, and a padlock badge on the quick key while locked (keys have only
  * two states). Stream Deck ignores it where the user set their own image; undefined puts the state's image back.
  */
-export function viewFor(kind: Kind, s: State | null): { state: 0 | 1; image?: string } {
-	if (!s || !s.connected) return { state: 0, image: `imgs/offline-${kind}.svg` }
+export function viewFor(kind: Kind, s: State | null, pcId?: string): { state: 0 | 1; image?: string } {
+	const offline = { state: 0 as const, image: `imgs/offline-${kind}.svg` }
+	if (!s || !s.connected) return offline
+	if (kind === 'goto') return s.pcs.some((p) => p.id === pcId) ? { state: s.activeId === pcId ? 1 : 0 } : offline
 	if (kind === 'lock') return { state: s.locked ? 1 : 0 }
 	const state = s.active === 'stream' ? 1 : 0
 	return s.locked ? { state, image: `imgs/${s.active}-locked.svg` } : { state }
+}
+
+/** The quick key shows the active PC's name; undefined keeps the state's own title. A user-set title always wins. */
+export function titleFor(kind: Kind, s: State | null): string | undefined {
+	return kind === 'quick' && s?.connected ? s.activeName || undefined : undefined
 }

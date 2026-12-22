@@ -624,8 +624,13 @@ impl HookState {
 
     /// Tells the Stream Deck and every receiving PC when the lock or the active PC changed.
     fn publish_state(&mut self) {
-        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote(), ..BridgeState::OFFLINE };
         let active = self.router.active_pc_id();
+        let pcs = {
+            let slots = lock(&self.sh.slots);
+            let linked = self.links.iter().filter_map(|(i, pc, _)| Some((pc.clone(), slots.get(*i)?.peer.name.clone())));
+            std::iter::once((self.sh.pc_id.clone(), "게임컴".to_string())).chain(linked).collect()
+        };
+        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote(), pcs, active_pc_id: active.to_string() };
         if self.last_state.as_ref() == Some(&s) && self.last_active == active {
             return;
         }
@@ -1588,6 +1593,27 @@ pub(crate) mod tests {
         let fx = start_host_pcs(vec![pc("하나", r1.port, ""), pc("둘", r2.port, "Ctrl+Alt+D2"), pc("셋", r3.port, "")], "pw", false);
         wait_all_in_layout(&fx, &["RX1", "RX2", "RX3"]);
         (r1, r2, r3, fx)
+    }
+
+    #[test]
+    fn game_pc_bridge_state_has_the_pc_list() {
+        let (_r1, r2, _r3, fx) = three();
+        let states = Arc::new(Mutex::new(Vec::<BridgeState>::new()));
+        let s = states.clone();
+        fx.host.on_bridge_state(move |st| s.lock().unwrap().push(st));
+        let game = mb_win::monitors::computer_name();
+        let list = |ids: &[(&str, &str)]| -> Vec<(String, String)> {
+            std::iter::once((game.clone(), "게임컴".to_string())).chain(ids.iter().map(|(i, n)| (i.to_string(), n.to_string()))).collect()
+        };
+        let last = || states.lock().unwrap().last().cloned();
+        quick(&fx);
+        let all = list(&[("RX1", "하나"), ("RX2", "둘"), ("RX3", "셋")]);
+        wait_until("the list and RX1 active", 5, || last().is_some_and(|s| s.pcs == all && s.active_pc_id == "RX1" && s.remote));
+        // A PC that is not the active one drops: the buttons must still hear about it.
+        r2.hang_up();
+        let two = list(&[("RX1", "하나"), ("RX3", "셋")]);
+        wait_until("RX2 gone from the list", 15, || last().is_some_and(|s| s.pcs == two && s.active_pc_id == "RX1"));
+        fx.host.stop();
     }
 
     #[test]

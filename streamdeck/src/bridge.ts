@@ -16,8 +16,8 @@ export class Bridge {
 		this.listener = cb
 	}
 
-	press(kind: Kind): void {
-		if (this.socket && !this.socket.destroyed && !this.socket.connecting) this.socket.write(JSON.stringify({ press: kind }) + '\n')
+	press(kind: Kind, pc?: string): void {
+		if (this.socket && !this.socket.destroyed && !this.socket.connecting) this.socket.write(JSON.stringify({ press: kind, pc }) + '\n')
 	}
 
 	start(): void {

@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseState, viewFor } from '../dist/view.js'
+import { parseState, titleFor, viewFor } from '../dist/view.js'
 
-const on = (locked, active) => ({ connected: true, locked, active })
+const none = { pcs: [], activeId: '', activeName: '' }
+const on = (locked, active) => ({ connected: true, locked, active, ...none })
+const pcs = [{ id: 'GAME', name: '게임컴' }, { id: 'RX1', name: '편집' }]
+const at = (activeId) => ({ connected: true, locked: false, active: 'stream', pcs, activeId, activeName: '편집' })
 
 // Online keys pick a manifest state and carry no image, so each state's own (or user-set) image and title show.
 test('lock button: state 1 when locked', () => {
@@ -31,4 +34,32 @@ test('parseState reads only complete lines', () => {
 	assert.equal(parseState('{"connected":true}'), null)
 	assert.equal(parseState('{"connected":true,"locked":false,"active":"tv"}'), null)
 	assert.equal(parseState('null'), null)
+})
+
+test('parseState reads the new line with the PC list', () => {
+	assert.deepEqual(parseState(JSON.stringify(at('RX1'))), at('RX1'))
+	// Broken entries are dropped, not passed on to the property inspector.
+	assert.deepEqual(parseState('{"connected":true,"locked":false,"active":"game","pcs":[null,{"id":1},{"id":"A","name":"a","x":1}],"activeId":3}').pcs, [{ id: 'A', name: 'a' }])
+})
+
+test('goto button: on when its PC is active', () => {
+	assert.deepEqual(viewFor('goto', at('RX1'), 'RX1'), { state: 1 })
+	assert.deepEqual(viewFor('goto', at('GAME'), 'RX1'), { state: 0 })
+})
+
+test('goto button is grey when offline, unset or not in the list', () => {
+	const grey = { state: 0, image: 'imgs/offline-goto.svg' }
+	assert.deepEqual(viewFor('goto', null, 'RX1'), grey)
+	assert.deepEqual(viewFor('goto', { ...at('RX1'), connected: false }, 'RX1'), grey)
+	assert.deepEqual(viewFor('goto', at('RX1'), 'RX9'), grey)
+	assert.deepEqual(viewFor('goto', at('RX1')), grey)
+	assert.deepEqual(viewFor('goto', on(false, 'game'), 'RX1'), grey)
+})
+
+test('quick button title is the active PC name; otherwise the state\'s own title', () => {
+	assert.equal(titleFor('quick', at('RX1')), '편집')
+	assert.equal(titleFor('quick', on(false, 'game')), undefined)
+	assert.equal(titleFor('quick', { ...at('RX1'), connected: false }), undefined)
+	assert.equal(titleFor('quick', null), undefined)
+	assert.equal(titleFor('lock', at('RX1')), undefined)
 })
