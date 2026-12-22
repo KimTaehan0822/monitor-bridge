@@ -64,6 +64,20 @@ fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     f
 }
 
+/// One whole message straight on the channel before `run` starts (a link's first message each way).
+pub fn send_first(ch: &SecureChannel, m: &Message) -> std::io::Result<()> {
+    ch.send(&frame(WHOLE, &encode(m)))
+}
+
+/// The peer's `send_first`; None when the frame is anything else.
+pub fn receive_first(ch: &SecureChannel) -> Option<Message> {
+    let f = ch.receive().ok()?;
+    match f.split_first() {
+        Some((&WHOLE, body)) => decode(body).ok(),
+        _ => None,
+    }
+}
+
 impl PeerConnection {
     /// The app uses `ping` 2 s and `timeout` 6 s.
     pub fn new(ch: SecureChannel, ping: Duration, timeout: Duration) -> Arc<Self> {

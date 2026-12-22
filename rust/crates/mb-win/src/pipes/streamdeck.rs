@@ -3,7 +3,7 @@
 //! process may be elevated, so access is granted to the user's SID explicitly.
 
 use super::io::{create_server_instance, current_user_sid, err, pipe_sddl, Event, Handle};
-use mb_core::streamdeck::{BridgeState, PressParser};
+use mb_core::streamdeck::{parse_press, BridgeState, Press};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 pub const DEFAULT_NAME: &str = "MonitorBridge.StreamDeck";
 
-type PressFn = dyn Fn(bool) + Send + Sync;
+type PressFn = dyn Fn(Press) + Send + Sync;
 
 struct Client {
     queue: Mutex<VecDeque<String>>,
@@ -51,8 +51,8 @@ impl StreamDeckPipe {
         StreamDeckPipe { shared: Arc::new(shared) }
     }
 
-    /// A button was pressed: true for quick switch, false for lock. Called on a pipe thread.
-    pub fn on_press(&self, cb: impl Fn(bool) + Send + Sync + 'static) {
+    /// A button was pressed (lock, quick switch, go to a PC). Called on a pipe thread.
+    pub fn on_press(&self, cb: impl Fn(Press) + Send + Sync + 'static) {
         *self.shared.on_press.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
     }
 
@@ -65,7 +65,7 @@ impl StreamDeckPipe {
     pub fn publish(&self, state: &BridgeState) {
         let line = state.to_json_line();
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.last = *state;
+        inner.last = state.clone();
         for c in &inner.clients {
             c.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(line.clone());
             c.signal.set();
@@ -241,10 +241,10 @@ fn take_lines(s: &Shared, pending: &mut Vec<u8>) {
     while let Some(i) = pending.iter().position(|&b| b == b'\n') {
         let raw: Vec<u8> = pending.drain(..=i).collect();
         let text = String::from_utf8_lossy(&raw);
-        if let Some(quick) = PressParser::parse_quick(text.trim()) {
+        if let Some(press) = parse_press(text.trim()) {
             let cb = s.on_press.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(cb) = cb {
-                cb(quick);
+                cb(press);
             }
         }
     }
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn sends_last_state_on_connect() {
         let (p, name) = server();
-        p.publish(&BridgeState { connected: true, locked: true, remote: true });
+        p.publish(&BridgeState { connected: true, locked: true, remote: true, ..BridgeState::OFFLINE });
         let c = connect(&name);
         let l = line(&c);
         assert!(l.contains("\"locked\":true"), "{l}");
@@ -323,7 +323,7 @@ mod tests {
         let (c1, c2) = (connect(&name), connect(&name));
         line(&c1);
         line(&c2);
-        p.publish(&BridgeState { connected: true, locked: false, remote: true });
+        p.publish(&BridgeState { connected: true, locked: false, remote: true, ..BridgeState::OFFLINE });
         assert!(line(&c1).contains("\"active\":\"stream\""));
         assert!(line(&c2).contains("\"active\":\"stream\""));
     }
@@ -337,9 +337,10 @@ mod tests {
         });
         let mut c = connect(&name);
         line(&c);
-        c.write_all(b"not json\n{\"press\":\"quick\"}\n{\"press\":\"lock\"}\n").unwrap();
-        assert_eq!(rx.recv_timeout(WAIT), Ok(true));
-        assert_eq!(rx.recv_timeout(WAIT), Ok(false));
+        c.write_all(b"not json\n{\"press\":\"quick\"}\n{\"press\":\"lock\"}\n{\"press\":\"goto\",\"pc\":\"RX1\"}\n").unwrap();
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Quick));
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Lock));
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Goto("RX1".into())));
     }
 
     #[test]
@@ -348,8 +349,8 @@ mod tests {
         let c1 = connect(&name);
         line(&c1);
         drop(c1);
-        p.publish(&BridgeState { connected: true, locked: false, remote: false });
-        p.publish(&BridgeState { connected: true, locked: true, remote: false });
+        p.publish(&BridgeState { connected: true, locked: false, remote: false, ..BridgeState::OFFLINE });
+        p.publish(&BridgeState { connected: true, locked: true, remote: false, ..BridgeState::OFFLINE });
         let c2 = connect(&name);
         assert!(line(&c2).contains("\"locked\":true"));
     }

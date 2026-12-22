@@ -621,17 +621,18 @@ impl HookState {
 
     /// Tells the Stream Deck and every receiving PC when the lock or the active PC changed.
     fn publish_state(&mut self) {
-        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote() };
+        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote(), ..BridgeState::OFFLINE };
         let active = self.router.active_pc_id();
-        if self.last_state == Some(s) && self.last_active == active {
+        if self.last_state.as_ref() == Some(&s) && self.last_active == active {
             return;
         }
-        self.last_state = Some(s);
+        self.last_state = Some(s.clone());
         self.last_active = active.to_string();
+        let locked = s.locked;
         fire(&self.sh.on_bridge_state, s);
         for (_, pc, c) in &self.links {
             // `remote` is "the cursor is on you", as with two PCs.
-            let _ = c.send(Message::PeerState { locked: s.locked, remote: *pc == self.last_active });
+            let _ = c.send(Message::PeerState { locked, remote: *pc == self.last_active });
             let _ = c.send(Message::ActivePc { pc_id: self.last_active.clone() });
         }
     }
@@ -1026,6 +1027,11 @@ impl HostService {
     /// A Stream Deck button on this PC: same as the stream PC relaying our hotkey.
     pub fn press_from_stream_deck(&self, quick: bool) {
         self.sh.invoke(move || with_state(|s| s.on_hotkey_request(quick)));
+    }
+
+    /// A Stream Deck "PC로 이동" button on this PC: same as a receiving PC asking to switch there.
+    pub fn switch_from_stream_deck(&self, pc_id: String) {
+        self.sh.invoke(move || with_state(|s| s.on_switch_request(pc_id)));
     }
 }
 

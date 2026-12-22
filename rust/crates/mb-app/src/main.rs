@@ -3,6 +3,7 @@
 mod args;
 mod clipboard_sync;
 mod host;
+mod links;
 mod receiver;
 mod render;
 mod settings_view;

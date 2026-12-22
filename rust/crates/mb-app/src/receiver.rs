@@ -2,19 +2,22 @@
 //! The service never saves the config; it reports through callbacks.
 //! Nothing reachable from a hook callback or a network thread may panic (release builds abort).
 
-use mb_core::config::{AppConfig, HotkeyRelay};
+use crate::links::{self, FileLink, LinkListener};
+use mb_core::config::{AppConfig, Hotkey, HotkeyMatcher, HotkeyRelay};
+use mb_core::discovery;
 use mb_core::layout::monitor_info::MonitorInfo;
 use mb_core::log;
 use mb_core::net::auth_limiter::AuthLimiter;
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel};
-use mb_core::protocol::messages::{HotkeyRequest, Message};
+use mb_core::protocol::messages::{HotkeyRequest, Message, PcEntry};
 use mb_core::streamdeck::BridgeState;
 use mb_win::hooks::{Hooks, KeyEvent, MouseEvent};
 use mb_win::injector::{InputSink, RealWin32Input, Win32Input};
 use mb_win::mouse_keys::MouseKeysGuard;
 use std::any::Any;
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -88,6 +91,27 @@ fn fire<T>(cb: &Callback<T>, v: T) {
     }
 }
 
+/// The game PC's per-PC keys pressed on this PC become `SwitchRequest`s (like `HotkeyRelay` for lock and quick switch).
+#[derive(Default)]
+struct PcKeys(Mutex<Vec<(String, HotkeyMatcher)>>);
+
+impl PcKeys {
+    fn configure(&self, list: &[PcEntry]) {
+        *lock(&self.0) = list.iter().filter_map(|p| Hotkey::parse(&p.hotkey).map(|h| (p.pc_id.clone(), HotkeyMatcher::new(h)))).collect();
+    }
+
+    /// Every matcher sees every key (they track modifiers); the first hit wins.
+    fn on_key(&self, vk: i32, down: bool) -> Option<String> {
+        let mut hit = None;
+        for (pc, m) in lock(&self.0).iter_mut() {
+            if m.on_key(vk, down) && hit.is_none() {
+                hit = Some(pc.clone());
+            }
+        }
+        hit
+    }
+}
+
 struct Shared {
     cfg: Arc<AppConfig>,
     notify: Box<dyn Fn(&str) + Send + Sync>,
@@ -97,10 +121,13 @@ struct Shared {
     pc_id: String,
     bind: IpAddr,
     conn: Mutex<Option<Arc<PeerConnection>>>,
-    limiter: AuthLimiter, // enhanced security mode only
+    limiter: Arc<AuthLimiter>, // enhanced security mode only; shared with the file port
     /// The mode mismatch notice is shown once until a connection succeeds.
     mode_warned: AtomicBool,
     relay: HotkeyRelay,
+    pc_keys: PcKeys,
+    /// What the Stream Deck was last told; `PeerState`, `PcList` and `ActivePc` each change a part.
+    state: Mutex<BridgeState>,
     restoring: AtomicBool,
     /// `cfg.hide_receiver_cursor`, changeable while running (C# re-read the shared config on every CursorLeave).
     hide: AtomicBool,
@@ -110,6 +137,8 @@ struct Shared {
     on_peer_build: Callback<String>,
     on_message: Callback<Message>,
     on_highlight: Callback<(i32, i32)>,
+    on_pc_list: Callback<Vec<PcEntry>>,
+    on_file_link: Callback<FileLink>,
 }
 
 impl Shared {
@@ -131,10 +160,31 @@ impl Shared {
     /// so the stream PC stays usable even when the link misbehaves. The game PC's lock and quick-switch keys pressed
     /// here (a Stream Deck, this keyboard) go to the game PC and are swallowed; everything else passes.
     fn on_local_key(&self, e: KeyEvent) -> bool {
-        let Some(req) = self.relay.on_key(e.vk as i32, e.down) else { return false };
+        let req = self.relay.on_key(e.vk as i32, e.down);
+        let goto = self.pc_keys.on_key(e.vk as i32, e.down);
+        if req.is_none() && goto.is_none() {
+            return false;
+        }
         let Some(conn) = self.conn() else { return false };
-        let _ = conn.send(Message::HotkeyRequest(req));
+        let _ = match (req, goto) {
+            (Some(r), _) => conn.send(Message::HotkeyRequest(r)),
+            (None, Some(pc_id)) => conn.send(Message::SwitchRequest { pc_id }),
+            (None, None) => return false,
+        };
         true
+    }
+
+    /// Changes part of the Stream Deck state and reports the whole (under the lock, so reports keep their order).
+    fn set_state(&self, f: impl FnOnce(&mut BridgeState)) {
+        let mut st = lock(&self.state);
+        f(&mut st);
+        fire(&self.on_bridge_state, st.clone());
+    }
+
+    /// The game PC went away: no state, no PC keys (an older game PC may connect next).
+    fn set_offline(&self) {
+        self.pc_keys.configure(&[]);
+        self.set_state(|s| *s = BridgeState::OFFLINE);
     }
 
     fn on_local_mouse(self: &Arc<Self>) -> bool {
@@ -167,7 +217,17 @@ impl Shared {
             Message::Key { scan_code, extended, down, vk } => input.key(scan_code, extended, down, vk),
             Message::ReleaseAll => input.release_all(),
             Message::HotkeyConfig(hc) => self.relay.configure(&hc),
-            Message::PeerState { locked, remote } => fire(&self.on_bridge_state, BridgeState { connected: true, locked, remote }),
+            Message::PeerState { locked, remote } => self.set_state(|s| {
+                s.connected = true;
+                s.locked = locked;
+                s.remote = remote;
+            }),
+            Message::PcList(list) => {
+                self.pc_keys.configure(&list);
+                self.set_state(|s| s.pcs = list.iter().map(|p| (p.pc_id.clone(), p.name.clone())).collect());
+                fire(&self.on_pc_list, list);
+            }
+            Message::ActivePc { pc_id } => self.set_state(|s| s.active_pc_id = pc_id),
             Message::Hello { build } => fire(&self.on_peer_build, build),
             // The game PC already moved the cursor here with CursorEnter: ripple where it is.
             Message::Highlight => fire(&self.on_highlight, self.desktop.cursor_pos()),
@@ -278,7 +338,11 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
     sh.hide_cursor(); // the game PC holds the cursor until it sends CursorEnter
     log::info(&format!("host connected from {peer}"));
     fire(&sh.on_connected, true);
-    fire(&sh.on_bridge_state, BridgeState { connected: true, locked: false, remote: false }); // an older game PC never sends PeerState
+    // An older game PC never sends PeerState or the PC list.
+    sh.pc_keys.configure(&[]);
+    sh.set_state(|s| *s = BridgeState { connected: true, ..BridgeState::OFFLINE });
+    // PeerName before Hello tells the game PC this build knows the PC list.
+    let _ = conn.send(Message::PeerName { pc_id: sh.pc_id.clone() });
     sh.send_monitors(&conn);
     let _ = conn.send(Message::Hello { build: BUILD.into() });
     conn.run(|m| sh.on_received(m));
@@ -296,7 +360,31 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
         sh.desktop.restore_cursor();
         log::info("host disconnected");
         fire(&sh.on_connected, false);
-        fire(&sh.on_bridge_state, BridgeState::OFFLINE);
+        sh.set_offline();
+    }
+}
+
+/// Answers "네트워크에서 찾기" on UDP. Blocks in `recv_from`; `stop` wakes it with a datagram.
+fn answer_finders(sh: Arc<Shared>, sock: UdpSocket) {
+    let reply = discovery::reply_bytes(&sh.pc_id, BUILD);
+    let mut buf = [0u8; 64];
+    loop {
+        let r = sock.recv_from(&mut buf);
+        if sh.stopped.load(SeqCst) {
+            return;
+        }
+        match r {
+            Ok((n, from)) if discovery::is_request(&buf[..n]) => {
+                let _ = sock.send_to(&reply, from);
+            }
+            Ok(_) => {}
+            // Windows reports an earlier reply's ICMP "port unreachable" here: harmless.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            Err(e) => {
+                log::error(&format!("discovery: {e}"));
+                return;
+            }
+        }
     }
 }
 
@@ -305,6 +393,10 @@ pub struct ReceiverService {
     hooks: Mutex<Option<Box<dyn Any + Send>>>,
     local: Mutex<Option<SocketAddr>>,
     accept: Mutex<Option<thread::JoinHandle<()>>>,
+    /// File port and discovery port; the bound ones after `start`.
+    side_ports: Mutex<(u16, u16)>,
+    files: Mutex<Option<LinkListener>>,
+    finder: Mutex<Option<(SocketAddr, thread::JoinHandle<()>)>>,
 }
 
 impl ReceiverService {
@@ -325,9 +417,11 @@ impl ReceiverService {
             pc_id: mb_win::monitors::computer_name(),
             bind,
             conn: Mutex::new(None),
-            limiter: AuthLimiter::new(MAX_FAILURES, LOCKOUT),
+            limiter: Arc::new(AuthLimiter::new(MAX_FAILURES, LOCKOUT)),
             mode_warned: AtomicBool::new(false),
             relay: HotkeyRelay::new(),
+            pc_keys: PcKeys::default(),
+            state: Mutex::new(BridgeState::OFFLINE),
             restoring: AtomicBool::new(false),
             hide: AtomicBool::new(hide),
             stopped: AtomicBool::new(false),
@@ -336,8 +430,18 @@ impl ReceiverService {
             on_peer_build: OnceLock::new(),
             on_message: OnceLock::new(),
             on_highlight: OnceLock::new(),
+            on_pc_list: OnceLock::new(),
+            on_file_link: OnceLock::new(),
         };
-        ReceiverService { sh: Arc::new(sh), hooks: Mutex::new(None), local: Mutex::new(None), accept: Mutex::new(None) }
+        ReceiverService {
+            sh: Arc::new(sh),
+            hooks: Mutex::new(None),
+            local: Mutex::new(None),
+            accept: Mutex::new(None),
+            side_ports: Mutex::new((links::FILE_PORT, discovery::PORT)),
+            files: Mutex::new(None),
+            finder: Mutex::new(None),
+        }
     }
 
     // Callbacks: set each once, before `start`. They run on network threads: keep them short.
@@ -360,6 +464,16 @@ impl ReceiverService {
     pub fn on_highlight(&self, cb: impl Fn((i32, i32)) + Send + Sync + 'static) {
         let _ = self.sh.on_highlight.set(Box::new(cb));
     }
+    /// The game PC's PC list (the game PC first); only a new game PC sends it.
+    #[allow(dead_code)] // wired by the tray and file tasks
+    pub fn on_pc_list(&self, cb: impl Fn(Vec<PcEntry>) + Send + Sync + 'static) {
+        let _ = self.sh.on_pc_list.set(Box::new(cb));
+    }
+    /// Another receiving PC opened a file-only link; runs on that link's thread. Without a callback the link closes.
+    #[allow(dead_code)] // wired by the tray and file tasks
+    pub fn on_file_link(&self, cb: impl Fn(FileLink) + Send + Sync + 'static) {
+        let _ = self.sh.on_file_link.set(Box::new(cb));
+    }
 
     /// Listens for the game PC and hooks this PC's own input. The cursor stays visible until a game PC connects,
     /// so a local mouse works during setup.
@@ -379,7 +493,66 @@ impl ReceiverService {
         let (m, k) = (self.sh.clone(), self.sh.clone());
         let hooks = self.sh.desktop.hook_local_input(Box::new(move |_| m.on_local_mouse()), Box::new(move |e| k.on_local_key(e)));
         *lock(&self.hooks) = Some(hooks);
+        self.start_side_ports();
         Ok(())
+    }
+
+    /// The file port and the discovery answer. Either failing only costs that feature: logged, not fatal.
+    fn start_side_ports(&self) {
+        let (file_port, find_port) = *lock(&self.side_ports);
+        let sh = self.sh.clone();
+        let on_link = move |link: FileLink| {
+            if sh.stopped.load(SeqCst) || sh.on_file_link.get().is_none() {
+                link.close();
+            } else {
+                fire(&sh.on_file_link, link);
+            }
+        };
+        match links::listen(self.sh.bind, file_port, &self.sh.cfg.password, self.sh.cfg.enhanced_security, self.sh.limiter.clone(), on_link) {
+            Ok(l) => {
+                lock(&self.side_ports).0 = l.port();
+                *lock(&self.files) = Some(l);
+            }
+            Err(e) => log::error(&format!("file port {file_port}: {e}")),
+        }
+        let sock = UdpSocket::bind((self.sh.bind, find_port)).and_then(|s| Ok((s.local_addr()?, s)));
+        match sock {
+            Ok((local, sock)) => {
+                let sh = self.sh.clone();
+                match thread::Builder::new().name("MonitorBridge discovery".into()).spawn(move || answer_finders(sh, sock)) {
+                    Ok(t) => {
+                        lock(&self.side_ports).1 = local.port();
+                        *lock(&self.finder) = Some((local, t));
+                    }
+                    Err(e) => log::error(&format!("discovery thread: {e}")),
+                }
+            }
+            Err(e) => log::error(&format!("discovery port {find_port}: {e}")),
+        }
+    }
+
+    fn stop_side_ports(&self) {
+        lock(&self.files).take(); // dropping it stops it
+        if let Some((mut a, t)) = lock(&self.finder).take() {
+            if a.ip().is_unspecified() {
+                a.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            }
+            // `stopped` is set: one datagram wakes the blocking receive. Wait only if it went out (never hang).
+            let woke = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.send_to(b"", a)).is_ok();
+            if woke {
+                let _ = t.join();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_free_side_ports(&self) {
+        *lock(&self.side_ports) = (0, 0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn side_ports(&self) -> (u16, u16) {
+        *lock(&self.side_ports)
     }
 
     /// Ends the connection, unhooks, lets go of every key and shows the cursor again. Safe to call twice.
@@ -405,8 +578,9 @@ impl ReceiverService {
             // The serve thread no longer owns the slot, so it stays quiet: report the end here (C# Dispose did).
             log::info("host disconnected");
             fire(&self.sh.on_connected, false);
-            fire(&self.sh.on_bridge_state, BridgeState::OFFLINE);
+            self.sh.set_offline();
         }
+        self.stop_side_ports();
         lock(&self.hooks).take();
         self.sh.input.release_all();
         self.sh.desktop.restore_cursor();
@@ -430,6 +604,13 @@ impl ReceiverService {
         }
     }
 
+    /// A Stream Deck "PC로 이동" button on this PC: the game PC moves the cursor to that PC.
+    pub fn request_switch(&self, pc_id: String) {
+        if let Some(c) = self.sh.conn() {
+            let _ = c.send(Message::SwitchRequest { pc_id });
+        }
+    }
+
     /// Call on WM_DISPLAYCHANGE (C# `SystemEvents.DisplaySettingsChanged`).
     pub fn on_display_changed(&self) {
         if let Some(c) = self.sh.conn() {
@@ -449,7 +630,7 @@ mod tests {
     use super::*;
     use crate::host::tests::{peer_dll, quiet_log};
     use mb_core::protocol::codec::{decode, encode};
-    use mb_core::protocol::messages::MouseButtonKind;
+    use mb_core::protocol::messages::{MouseButtonKind, PcEntry};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
@@ -480,8 +661,10 @@ mod tests {
         }
     }
 
-    /// Records the cursor and hook calls instead of making them.
-    struct FakeDesktop(Calls);
+    type KeyHook = Arc<Mutex<Option<Box<dyn FnMut(KeyEvent) -> bool + Send>>>>;
+
+    /// Records the cursor and hook calls instead of making them; keeps the key hook so a test can press keys.
+    struct FakeDesktop(Calls, KeyHook);
 
     impl ReceiverDesktop for FakeDesktop {
         fn monitors(&self, pc_id: &str) -> Vec<MonitorInfo> {
@@ -505,8 +688,9 @@ mod tests {
         fn mouse_keys_release(&self) {
             push(&self.0, "mouse_keys_release".into());
         }
-        fn hook_local_input(&self, _m: Box<dyn FnMut(MouseEvent) -> bool + Send>, _k: Box<dyn FnMut(KeyEvent) -> bool + Send>) -> Box<dyn Any + Send> {
+        fn hook_local_input(&self, _m: Box<dyn FnMut(MouseEvent) -> bool + Send>, k: Box<dyn FnMut(KeyEvent) -> bool + Send>) -> Box<dyn Any + Send> {
             push(&self.0, "hooked".into());
+            *self.1.lock().unwrap() = Some(k);
             Box::new(())
         }
     }
@@ -518,6 +702,24 @@ mod tests {
         desktop: Calls,
         notes: mpsc::Receiver<String>,
         connected: mpsc::Receiver<bool>,
+        keys: KeyHook,
+    }
+
+    impl Fx {
+        /// A key on this PC's own keyboard; true when the receiver swallowed it.
+        fn key(&self, vk: u32, down: bool) -> bool {
+            (self.keys.lock().unwrap().as_mut().unwrap())(KeyEvent { vk, scan: 0, extended: false, down })
+        }
+    }
+
+    /// The game PC side of a link, keeping everything it got.
+    fn game_pc(port: u16) -> (Arc<PeerConnection>, Arc<Mutex<Vec<Message>>>) {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let conn = PeerConnection::new(SecureChannel::connect(tcp, "pw", false).unwrap(), PING, LINK_TIMEOUT);
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (c, g) = (conn.clone(), got.clone());
+        thread::spawn(move || c.run(|m| g.lock().unwrap().push(m)));
+        (conn, got)
     }
 
     fn free_port() -> u16 {
@@ -534,7 +736,7 @@ mod tests {
         cfg.port = port as i32;
         cfg.password = password.into();
         cfg.enhanced_security = enhanced;
-        let (sink, desktop) = (Calls::default(), Calls::default());
+        let (sink, desktop, keys) = (Calls::default(), Calls::default(), KeyHook::default());
         let (ntx, notes) = mpsc::channel();
         let ntx = Mutex::new(ntx);
         let rx = ReceiverService::with(
@@ -543,16 +745,17 @@ mod tests {
                 let _ = ntx.lock().unwrap().send(s.to_string());
             }),
             Box::new(FakeSink(sink.clone())),
-            Arc::new(FakeDesktop(desktop.clone())),
+            Arc::new(FakeDesktop(desktop.clone(), keys.clone())),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
+        rx.use_free_side_ports();
         let (ctx, connected) = mpsc::channel();
         let ctx = Mutex::new(ctx);
         rx.on_connected(move |c| {
             let _ = ctx.lock().unwrap().send(c);
         });
         rx.start().expect("port opens");
-        Fx { rx, port, sink, desktop, notes, connected }
+        Fx { rx, port, sink, desktop, notes, connected, keys }
     }
 
     fn wait_until(what: &str, f: impl Fn() -> bool) {
@@ -687,6 +890,91 @@ mod tests {
         conn.send(Message::CursorMove { os_x: 7, os_y: 8 }).unwrap(); // handled after the leave
         wait_until("CursorMove", || fx.sink.lock().unwrap().contains(&"move 7,8".to_string()));
         assert!(!fx.desktop.lock().unwrap().contains(&"hide".to_string()));
+        fx.rx.stop();
+    }
+
+    #[test]
+    fn sends_peer_name_before_hello() {
+        let fx = start("pw", false);
+        let (_conn, got) = game_pc(fx.port);
+        wait_until("Hello", || got.lock().unwrap().iter().any(|m| matches!(m, Message::Hello { .. })));
+        let got = got.lock().unwrap();
+        let me = mb_win::monitors::computer_name();
+        assert_eq!(got.first(), Some(&Message::PeerName { pc_id: me }), "{got:?}");
+        fx.rx.stop();
+    }
+
+    #[test]
+    fn pc_hotkey_sends_switch_request() {
+        let fx = start("pw", false);
+        let lists = Arc::new(Mutex::new(Vec::new()));
+        let l = lists.clone();
+        fx.rx.on_pc_list(move |list| l.lock().unwrap().push(list));
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let st = states.clone();
+        fx.rx.on_bridge_state(move |s| st.lock().unwrap().push(s));
+        let (conn, got) = game_pc(fx.port);
+        assert_eq!(fx.connected.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert!(!fx.key(0x70, true), "F1 is not a PC key yet");
+        fx.key(0x70, false);
+        let list = vec![
+            PcEntry { pc_id: "GAME".into(), name: "게임컴".into(), hotkey: "Ctrl+Alt+F1".into() },
+            PcEntry { pc_id: "RX1".into(), name: "송출컴".into(), hotkey: String::new() },
+            PcEntry { pc_id: "RX2".into(), name: "편집".into(), hotkey: "F2".into() },
+        ];
+        conn.send(Message::PcList(list.clone())).unwrap();
+        conn.send(Message::ActivePc { pc_id: "RX2".into() }).unwrap();
+        wait_until("PcList", || lists.lock().unwrap().len() == 1);
+        assert_eq!(lists.lock().unwrap()[0], list);
+        wait_until("ActivePc", || states.lock().unwrap().last().is_some_and(|s| s.active_pc_id == "RX2"));
+        let last = states.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.pcs[2], ("RX2".to_string(), "편집".to_string()));
+        assert!(last.connected);
+
+        assert!(fx.key(0x71, true), "F2 swallowed");
+        fx.key(0x71, false);
+        wait_until("SwitchRequest RX2", || got.lock().unwrap().contains(&Message::SwitchRequest { pc_id: "RX2".into() }));
+        fx.key(0x11, true);
+        fx.key(0x12, true);
+        assert!(fx.key(0x70, true), "Ctrl+Alt+F1 swallowed");
+        wait_until("SwitchRequest GAME", || got.lock().unwrap().contains(&Message::SwitchRequest { pc_id: "GAME".into() }));
+        fx.rx.request_switch("RX1".into()); // a Stream Deck "PC로 이동" button
+        wait_until("SwitchRequest RX1", || got.lock().unwrap().contains(&Message::SwitchRequest { pc_id: "RX1".into() }));
+        fx.rx.stop();
+    }
+
+    #[test]
+    fn file_link_does_not_replace_host_link() {
+        let fx = start("pw", false);
+        let (links_tx, links_rx) = mpsc::channel();
+        let links_tx = Mutex::new(links_tx);
+        fx.rx.on_file_link(move |l| drop(links_tx.lock().unwrap().send(l)));
+        let (_conn, got) = game_pc(fx.port);
+        assert_eq!(fx.connected.recv_timeout(Duration::from_secs(10)), Ok(true));
+        let host = fx.rx.connection().unwrap();
+        let link = crate::links::open("127.0.0.1", fx.rx.side_ports().0, "pw", false).expect("file port answers");
+        let theirs = links_rx.recv_timeout(Duration::from_secs(10)).expect("handed to the app");
+        assert_eq!(theirs.pc_id, mb_win::monitors::computer_name());
+        drop(link);
+        thread::sleep(Duration::from_millis(300));
+        assert!(fx.connected.try_recv().is_err(), "the game PC link went down");
+        assert!(fx.rx.connection().is_some_and(|c| Arc::ptr_eq(&c, &host) && !c.is_closed()));
+        let before = got.lock().unwrap().len();
+        assert!(before > 0);
+        fx.rx.stop();
+    }
+
+    #[test]
+    fn answers_discovery() {
+        let fx = start("pw", false);
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.send_to(b"hello?", ("127.0.0.1", fx.rx.side_ports().1)).unwrap(); // not a request: no answer, still running
+        s.send_to(mb_core::discovery::REQUEST, ("127.0.0.1", fx.rx.side_ports().1)).unwrap();
+        let mut b = [0u8; 512];
+        let (n, _) = s.recv_from(&mut b).unwrap();
+        let f = mb_core::discovery::parse_reply(&b[..n]).expect("a reply");
+        assert_eq!((f.pc_id, f.build), (mb_win::monitors::computer_name(), BUILD.to_string()));
         fx.rx.stop();
     }
 }

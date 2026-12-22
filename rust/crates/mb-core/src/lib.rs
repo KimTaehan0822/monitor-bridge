@@ -1,5 +1,6 @@
 pub mod clipboard_echo;
 pub mod config;
+pub mod discovery;
 pub mod files;
 pub mod layout;
 pub mod log;

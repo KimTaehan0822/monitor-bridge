@@ -18,7 +18,7 @@ use mb_core::files::progress::{TransferProgress, TransferState};
 use mb_core::layout::virtual_layout::VirtualLayout;
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
-use mb_core::streamdeck::BridgeState;
+use mb_core::streamdeck::{BridgeState, Press};
 use mb_win::injector::{InputRoute, InputSink, SendInputSink};
 use mb_win::pipes::paste::PasteChannel;
 use mb_win::pipes::streamdeck::StreamDeckPipe;
@@ -438,10 +438,12 @@ impl App {
     /// C# `TrayContext` constructor, after the fields.
     fn start(&mut self) {
         let slot = self.live.clone();
-        self.pipe.on_press(move |quick| match live(&slot).map(|l| l.service) {
-            Some(Service::Host(h)) => h.press_from_stream_deck(quick),
-            Some(Service::Receiver(r)) => r.request_hotkey(quick),
-            None => {}
+        self.pipe.on_press(move |press| match (live(&slot).map(|l| l.service), press) {
+            (Some(Service::Host(h)), Press::Goto(pc)) => h.switch_from_stream_deck(pc),
+            (Some(Service::Host(h)), p) => h.press_from_stream_deck(p == Press::Quick),
+            (Some(Service::Receiver(r)), Press::Goto(pc)) => r.request_switch(pc),
+            (Some(Service::Receiver(r)), p) => r.request_hotkey(p == Press::Quick),
+            (None, _) => {}
         });
         self.pipe.start();
         if self.cfg.stream_deck_plugin {
