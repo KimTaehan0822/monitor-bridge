@@ -3,8 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// UDP port the receiving PCs listen on (same number as the TCP port).
-pub const PORT: u16 = 24850;
+// The receiving PCs answer on UDP at the configured port number (24850 by default).
 pub const REQUEST: &[u8] = b"MBFIND1\n";
 
 /// One receiving PC that answered; its address is where the reply came from.

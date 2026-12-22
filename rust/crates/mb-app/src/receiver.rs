@@ -367,7 +367,8 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
 /// Answers "네트워크에서 찾기" on UDP. Blocks in `recv_from`; `stop` wakes it with a datagram.
 fn answer_finders(sh: Arc<Shared>, sock: UdpSocket) {
     let reply = discovery::reply_bytes(&sh.pc_id, BUILD);
-    let mut buf = [0u8; 64];
+    // Windows fails a datagram larger than the buffer (WSAEMSGSIZE) instead of cutting it: keep room.
+    let mut buf = [0u8; 2048];
     loop {
         let r = sock.recv_from(&mut buf);
         if sh.stopped.load(SeqCst) {
@@ -380,9 +381,11 @@ fn answer_finders(sh: Arc<Shared>, sock: UdpSocket) {
             Ok(_) => {}
             // Windows reports an earlier reply's ICMP "port unreachable" here: harmless.
             Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            // One bad datagram (too large, ...) must not end the answers; only `stop` does. The pause keeps a
+            // socket that keeps failing from spinning.
             Err(e) => {
-                log::error(&format!("discovery: {e}"));
-                return;
+                log::info(&format!("discovery: {e}"));
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -409,6 +412,7 @@ impl ReceiverService {
 
     pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, sink: Box<dyn InputSink>, desktop: Arc<dyn ReceiverDesktop>, bind: IpAddr) -> ReceiverService {
         let hide = cfg.hide_receiver_cursor;
+        let port = u16::try_from(cfg.port).unwrap_or(0); // an invalid port already fails `start`
         let sh = Shared {
             cfg,
             notify,
@@ -438,7 +442,7 @@ impl ReceiverService {
             hooks: Mutex::new(None),
             local: Mutex::new(None),
             accept: Mutex::new(None),
-            side_ports: Mutex::new((links::FILE_PORT, discovery::PORT)),
+            side_ports: Mutex::new((links::file_port(port), port)),
             files: Mutex::new(None),
             finder: Mutex::new(None),
         }
@@ -949,7 +953,7 @@ mod tests {
         let (links_tx, links_rx) = mpsc::channel();
         let links_tx = Mutex::new(links_tx);
         fx.rx.on_file_link(move |l| drop(links_tx.lock().unwrap().send(l)));
-        let (_conn, got) = game_pc(fx.port);
+        let (conn, _got) = game_pc(fx.port);
         assert_eq!(fx.connected.recv_timeout(Duration::from_secs(10)), Ok(true));
         let host = fx.rx.connection().unwrap();
         let link = crate::links::open("127.0.0.1", fx.rx.side_ports().0, "pw", false).expect("file port answers");
@@ -959,8 +963,9 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(fx.connected.try_recv().is_err(), "the game PC link went down");
         assert!(fx.rx.connection().is_some_and(|c| Arc::ptr_eq(&c, &host) && !c.is_closed()));
-        let before = got.lock().unwrap().len();
-        assert!(before > 0);
+        // The game PC link still carries input after the file link came and went.
+        conn.send(Message::CursorMove { os_x: 31, os_y: 41 }).unwrap();
+        wait_until("CursorMove after the file link", || fx.sink.lock().unwrap().contains(&"move 31,41".to_string()));
         fx.rx.stop();
     }
 
@@ -976,5 +981,30 @@ mod tests {
         let f = mb_core::discovery::parse_reply(&b[..n]).expect("a reply");
         assert_eq!((f.pc_id, f.build), (mb_win::monitors::computer_name(), BUILD.to_string()));
         fx.rx.stop();
+    }
+
+    #[test]
+    fn oversized_datagram_does_not_stop_discovery() {
+        let fx = start("pw", false);
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let to = ("127.0.0.1", fx.rx.side_ports().1);
+        s.send_to(&[b'x'; 1500], to).unwrap();
+        s.send_to(&[b'y'; 9000], to).unwrap(); // larger than any receive buffer
+        s.send_to(mb_core::discovery::REQUEST, to).unwrap();
+        let mut b = [0u8; 512];
+        let (n, _) = s.recv_from(&mut b).expect("still answers");
+        assert!(mb_core::discovery::parse_reply(&b[..n]).is_some());
+        fx.rx.stop();
+    }
+
+    #[test]
+    fn side_ports_follow_the_configured_port() {
+        quiet_log();
+        let mut cfg = AppConfig::default();
+        cfg.port = 30000;
+        let rx = ReceiverService::with(Arc::new(cfg), Box::new(|_| {}), Box::new(FakeSink(Calls::default())), Arc::new(FakeDesktop(Calls::default(), KeyHook::default())), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(rx.side_ports(), (30001, 30000), "file link port + 1, discovery on the same number (UDP)");
+        assert_eq!(crate::links::file_port(24850), 24851);
     }
 }

@@ -17,7 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const FILE_PORT: u16 = 24851;
+/// The file port is the configured port + 1 (24851 by default).
+pub fn file_port(port: u16) -> u16 {
+    port.saturating_add(1)
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);
@@ -300,11 +303,11 @@ mod tests {
     #[test]
     fn idle_link_closes() {
         let (l, rx) = listener("pw", false);
+        let t = Instant::now(); // the idle clock starts when the link is made
         let mut a = open("127.0.0.1", l.port(), "pw", false).unwrap();
         let b = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         thread::spawn(move || b.run(|_| {})); // pings keep flowing; they are not file messages
         a.idle = Duration::from_millis(500);
-        let t = Instant::now();
         a.run(|_| {});
         assert!(a.conn.is_closed());
         assert!(t.elapsed() >= Duration::from_millis(500) && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
