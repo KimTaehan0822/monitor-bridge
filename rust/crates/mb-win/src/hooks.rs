@@ -90,6 +90,14 @@ pub fn hooks_missed_input(last_input_tick: u32, last_hook_tick: u32) -> Option<i
     (unseen >= 1500).then_some(unseen)
 }
 
+/// Scan code of `vk` (0xE0xx for extended keys) when the key is down right now. Read-only.
+pub fn held_scan(vk: i32) -> Option<u32> {
+    if unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 == 0 {
+        return None;
+    }
+    Some(unsafe { MapVirtualKeyW(vk as u32, 4 /* MAPVK_VK_TO_VSC_EX */) })
+}
+
 struct State {
     on_mouse: Box<dyn FnMut(MouseEvent) -> bool>,
     on_key: Box<dyn FnMut(KeyEvent) -> bool>,

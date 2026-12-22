@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod injector;
 pub mod monitors;
 pub mod mouse_keys;
+pub mod net;
 pub mod pipes;
 pub mod shell_menu;
 mod sys;

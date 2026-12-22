@@ -138,6 +138,13 @@ extern "system" {
     pub fn CreateCursor(inst: isize, xhot: i32, yhot: i32, w: i32, h: i32, and_mask: *const u8, xor_mask: *const u8) -> isize;
     pub fn SetSystemCursor(cursor: isize, id: u32) -> i32;
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, win_ini: u32) -> i32;
+    pub fn GetAsyncKeyState(vk: i32) -> i16;
+    pub fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+    pub fn setsockopt(s: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
