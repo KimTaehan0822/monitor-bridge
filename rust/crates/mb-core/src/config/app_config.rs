@@ -151,6 +151,10 @@ impl AppConfig {
             if !map.contains_key("Pcs") && !cfg.receiver_address.is_empty() {
                 cfg.pcs = vec![PcConfig { name: "송출컴".into(), address: cfg.receiver_address.clone(), hotkey: String::new() }];
             }
+            // Saving mirrors the first PC into ReceiverAddress, so a mismatch means an older build changed it.
+            if let Some(first) = cfg.pcs.first_mut().filter(|_| !cfg.receiver_address.is_empty()) {
+                first.address = cfg.receiver_address.clone();
+            }
             cfg.raw = map;
         }
         cfg
@@ -225,6 +229,19 @@ mod tests {
         assert_eq!(AppConfig::load(&p, &Fake).pcs, vec![pc("송출컴", "192.168.0.5")]);
         std::fs::write(&p, r#"{"ReceiverAddress":"192.168.0.5","Pcs":[]}"#).unwrap();
         assert!(AppConfig::load(&p, &Fake).pcs.is_empty()); // a saved empty list stays empty
+    }
+
+    #[test]
+    fn older_build_address_change_wins() {
+        let p = dir("older").join("config.json");
+        let load = |address: &str| {
+            let text = format!(r#"{{"ReceiverAddress":"{address}","Pcs":[{{"Name":"거실","Address":"192.168.0.5","Hotkey":"F9"}},{{"Address":"b"}}]}}"#);
+            std::fs::write(&p, text).unwrap();
+            AppConfig::load(&p, &Fake).pcs
+        };
+        let first = |a: &str| PcConfig { hotkey: "F9".into(), ..pc("거실", a) };
+        assert_eq!(load("192.168.0.9"), [first("192.168.0.9"), pc("", "b")]);
+        assert_eq!(load(""), [first("192.168.0.5"), pc("", "b")]);
     }
 
     #[test]
