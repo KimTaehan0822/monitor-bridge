@@ -44,7 +44,21 @@ fn run(cmd: Command, s: &mut impl Steps) -> i32 {
     if let Command::Paste(f) = &cmd {
         return s.paste(f);
     }
-    s.restore_cursor(); // a previous run may have died with the cursor hidden
+    // A previous run may have died with the cursor hidden. Not for the picture and preview switches (ruling R18):
+    // they hide nothing, and reloading the cursors would disturb a running instance.
+    let draws_only = matches!(
+        cmd,
+        Command::RenderSettings(..)
+            | Command::RenderConfirm(_)
+            | Command::RenderTransfer(_)
+            | Command::RenderIcon(_)
+            | Command::RenderRipple(_)
+            | Command::RenderTrayMenu(_)
+            | Command::PreviewSettings(_)
+    );
+    if !draws_only {
+        s.restore_cursor();
+    }
     let Command::Run { wait_for } = cmd else { return s.command(cmd) };
     if !s.single_instance(wait_for) {
         s.already_running();
@@ -97,7 +111,7 @@ impl Steps for Real {
         // We got the click; let the running instance bring its question to the front.
         unsafe { AllowSetForegroundWindow(u32::MAX) };
         let dir = mb_win::pipes::paste::PasteChannel::default_dir();
-        if mb_win::pipes::paste::send(&dir, &folder.to_string_lossy(), Duration::from_secs(5)) {
+        if mb_win::pipes::paste::send(&dir, &folder.to_string_lossy(), Duration::from_secs(3)) {
             return 0;
         }
         message("Monitor Bridge가 응답하지 않아요. 잠시 뒤 다시 해 보거나, Monitor Bridge를 다시 실행해 주세요.");
@@ -265,7 +279,12 @@ mod tests {
         // The paste branch leaves before anything touches cursors (C# order).
         assert_eq!(steps(Command::Paste("C:\\a".into()), true), ["paste"]);
         assert_eq!(steps(Command::SelfTest, true), ["restore", "command"]);
-        assert_eq!(steps(Command::RenderIcon("o".into()), true), ["restore", "command"]);
+        assert_eq!(steps(Command::AutoStart(true), true), ["restore", "command"]);
+        assert_eq!(steps(Command::UacHelper(false), true), ["restore", "command"]);
+        // Pictures and the settings preview leave the cursors alone (ruling R18).
+        assert_eq!(steps(Command::RenderIcon("o".into()), true), ["command"]);
+        assert_eq!(steps(Command::RenderSettings("o".into(), Default::default()), true), ["command"]);
+        assert_eq!(steps(Command::PreviewSettings("c.json".into()), true), ["command"]);
         assert_eq!(steps(Command::Run { wait_for: None }, true), ["restore", "mutex", "panic hook", "tray"]);
         assert_eq!(steps(Command::Run { wait_for: Some(7) }, true), ["restore", "mutex+wait", "panic hook", "tray"]);
         assert_eq!(steps(Command::Run { wait_for: None }, false), ["restore", "mutex", "already running"]);

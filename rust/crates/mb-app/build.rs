@@ -17,7 +17,9 @@ fn main() {
     let res = dir.join("res");
 
     // A new stamp whenever this crate's code changes (C# stamps every build).
-    println!("cargo:rerun-if-changed=src");
+    for p in ["src", "../mb-core/src", "../mb-win/src", "../../Cargo.toml", "../../Cargo.lock"] {
+        println!("cargo:rerun-if-changed={p}");
+    }
     println!("cargo:rustc-env=MB_BUILD={}+{}", std::env::var("CARGO_PKG_VERSION").unwrap(), stamp());
 
     uac_helper(&dir.join("../../../src/MonitorBridge.UacHelper"), &res.join("MonitorBridge.UacHelper.exe"));
@@ -44,13 +46,26 @@ fn modified(p: &Path) -> Option<SystemTime> {
     fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Builds the .NET Framework helper (as MonitorBridge.csproj does) when its sources are newer than our copy.
-fn uac_helper(src: &Path, out: &Path) {
-    let sources: Vec<PathBuf> = fs::read_dir(src)
+/// Its own top-level sources plus the files its csproj links in (`<Compile Include="..\..."`).
+fn helper_sources(src: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(src)
         .unwrap_or_else(|e| panic!("{}: {e}", src.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "cs" || x == "csproj" || x == "manifest"))
         .collect();
+    let csproj = fs::read_to_string(src.join("MonitorBridge.UacHelper.csproj")).expect("UacHelper csproj");
+    for part in csproj.split("<Compile Include=\"").skip(1) {
+        let rel = part.split('"').next().unwrap().replace('\\', "/");
+        let p = src.join(rel);
+        assert!(p.is_file(), "UacHelper csproj links a missing file {}", p.display());
+        v.push(p);
+    }
+    v
+}
+
+/// Builds the .NET Framework helper (as MonitorBridge.csproj does) when any source is newer than our copy.
+fn uac_helper(src: &Path, out: &Path) {
+    let sources = helper_sources(src);
     for s in &sources {
         println!("cargo:rerun-if-changed={}", s.display());
     }
@@ -59,14 +74,12 @@ fn uac_helper(src: &Path, out: &Path) {
         return;
     }
     let built = Command::new("dotnet").args(["build", "-c", "Release", "-nologo", "-v", "q"]).arg(src).status().is_ok_and(|s| s.success());
+    // Never embed a helper older than its sources.
+    assert!(built, "dotnet build of {} failed (needs the .NET SDK); {} would be stale", src.display(), out.display());
     let exe = src.join("bin/Release/net48/MonitorBridge.UacHelper.exe");
-    if built {
-        fs::copy(&exe, out).unwrap_or_else(|e| panic!("{} -> {}: {e}", exe.display(), out.display()));
-    } else if out.is_file() {
-        println!("cargo:warning=dotnet build of the UAC helper failed; using the older {}", out.display());
-    } else {
-        panic!("could not build {} (needs the .NET SDK) and {} is missing", src.display(), out.display());
-    }
+    fs::copy(&exe, out).unwrap_or_else(|e| panic!("{} -> {}: {e}", exe.display(), out.display()));
+    // The copy keeps the build's time, which an up-to-date dotnet build leaves old; mark it current.
+    fs::File::options().write(true).open(out).and_then(|f| f.set_modified(SystemTime::now())).unwrap();
 }
 
 fn u16le(v: &mut Vec<u8>, x: u16) {
