@@ -6,9 +6,9 @@ use mb_core::config::Role;
 use std::io::{Error, Result};
 use std::time::Duration;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenMutexW, OpenProcessToken, ReleaseMutex, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -97,6 +97,21 @@ pub fn restart_elevated(extra_args: &str) -> bool {
     run_elevated(format!("--wait-for {} {extra_args}", std::process::id()).trim(), false).is_some()
 }
 
+/// The mutex `name` exists (C# `Mutex.TryOpenExisting`); one we may not open belongs to an elevated instance.
+pub fn exists(name: &str) -> bool {
+    let n: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated name; an opened handle is closed at once.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(n.as_ptr())) } {
+        Ok(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            true
+        }
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
+}
+
 /// The single-instance mutex.
 pub struct NamedMutex(HANDLE);
 // SAFETY: a mutex handle may be used from any thread (ownership follows the thread that waited, not the handle).
@@ -183,6 +198,15 @@ mod tests {
         assert_eq!(wait_for_pid(&args(&["--selftest"])), None);
         assert_eq!(wait_for_pid(&args(&["--wait-for", "abc"])), None);
         assert_eq!(wait_for_pid(&args(&["--wait-for"])), None);
+    }
+
+    #[test]
+    fn exists_sees_a_mutex_without_taking_it() {
+        let name = unique("MonitorBridge.Test");
+        assert!(!exists(&name));
+        let (_m, first) = NamedMutex::create(&name).unwrap();
+        assert!(first);
+        assert!(exists(&name));
     }
 
     #[test]

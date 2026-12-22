@@ -110,11 +110,26 @@ impl Inner {
     }
 }
 
+/// Once at app start, before any service: removes half-received files a crash left behind (C# did this in every
+/// FileTransfer it made; here it runs once, after the single-instance check, so it never hits a running transfer).
+pub fn startup_cleanup() {
+    FileTransfer::new(
+        Box::new(|| 0),
+        String::new(),
+        Box::new(|_| {}),
+        Box::new(|_, _| {}),
+        Box::new(|_| {}),
+        Box::new(|_| Ok(())),
+        Box::new(|| 0),
+        Box::new(|| false),
+    )
+    .startup_cleanup(&mb_core::files::transfer::temp_root());
+}
+
 pub struct ClipboardSync {
     inner: Arc<Inner>,
     jobs: Sender<Job>,
     file_q: Sender<Message>,
-    on_peer_build: Callback<String>,
     limit_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
     speed_mbps: Arc<dyn Fn() -> i32 + Send + Sync>,
     peer_name: String,
@@ -210,7 +225,7 @@ impl ClipboardSync {
                 None
             }
         };
-        ClipboardSync { inner, jobs, file_q, on_peer_build: OnceLock::new(), limit_bytes, speed_mbps, peer_name: peer_name.to_string(), notify, _watch: watch }
+        ClipboardSync { inner, jobs, file_q, limit_bytes, speed_mbps, peer_name: peer_name.to_string(), notify, _watch: watch }
     }
 
     /// Messages from the peer, on the network thread.
@@ -233,11 +248,6 @@ impl ClipboardSync {
             }
             Message::PeerSettings { file_limit_mb } => self.inner.files.set_peer_limit_mb(Some(file_limit_mb)),
             Message::PeerSpeed { mbps } => self.inner.files.set_peer_speed_mbps(Some(mbps)),
-            Message::Hello { build } => {
-                if let Some(cb) = self.on_peer_build.get() {
-                    cb(build);
-                }
-            }
             _ => {}
         }
     }
@@ -282,6 +292,7 @@ impl ClipboardSync {
     pub fn progress(&self) -> Option<TransferProgress> {
         self.inner.files.progress()
     }
+    #[cfg(test)]
     pub fn pending(&self) -> Option<FileListOffer> {
         self.inner.files.pending()
     }
@@ -298,11 +309,6 @@ impl ClipboardSync {
     /// Files fetched from the peer were saved: final paths and their folder. Runs on the clipboard worker thread.
     pub fn on_saved(&self, cb: impl Fn((Vec<PathBuf>, PathBuf)) + Send + Sync + 'static) {
         let _ = self.inner.on_saved.set(Box::new(cb));
-    }
-
-    /// The peer said which build it runs (`Hello`), on the network thread.
-    pub fn on_peer_build(&self, cb: impl Fn(String) + Send + Sync + 'static) {
-        let _ = self.on_peer_build.set(Box::new(cb));
     }
 }
 

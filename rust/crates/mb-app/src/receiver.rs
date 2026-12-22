@@ -22,7 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Sent as `Hello` on connect, like the host.
-pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD: &str = env!("MB_BUILD"); // x.y.z+yyyyMMdd.HHmm, set by build.rs
 
 /// The whole handshake, as C# (SecureChannel's own 10 s is per socket operation).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);

@@ -226,7 +226,7 @@ pub fn menu_position(at: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32
     (x.min(r - size.0).max(l), y.min(b - size.1).max(t))
 }
 
-fn theme_choice(name: &str) -> ThemeChoice {
+pub(crate) fn theme_choice(name: &str) -> ThemeChoice {
     match name {
         "Light" => ThemeChoice::Light,
         "System" => ThemeChoice::System,
@@ -234,7 +234,7 @@ fn theme_choice(name: &str) -> ThemeChoice {
     }
 }
 
-fn theme_name(t: ThemeChoice) -> &'static str {
+pub(crate) fn theme_name(t: ThemeChoice) -> &'static str {
     match t {
         ThemeChoice::Dark => "Dark",
         ThemeChoice::Light => "Light",

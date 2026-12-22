@@ -76,6 +76,7 @@ impl UacLink {
 
     /// Prompt opened (true) or closed (false); runs on a background thread. A lost connection always reports false.
     /// Set once, before `start`.
+    #[cfg(test)] // the app reads `prompt_active` instead
     pub fn on_prompt_changed(&self, cb: impl Fn(bool) + Send + Sync + 'static) {
         let _ = self.inner.on_prompt.set(Box::new(cb));
     }

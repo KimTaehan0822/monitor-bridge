@@ -34,7 +34,7 @@ pub enum HostStatus {
 }
 
 /// Sent as `Hello` on connect; the stream PC logs it when it differs from its own.
-pub const BUILD: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD: &str = env!("MB_BUILD"); // x.y.z+yyyyMMdd.HHmm, set by build.rs
 
 const RETRY: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The C# render switches: peer has the same limit, speed guide open, enhanced security on.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RenderOpts {
     pub same_limit: bool,
     pub speed_guide: bool,

@@ -2,6 +2,10 @@
 resolver = "2"
 members = ["crates/mb-core", "crates/mb-win", "crates/mb-app"]
 
+# Same number as <Version> in src/MonitorBridge/MonitorBridge.csproj (the user decides releases).
+[workspace.package]
+version = "0.7.0"
+
 [profile.release]
 opt-level = "z"
 lto = true
