@@ -1,5 +1,11 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
 using MonitorBridge.Core.Config;
 using MonitorBridge.Core.Layout;
+using MonitorBridge.Core.Net;
 using MonitorBridge.Core.Protocol;
 
 // Test helper for the Rust rewrite: runs the real C# code so Rust tests can compare against it.
@@ -7,12 +13,16 @@ return args switch
 {
     ["encode-samples"] => EncodeSamples(),
     ["config-read", var path] => ConfigRead(path),
+    ["serve", var port, var pw, .. var rest] => await Serve(int.Parse(port), pw, rest.Contains("--enhanced"), rest.Contains("--raw")),
+    ["connect", var host, var port, var pw, .. var rest] => await Connect(host, int.Parse(port), pw, rest.Contains("--enhanced"), rest.Contains("--raw")),
     _ => Usage(),
 };
 
 static int Usage()
 {
     Console.Error.WriteLine("usage: CompatPeer encode-samples | config-read <path>");
+    Console.Error.WriteLine("       CompatPeer serve <port> <password> [--enhanced] [--raw]");
+    Console.Error.WriteLine("       CompatPeer connect <host> <port> <password> [--enhanced] [--raw]");
     return 2;
 }
 
@@ -78,5 +88,77 @@ static int ConfigRead(string path)
     Console.WriteLine($"StartLocked={c.StartLocked}");
     Console.WriteLine($"EnhancedSecurity={c.EnhancedSecurity}");
     Console.WriteLine($"PasswordUnreadable={c.PasswordUnreadable}");
+    return 0;
+}
+
+// Protocol for the Rust tests, one line each on stdout:
+//   serve prints "READY <port>" once listening (port 0 = any free port).
+//   both print "AUTH_OK", "MODE_MISMATCH peer_enhanced=<true|false>" or "AUTH_FAIL <message>" after the handshake.
+//   connect reads hex lines on stdin, sends each, and prints the hex of each reply.
+// --raw uses SecureChannel frames only (plaintext = the bytes); otherwise PeerConnection carries encoded messages.
+static async Task<SecureChannel?> Handshake(Func<CancellationToken, Task<SecureChannel>> handshake)
+{
+    Console.OutputEncoding = new UTF8Encoding(false);
+    try
+    {
+        var ch = await handshake(new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token);
+        Console.WriteLine("AUTH_OK");
+        return ch;
+    }
+    catch (SecurityModeMismatchException e) { Console.WriteLine($"MODE_MISMATCH peer_enhanced={(e.PeerEnhanced ? "true" : "false")}"); }
+    catch (AuthenticationException e) { Console.WriteLine($"AUTH_FAIL {e.Message}"); }
+    return null;
+}
+
+static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
+
+static async Task<int> Serve(int port, string password, bool enhanced, bool raw)
+{
+    var l = new TcpListener(IPAddress.Loopback, port);
+    l.Start();
+    Console.WriteLine($"READY {((IPEndPoint)l.LocalEndpoint).Port}");
+    using var client = await l.AcceptTcpClientAsync();
+    l.Stop();
+    var ch = await Handshake(ct => SecureChannel.AcceptAsync(client.GetStream(), password, ct, enhanced));
+    if (ch is null) return 1;
+    if (raw)
+    {
+        try { while (true) await ch.SendAsync(await ch.ReceiveAsync(default), default); }
+        catch (Exception e) when (e is IOException or EndOfStreamException) { return 0; } // the peer closed
+    }
+    var conn = new PeerConnection(ch);
+    conn.Received += m => conn.Send(m);
+    await conn.RunAsync(default);
+    return 0;
+}
+
+static async Task<int> Connect(string host, int port, string password, bool enhanced, bool raw)
+{
+    using var client = new TcpClient();
+    await client.ConnectAsync(host, port);
+    var ch = await Handshake(ct => SecureChannel.ConnectAsync(client.GetStream(), password, ct, enhanced));
+    if (ch is null) return 1;
+    if (raw)
+    {
+        while (Console.ReadLine() is { } line)
+        {
+            await ch.SendAsync(Convert.FromHexString(line), default);
+            Console.WriteLine(Hex(await ch.ReceiveAsync(default)));
+        }
+        await ch.DisposeAsync();
+        return 0;
+    }
+    var conn = new PeerConnection(ch);
+    var got = new BlockingCollection<Message>();
+    conn.Received += got.Add;
+    var run = conn.RunAsync(default);
+    while (Console.ReadLine() is { } line)
+    {
+        conn.Send(MessageCodec.Decode(Convert.FromHexString(line)));
+        if (!got.TryTake(out var reply, TimeSpan.FromSeconds(10))) { Console.WriteLine("NO_REPLY"); return 1; }
+        Console.WriteLine(Hex(MessageCodec.Encode(reply)));
+    }
+    await conn.DisposeAsync();
+    await run;
     return 0;
 }
