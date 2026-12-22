@@ -29,6 +29,11 @@ fn default_path() -> PathBuf {
 fn write(level: &str, msg: &str) {
     // The lock is held for the whole write so lines from different threads never mix.
     let mut guard = PATH.lock().unwrap_or_else(|e| e.into_inner());
+    // Unit tests must never write the real log: only the log test's own thread writes (to a temp file).
+    #[cfg(test)]
+    if !tests::ENABLED.with(|e| e.get()) {
+        return;
+    }
     let path = guard.get_or_insert_with(default_path).clone();
     let line = format!(
         "{} {} {}\r\n",
@@ -52,8 +57,11 @@ fn write(level: &str, msg: &str) {
 mod tests {
     use super::*;
 
+    thread_local!(pub(super) static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
     #[test]
     fn writes_line_with_level() {
+        ENABLED.with(|e| e.set(true));
         let p = std::env::temp_dir().join(format!("mb-log-test-{}.txt", std::process::id()));
         let _ = fs::remove_file(&p);
         set_path(p.clone());

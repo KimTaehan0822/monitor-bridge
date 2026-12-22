@@ -1,7 +1,12 @@
+pub mod clipboard_echo;
 pub mod config;
+pub mod files;
 pub mod layout;
 pub mod log;
 pub mod net;
 pub mod peers;
 pub mod protocol;
 pub mod routing;
+pub mod streamdeck;
+pub mod uac;
+pub mod updates;
