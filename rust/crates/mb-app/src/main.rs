@@ -214,13 +214,20 @@ fn preview_menu(log_path: &Path) -> std::io::Result<()> {
     let info = tray_app::info_lines(host::BUILD, None, 500, None, 0, None);
     tray_app::fill_menu(&ui, true, Role::Host, host::HostStatus::Connected, mb_win::admin::is_elevated(), info, None);
     let (_, _, r, b) = mb_win::tray::work_area_at(0, 0);
-    let hwnd = tray_app::show_menu(&ui, r - 60, b + 20).unwrap_or(0);
+    let at = (r - 60, b + 20);
+    tray_app::show_menu(&ui, at.0, at.1);
+    let work = mb_win::tray::work_area_at(at.0, at.1);
+    let first = format!("handle right after show: {:?}\n", windows_view::hwnd(ui.window()));
     let out = Rc::new(RefCell::new(String::new()));
     let (o, w, start) = (out.clone(), ui.as_weak(), std::time::Instant::now());
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
         let Some(ui) = w.upgrade() else { return };
         let (s, p) = (ui.window().size(), ui.window().position());
+        let hwnd = windows_view::hwnd(ui.window()).unwrap_or(0);
+        if hwnd != 0 {
+            tray_app::fit_menu(&ui, hwnd, at, work);
+        }
         let fg = mb_win::tray::foreground();
         let _ = writeln!(o.borrow_mut(), "{:>4}ms size {}x{} at {},{} natural {} foreground ours {}", start.elapsed().as_millis(), s.width, s.height, p.x, p.y, ui.get_natural_height(), fg == hwnd);
         if start.elapsed() >= std::time::Duration::from_secs(3) {
@@ -228,7 +235,7 @@ fn preview_menu(log_path: &Path) -> std::io::Result<()> {
         }
     });
     slint::run_event_loop_until_quit().map_err(|e| std::io::Error::other(e.to_string()))?;
-    let text = out.borrow().clone();
+    let text = first + &out.borrow();
     std::fs::write(log_path, text)
 }
 

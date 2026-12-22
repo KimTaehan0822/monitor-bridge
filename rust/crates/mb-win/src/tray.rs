@@ -266,6 +266,17 @@ pub fn as_tool_window(hwnd: isize) {
     }
 }
 
+/// The display scale (1.0 = 100 %) of the monitor at a screen point.
+pub fn scale_at(x: i32, y: i32) -> f32 {
+    let (mut dx, mut dy) = (96u32, 96u32);
+    // SAFETY: MonitorFromPoint never fails with DEFAULTTONEAREST; writes two numbers.
+    let m = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { crate::sys::GetDpiForMonitor(m.0 as isize, 0, &mut dx, &mut dy) } != 0 {
+        return 1.0;
+    }
+    dx as f32 / 96.0
+}
+
 /// A window's rectangle on screen (left, top, right, bottom).
 pub fn window_rect(hwnd: isize) -> (i32, i32, i32, i32) {
     let mut r = RECT::default();

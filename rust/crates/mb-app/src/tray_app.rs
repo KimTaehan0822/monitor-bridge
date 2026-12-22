@@ -796,29 +796,41 @@ impl App {
                 }
             }
         });
-        let Some(menu_hwnd) = show_menu(&ui, x, y) else { return };
+        if !show_menu(&ui, x, y) {
+            return;
+        }
         self.menu = Some((ui, actions));
-        self.watch_menu(id, menu_hwnd);
+        self.watch_menu(id, (x, y));
     }
 
     /// Closes the menu once something else takes the foreground (a click outside, Alt+Tab). Slint's focus-lost is
     /// not used: setting the tool-window style and the taskbar change deactivate the window once right after it
     /// opens, which closed the menu before it was ever seen.
-    fn watch_menu(&mut self, id: u64, menu_hwnd: isize) {
+    /// Also finishes showing it: the window handle may only exist after `show()` returns, and the window gets its
+    /// real size only once Windows tells it the monitor's scale, so the style and the placement happen here.
+    fn watch_menu(&mut self, id: u64, at: (i32, i32)) {
         let tray_hwnd = self.tray.hwnd();
+        let work = mb_win::tray::work_area_at(at.0, at.1);
+        let styled = Arc::new(AtomicBool::new(false));
         let opened = Instant::now();
         let at_open = mb_win::tray::foreground();
         mb_win::tray::mouse_pressed(); // forget the click that opened it
         let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+            let styled = styled.clone();
             post(move |app| {
                 if app.menu_id != id || app.menu.is_none() {
                     app.menu_timer = None;
                     return;
                 }
+                let Some((ui, _)) = &app.menu else { return };
+                let Some(menu_hwnd) = windows_view::hwnd(ui.window()) else { return };
+                if !styled.swap(true, SeqCst) {
+                    mb_win::tray::as_tool_window(menu_hwnd); // no taskbar button, and keys go to it
+                }
+                let (l, t, r, b) = fit_menu(ui, menu_hwnd, at, work);
                 let fg = mb_win::tray::foreground();
                 let moved = fg != 0 && fg != at_open && fg != menu_hwnd && fg != tray_hwnd && !mb_win::tray::is_shell_tray(fg);
-                let (l, t, r, b) = mb_win::tray::window_rect(menu_hwnd);
                 let (cx, cy) = mb_win::tray::cursor_pos();
                 let outside = mb_win::tray::mouse_pressed() && !(cx >= l && cx < r && cy >= t && cy < b);
                 if menu_close_due(moved, outside, opened.elapsed()) {
@@ -1066,20 +1078,30 @@ impl slint::winit_030::CustomApplicationHandler for NoDeviceEvents {
     }
 }
 
-/// Shows the menu next to the tray click at (x, y) and brings it to the front. Returns its window handle.
-pub(crate) fn show_menu(ui: &TrayMenu, x: i32, y: i32) -> Option<isize> {
-    ui.window().set_position(PhysicalPosition::new(x, y));
-    // Size it from its content before it is shown; otherwise it opens as a thin unpainted strip.
+/// Shows the menu next to the tray click at (x, y). The tray's watch timer then gives it the tool-window style and
+/// keeps it inside the work area (`watch_menu`). False when it could not be shown.
+pub(crate) fn show_menu(ui: &TrayMenu, x: i32, y: i32) -> bool {
+    let work = mb_win::tray::work_area_at(x, y);
+    let scale = mb_win::tray::scale_at(x, y);
+    let size = ((300.0 * scale) as i32, (ui.get_natural_height() * scale) as i32);
+    let (px, py) = menu_position((x, y), size, work);
+    ui.window().set_position(PhysicalPosition::new(px, py));
     ui.window().set_size(slint::LogicalSize::new(300.0, ui.get_natural_height()));
     if let Err(e) = ui.show() {
         log::error(&format!("tray menu: {e}"));
-        return None;
+        return false;
     }
-    let work = mb_win::tray::work_area_at(x, y);
-    windows_view::place(ui.window(), |w, h| menu_position((x, y), (w, h), work));
-    let menu_hwnd = windows_view::hwnd(ui.window())?;
-    mb_win::tray::as_tool_window(menu_hwnd); // no taskbar button, and keys go to it
-    Some(menu_hwnd)
+    true
+}
+
+/// Moves the open menu back inside the work area once its real size is known. Returns its rectangle.
+pub(crate) fn fit_menu(ui: &TrayMenu, hwnd: isize, at: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = mb_win::tray::window_rect(hwnd);
+    let (x, y) = menu_position(at, (r - l, b - t), work);
+    if (x, y) != (l, t) {
+        ui.window().set_position(PhysicalPosition::new(x, y));
+    }
+    (x, y, x + r - l, y + b - t)
 }
 
 /// Picks the winit backend with device events off (see `NoDeviceEvents`). Every run that shows windows uses it.
