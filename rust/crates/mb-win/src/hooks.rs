@@ -111,6 +111,36 @@ thread_local! {
 }
 static LAST_CALLBACK_TICK: AtomicU32 = AtomicU32::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// How many more key events to write to the log (diagnostics for a stuck-keyboard report; 0 = off).
+static DIAG_KEYS: AtomicU32 = AtomicU32::new(0);
+
+/// Logs the next `n` key events the hook sees: flags, our tag, whether we forwarded/swallowed it, and which window
+/// had the foreground. Temporary diagnostics; nothing is logged for the key's character beyond its virtual-key code.
+pub fn diag_keys(n: u32) {
+    DIAG_KEYS.store(n, Relaxed);
+}
+
+fn diag_key(s: &KBDLLHOOKSTRUCT, wparam: usize, handled: bool, blocked: bool) {
+    let left = DIAG_KEYS.load(Relaxed);
+    if left == 0 {
+        return;
+    }
+    DIAG_KEYS.store(left - 1, Relaxed);
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: reads the foreground window's class and owner; a stale handle just gives an empty name.
+    let (class, own) = unsafe {
+        let fg = GetForegroundWindow();
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, &mut buf);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        (String::from_utf16_lossy(&buf[..n.max(0) as usize]), pid == std::process::id())
+    };
+    mb_core::log::info(&format!(
+        "key diag: vk {:#x} msg {:#x} flags {:#x} extra {:#x} handled {handled} swallowed {blocked} foreground {class} ours {own}",
+        s.vk_code, wparam, s.flags, s.extra
+    ));
+}
 
 fn stamp() {
     LAST_CALLBACK_TICK.store(unsafe { GetTickCount() }, Relaxed);
@@ -140,13 +170,21 @@ unsafe extern "system" fn key_proc(code: i32, wparam: usize, lparam: isize) -> i
     stamp();
     if code >= 0 {
         let s = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if should_handle_key(s.flags, s.extra) {
+        let handled = should_handle_key(s.flags, s.extra);
+        if !handled {
+            diag_key(s, wparam, false, false);
+        }
+        if handled {
             let m = wparam as u32;
             let e = KeyEvent { vk: s.vk_code, scan: s.scan_code as u16, extended: s.flags & LLKHF_EXTENDED != 0, down: m == WM_KEYDOWN || m == WM_SYSKEYDOWN };
             let block = STATE.with(|st| match st.try_borrow_mut() {
                 Ok(mut st) => st.as_mut().is_some_and(|st| (st.on_key)(e)),
-                Err(_) => false,
+                Err(_) => {
+                    mb_core::log::info("key diag: hook state busy (re-entrant call), key passed on");
+                    false
+                }
             });
+            diag_key(s, wparam, true, block);
             if block {
                 return 1;
             }

@@ -28,7 +28,7 @@ export component TrayMenu inherits Window {
     in-out property <int> current: -1;
     callback activate(int);
     callback step(int); // -1 up, +1 down
-    callback dismiss();
+    callback dismiss(); // Esc; clicks elsewhere are watched by the app (tray_app.rs watch_menu)
 
     keys := FocusScope {
         key-pressed(e) => {
@@ -37,9 +37,6 @@ export component TrayMenu inherits Window {
             if (e.text == Key.Return || e.text == " ") { if (current >= 0) { root.activate(current); } return accept; }
             if (e.text == Key.Escape) { root.dismiss(); return accept; }
             reject
-        }
-        focus-lost(r) => {
-            if (r == FocusReason.window-activation) { root.dismiss(); }
         }
     }
     // A 1px frame in the border colour around everything.

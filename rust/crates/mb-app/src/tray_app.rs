@@ -243,6 +243,12 @@ pub(crate) fn theme_name(t: ThemeChoice) -> &'static str {
 }
 
 /// Fills the tray menu (C# `ContextMenuStrip.Opening`); returns what each item does.
+/// The tray menu closes when the foreground is none of: the menu, the tray's own window, whatever had it when the
+/// menu opened. 0 (no foreground, e.g. mid-switch) never closes it.
+pub(crate) fn menu_close_due(fg: isize, menu: isize, tray: isize, at_open: isize) -> bool {
+    fg != 0 && fg != menu && fg != tray && fg != at_open
+}
+
 pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
     let theme = ui.global::<Theme>();
     theme.set_dark(dark);
@@ -332,6 +338,7 @@ struct App {
     menu: Option<(TrayMenu, Vec<Action>)>,
     /// Counts menus, so a late "closed" from an old one never closes a newer one.
     menu_id: u64,
+    menu_timer: Option<slint::Timer>,
     theme: ThemeChoice,
     paste: Option<PasteChannel>,
     asking: Arc<AtomicBool>,
@@ -413,6 +420,7 @@ impl App {
             settings: None,
             menu: None,
             menu_id: 0,
+            menu_timer: None,
             theme,
             paste: None,
             asking: Arc::new(AtomicBool::new(false)),
@@ -793,13 +801,39 @@ impl App {
         }
         let work = mb_win::tray::work_area_at(x, y);
         windows_view::place(ui.window(), |w, h| menu_position((x, y), (w, h), work));
-        if let Some(h) = windows_view::hwnd(ui.window()) {
+        let menu_hwnd = windows_view::hwnd(ui.window());
+        if let Some(h) = menu_hwnd {
             mb_win::tray::as_tool_window(h); // no taskbar button, and keys go to it
         }
         self.menu = Some((ui, actions));
+        self.watch_menu(id, menu_hwnd.unwrap_or(0));
+    }
+
+    /// Closes the menu once something else takes the foreground (a click outside, Alt+Tab). Slint's focus-lost is
+    /// not used: setting the tool-window style and the taskbar change deactivate the window once right after it
+    /// opens, which closed the menu before it was ever seen.
+    fn watch_menu(&mut self, id: u64, menu_hwnd: isize) {
+        let tray_hwnd = self.tray.hwnd();
+        // If Windows refused us the foreground, the taskbar keeps it; only a change away from it then means a click elsewhere.
+        let at_open = mb_win::tray::foreground();
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+            post(move |app| {
+                if app.menu_id != id || app.menu.is_none() {
+                    app.menu_timer = None;
+                    return;
+                }
+                let fg = mb_win::tray::foreground();
+                if menu_close_due(fg, menu_hwnd, tray_hwnd, at_open) {
+                    app.close_menu();
+                }
+            })
+        });
+        self.menu_timer = Some(timer);
     }
 
     fn close_menu(&mut self) {
+        self.menu_timer = None;
         if let Some((ui, _)) = self.menu.take() {
             let _ = ui.hide();
         }
@@ -830,6 +864,11 @@ impl App {
             return;
         }
         let host = self.host();
+        if host.is_some() {
+            // shortcut: temporary diagnostics for "keys stop reaching the stream PC while settings is open"; remove once found.
+            log::info("settings opened: logging the next 80 key events");
+            mb_win::hooks::diag_keys(80);
+        }
         let receiver_running = matches!(live(&self.live).map(|l| l.service), Some(Service::Receiver(_)));
         let pc_id = mb_win::monitors::computer_name();
         let layout = host.as_ref().and_then(|h| h.layout()).or_else(|| {
@@ -1052,6 +1091,17 @@ impl TrayApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_stays_open_until_another_window_takes_the_foreground() {
+        let (menu, tray, taskbar, game) = (10, 20, 30, 40);
+        assert!(!menu_close_due(menu, menu, tray, tray)); // the menu has it
+        assert!(!menu_close_due(tray, menu, tray, tray)); // still on our tray window right after the click
+        assert!(!menu_close_due(taskbar, menu, tray, taskbar)); // Windows refused the switch: nothing changed yet
+        assert!(!menu_close_due(0, menu, tray, tray)); // mid-switch
+        assert!(menu_close_due(game, menu, tray, tray)); // clicked into the game
+        assert!(menu_close_due(game, menu, tray, taskbar));
+    }
+
     use super::*;
 
     fn p(state: TransferState) -> TransferProgress {

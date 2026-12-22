@@ -92,7 +92,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TRAY => match lp.0 as u32 & 0xFFFF {
                 WM_LBUTTONUP => fire(&st.cb.left, ()),
                 WM_LBUTTONDBLCLK => fire(&st.cb.double, ()),
-                WM_RBUTTONUP => fire(&st.cb.right, cursor_pos()),
+                WM_RBUTTONUP => {
+                    // The click gives this process the right to take the foreground only now; keep it so the menu
+                    // window can come to the front (the classic tray-menu rule).
+                    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
+                    fire(&st.cb.right, cursor_pos())
+                }
                 NIN_BALLOONUSERCLICK => fire(&st.cb.balloon, ()),
                 _ => {}
             },
@@ -138,6 +143,11 @@ impl Tray {
             mb_core::log::error("tray icon could not be added");
         }
         Ok(Tray { st })
+    }
+
+    /// The hidden message window that owns the icon.
+    pub fn hwnd(&self) -> isize {
+        self.st.hwnd.0 as isize
     }
 
     pub fn set_icon(&self, icon: &Icon) {
@@ -254,6 +264,12 @@ pub fn as_tool_window(hwnd: isize) {
         }
         let _ = SetForegroundWindow(h);
     }
+}
+
+/// The window that has the keyboard and the user's attention now.
+pub fn foreground() -> isize {
+    // SAFETY: no arguments; only reads the current foreground window.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize
 }
 
 /// Brings a window to the front (C# `Form.Activate`).
