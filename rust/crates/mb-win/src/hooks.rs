@@ -4,6 +4,7 @@
 
 use crate::injector::should_handle_key;
 use crate::sys::*;
+use mb_core::config::Hotkey;
 use mb_core::protocol::messages::MouseButtonKind;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -30,6 +31,17 @@ pub struct KeyEvent {
 
 type Job = Box<dyn FnOnce() + Send>;
 const MSG_INVOKE: u32 = WM_APP + 1;
+/// Hotkey ids, same as the C# build.
+pub const LOCK_HOTKEY_ID: i32 = 1;
+pub const QUICK_HOTKEY_ID: i32 = 2;
+const WM_HOTKEY: u32 = 0x312;
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+/// RegisterHotKey modifier mask: MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4, MOD_WIN 8, plus MOD_NOREPEAT 0x4000.
+pub fn hotkey_modifiers(h: &Hotkey) -> u32 {
+    (if h.ctrl { 2 } else { 0 }) | (if h.alt { 1 } else { 0 }) | (if h.shift { 4 } else { 0 }) | (if h.win { 8 } else { 0 }) | 0x4000
+}
+
 const LLMHF_INJECTED: u32 = 0x1;
 const LLKHF_EXTENDED: u32 = 0x1;
 
@@ -90,6 +102,7 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 static LAST_CALLBACK_TICK: AtomicU32 = AtomicU32::new(0);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn stamp() {
     LAST_CALLBACK_TICK.store(unsafe { GetTickCount() }, Relaxed);
@@ -145,6 +158,13 @@ fn reinstall() -> String {
                 if let Some(st) = st.as_mut() {
                     st.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, module, 0);
                     st.key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, key_proc, module, 0);
+                    if st.mouse_hook == 0 || st.key_hook == 0 {
+                        mb_core::log::error(&format!(
+                            "SetWindowsHookEx failed (mouse {}, keyboard {}): error {}",
+                            st.mouse_hook != 0, st.key_hook != 0, GetLastError()
+                        ));
+                    }
+                    INSTALLED.store(st.mouse_hook != 0, Relaxed);
                 }
             }
         });
@@ -154,6 +174,7 @@ fn reinstall() -> String {
 }
 
 fn uninstall_now() -> String {
+    INSTALLED.store(false, Relaxed);
     let unhook = |name: &str, h: isize| {
         if h == 0 {
             format!("{name} none")
@@ -180,6 +201,7 @@ fn uninstall_now() -> String {
 struct Inner {
     thread_id: u32,
     queue: Mutex<VecDeque<Job>>,
+    on_hotkey: Mutex<Option<Box<dyn FnMut(i32) + Send>>>,
 }
 
 impl Inner {
@@ -211,13 +233,18 @@ impl Hooks {
             .name("MonitorBridge hooks".into())
             .spawn(move || {
                 let thread_id = unsafe { GetCurrentThreadId() };
-                let inner = Arc::new(Inner { thread_id, queue: Mutex::new(VecDeque::new()) });
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                let inner = Arc::new(Inner { thread_id, queue: Mutex::new(VecDeque::new()), on_hotkey: Mutex::new(None) });
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(inner.clone());
                 STATE.with(|st| *st.borrow_mut() = Some(State { on_mouse, on_key, mouse_hook: 0, key_hook: 0 }));
                 reinstall();
                 let _ = ready_tx.send(thread_id);
                 message_loop(&inner);
                 uninstall_now();
+                unsafe {
+                    UnregisterHotKey(0, LOCK_HOTKEY_ID);
+                    UnregisterHotKey(0, QUICK_HOTKEY_ID);
+                }
             })
             .expect("spawn hook thread");
         let _ = ready_rx.recv();
@@ -233,7 +260,7 @@ impl Hooks {
                 .spawn(move || {
                     // Ends when the sender is dropped (or sent to).
                     while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_secs(2)) {
-                        if !watching.load(Relaxed) {
+                        if !watching.load(Relaxed) || !INSTALLED.load(Relaxed) {
                             continue;
                         }
                         let mut li = LASTINPUTINFO { cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32, time: 0 };
@@ -267,6 +294,54 @@ impl Hooks {
         *self.after_reinstall.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
+    /// True while the low-level hooks are up.
+    pub fn installed(&self) -> bool {
+        INSTALLED.load(Relaxed)
+    }
+
+    /// Puts the hooks up if they are not (the thread keeps running either way). C# `Install`.
+    /// Named `hook_up` because `install` is the constructor.
+    pub fn hook_up(&self) {
+        self.invoke(Box::new(|| {
+            if !INSTALLED.load(Relaxed) {
+                reinstall();
+            }
+        }));
+    }
+
+    /// Takes the hooks down without ending the thread (C# `Uninstall`).
+    pub fn unhook(&self) {
+        self.invoke(Box::new(|| {
+            uninstall_now();
+        }));
+    }
+
+    /// Called on the hook thread when a registered hotkey fires (its id).
+    pub fn set_on_hotkey(&self, f: Box<dyn FnMut(i32) + Send>) {
+        *self.inner.on_hotkey.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Registers a system-wide hotkey on the hook thread; waits for the answer (runs inline when already on it).
+    pub fn register_hotkey(&self, id: i32, h: &Hotkey) -> bool {
+        let (mods, vk) = (hotkey_modifiers(h), h.vk as u32);
+        self.on_hook_thread(move || unsafe { RegisterHotKey(0, id, mods, vk) } != 0).unwrap_or(false)
+    }
+
+    pub fn unregister_hotkey(&self, id: i32) {
+        self.on_hook_thread(move || unsafe { UnregisterHotKey(0, id) } != 0);
+    }
+
+    fn on_hook_thread<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        if unsafe { GetCurrentThreadId() } == self.inner.thread_id {
+            return Some(f());
+        }
+        let (tx, rx) = mpsc::channel();
+        self.invoke(Box::new(move || {
+            let _ = tx.send(f());
+        }));
+        rx.recv().ok()
+    }
+
     /// Pause the watchdog (C# skipped `CheckHooks` while locked).
     pub fn set_watching(&self, on: bool) {
         self.watching.store(on, Relaxed);
@@ -276,7 +351,11 @@ impl Hooks {
 fn message_loop(inner: &Inner) {
     let mut msg = MSG { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt: POINT::default() };
     while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
-        if msg.message == MSG_INVOKE {
+        if msg.message == WM_HOTKEY {
+            if let Some(f) = inner.on_hotkey.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                f(msg.wparam as i32);
+            }
+        } else if msg.message == MSG_INVOKE {
             loop {
                 let job = inner.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                 match job {
@@ -321,6 +400,15 @@ mod tests {
         let down = (-120i16 as u16 as u32) << 16;
         assert_eq!(mouse_event(WM_MOUSEWHEEL, 0, 0, down), Some(MouseEvent::Wheel { horizontal: false, delta: -120 }));
         assert_eq!(mouse_event(WM_MOUSEHWHEEL, 0, 0, 120 << 16), Some(MouseEvent::Wheel { horizontal: true, delta: 120 }));
+    }
+
+    #[test]
+    fn hotkey_modifier_mask() {
+        let k = |ctrl, alt, shift, win| Hotkey { vk: 0x91, ctrl, alt, shift, win };
+        assert_eq!(hotkey_modifiers(&k(false, false, false, false)), 0x4000);
+        assert_eq!(hotkey_modifiers(&k(true, false, false, false)), 0x4002);
+        assert_eq!(hotkey_modifiers(&k(true, true, true, true)), 0x400F);
+        assert_eq!(hotkey_modifiers(&k(false, true, false, true)), 0x4009);
     }
 
     #[test]

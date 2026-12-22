@@ -132,6 +132,8 @@ extern "system" {
     pub fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
     pub fn GetMessageW(msg: *mut MSG, hwnd: isize, min: u32, max: u32) -> i32;
     pub fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+    pub fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+    pub fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
     pub fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> i32;
     pub fn CreateCursor(inst: isize, xhot: i32, yhot: i32, w: i32, h: i32, and_mask: *const u8, xor_mask: *const u8) -> isize;
     pub fn SetSystemCursor(cursor: isize, id: u32) -> i32;
@@ -142,6 +144,8 @@ extern "system" {
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> isize;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn GetCurrentThread() -> isize;
+    pub fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     pub fn GetTickCount() -> u32;
     pub fn GetLastError() -> u32;
 }
