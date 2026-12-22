@@ -599,7 +599,7 @@ impl ClipboardSync {
         self.inner.files.cancel_all()
     }
 
-    // shortcut: the tray menu shows the first link's limits only; per-PC values belong in the PC table (task 8).
+    // shortcut: with 3+ PCs the tray and settings show the first linked PC's limits only; show each PC's in the PC table if people ask.
     fn first_pc(&self) -> Option<String> {
         self.inner.routes.links().into_iter().next().map(|(id, _, _)| id)
     }

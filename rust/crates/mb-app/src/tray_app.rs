@@ -217,7 +217,7 @@ impl PeerBuild {
         self.links.retain(|l| live.contains(&l.0));
     }
 
-    // shortcut: the tray menu shows the first link's build only; per-PC builds belong in the PC table (task 8).
+    // shortcut: with 3+ PCs the tray and settings show the first linked PC's build only; show each PC's in the PC table if people ask.
     pub fn build(&self) -> Option<&str> {
         self.links.first().map(|l| l.1.as_str())
     }

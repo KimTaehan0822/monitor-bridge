@@ -228,6 +228,7 @@ pub fn listen(bind: IpAddr, port: u16, password: &str, enhanced: bool, limiter: 
                 Ok(t) => t,
                 Err(e) => {
                     log::error(&format!("file port accept: {e}"));
+                    thread::sleep(Duration::from_millis(50)); // an error that keeps coming must not flood the log
                     continue;
                 }
             };
