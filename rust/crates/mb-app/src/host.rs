@@ -188,11 +188,11 @@ impl Shared {
         self.locked.load(SeqCst)
     }
 
-    /// For the tray icon: connected while any PC is.
+    /// For the tray icon: connected while any PC is (named and accepted: a link before that may still be refused).
     fn host_status(&self) -> HostStatus {
         if self.locked() {
             HostStatus::Locked
-        } else if lock(&self.links).is_empty() {
+        } else if !lock(&self.links).iter().any(|l| l.pc_id.is_some()) {
             HostStatus::Disconnected
         } else {
             HostStatus::Connected
@@ -333,6 +333,11 @@ fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()
                 auth_warned = false;
                 mode_warned = false;
                 run_connection(&sh, idx, ch, &format!("{host}:{port}"));
+                if sh.pc_status(idx) == Some(PcStatus::DuplicateName) {
+                    // Reconnecting would only be refused again; saving the settings restarts the loops.
+                    log::info(&format!("{host}:{port}: not retrying until the settings change"));
+                    return;
+                }
             }
             Err(_) if sh.stopped.load(SeqCst) => return,
             Err(ConnectFail::Auth(e @ AuthError::ModeMismatch { peer_enhanced })) => {
@@ -378,8 +383,7 @@ fn run_connection(sh: &Arc<Shared>, idx: usize, ch: SecureChannel, address: &str
     // The hook thread hears of the link once its pc_id is known (`name_link`): only then can input go there.
     sh.set_pc_status_unless_duplicate(idx, PcStatus::Connected);
     log::info(&format!("connected to {address}"));
-    sh.status(sh.host_status());
-    conn.run(|m| sh.on_received(idx, &conn, m));
+    conn.run(|m| sh.on_received(idx, &conn, m)); // the tray hears of the link once it is named (`name_link`)
 
     if let Some(pc) = sh.remove_link(&conn) {
         // Its monitors leave the layout; their placements stay, like monitors that went to sleep.
@@ -388,10 +392,10 @@ fn run_connection(sh: &Arc<Shared>, idx: usize, ch: SecureChannel, address: &str
         if !sh.stopped.load(SeqCst) {
             sh.apply_layout(None);
         }
+        sh.status(sh.host_status());
     }
     sh.set_pc_status_unless_duplicate(idx, PcStatus::NoAnswer);
     log::info(&format!("disconnected from {address}"));
-    sh.status(sh.host_status());
 }
 
 // ---- hook thread ----
@@ -760,8 +764,15 @@ impl HookState {
 
     /// Quick switch (`target` `None`) or a PC jump while the game PC is locked; `key` is the hotkey that did it.
     fn leave_lock(&mut self, key: Option<Hotkey>, target: Option<String>) {
-        if self.links.is_empty() {
-            return; // nowhere to go; stay locked
+        // Nowhere to go (no PC, the game PC itself, a PC that is away or unknown): stay locked, so the game keeps the mouse.
+        let reachable = self.router.pc_ids();
+        let active = self.router.active_pc_id();
+        let goes = match &target {
+            Some(pc) => pc != active && reachable.contains(pc),
+            None => self.order().iter().any(|pc| pc != active && reachable.contains(pc)),
+        };
+        if self.links.is_empty() || !goes {
+            return;
         }
         self.unlock();
         // Ctrl/Alt went down while the hooks were off, so the router never saw them. Tell it, so entering the
@@ -962,7 +973,7 @@ impl HostService {
         lock(&self.sh.layout).current.clone()
     }
 
-    /// Every live link, with the receiving PC's pc_id once known, in the order they connected.
+    /// Every live link, with the receiving PC's pc_id once known (`None`: not accepted yet), in the order they connected.
     pub fn connections(&self) -> Vec<(Option<String>, Arc<PeerConnection>)> {
         lock(&self.sh.links).iter().map(|l| (l.pc_id.clone(), l.conn.clone())).collect()
     }
@@ -1322,6 +1333,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// The echo peer never names itself: send it a monitor list, which comes back and names the link (a link
+    /// counts as connected only then). Returns that link.
+    fn name_echo(fx: &Fx) -> Arc<PeerConnection> {
+        let end = Instant::now() + Duration::from_secs(30);
+        let conn = loop {
+            if let Some((_, c)) = fx.host.connections().into_iter().find(|(_, c)| !c.is_closed()) {
+                break c;
+            }
+            assert!(Instant::now() < end, "no link to the echo peer");
+            thread::sleep(Duration::from_millis(20));
+        };
+        let stream = MonitorInfo { pc_id: "STREAM-TEST".into(), device_name: r"\\.\DISPLAY1".into(), width: 1920, height: 1080, os_x: 0, os_y: 0, scale: 1.0 };
+        conn.send(Message::MonitorList(vec![stream])).unwrap();
+        conn
+    }
+
     const WRONG_PASSWORD: &str = "송출컴과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.";
     const PEER_ENHANCED: &str = "송출컴에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요.";
 
@@ -1329,10 +1356,13 @@ pub(crate) mod tests {
     fn connects_and_sends_hotkey_config() {
         let server = Server::start("pw", false);
         let fx = start_host(server.port, "pw", false);
-        wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
+        name_echo(&fx);
+        let mut seen = wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
         assert_eq!(fx.host.connections().len(), 1);
         // CompatPeer echoes every message: the first two back are the first two we sent.
-        let seen = wait_for(&fx.events, 10, |e| matches!(e, Ev::Build(_)));
+        if !seen.iter().any(|e| matches!(e, Ev::Build(_))) {
+            seen.extend(wait_for(&fx.events, 10, |e| matches!(e, Ev::Build(_))));
+        }
         let first: Vec<_> = seen.into_iter().filter(|e| matches!(e, Ev::Msg(_) | Ev::Build(_))).take(2).collect();
         assert_eq!(
             first,
@@ -1376,11 +1406,9 @@ pub(crate) mod tests {
     fn disconnect_returns_cursor_home() {
         let server = Server::start("pw", false);
         let fx = start_host(server.port, "pw", false);
-        wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
         // The echo peer sends our own monitor list back: a stream PC monitor appears right of ours.
-        let stream = MonitorInfo { pc_id: "STREAM-TEST".into(), device_name: r"\\.\DISPLAY1".into(), width: 1920, height: 1080, os_x: 0, os_y: 0, scale: 1.0 };
-        let conn = fx.host.connections()[0].1.clone();
-        conn.send(Message::MonitorList(vec![stream])).unwrap();
+        let conn = name_echo(&fx);
+        wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
         conn.send(Message::Highlight).unwrap(); // echoed after the list, so the layout is queued by then
         wait_for(&fx.events, 10, |e| *e == Ev::Msg(Message::Highlight));
         // Quick switch (Ctrl+Alt+Oem3) moves the cursor to the stream PC: parked at our centre and hidden.
@@ -1419,9 +1447,11 @@ pub(crate) mod tests {
     fn reconnects_after_peer_restart() {
         let server = Server::start("pw", false);
         let fx = start_host(server.port, "pw", false);
+        name_echo(&fx);
         wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
         server.restart();
         wait_for(&fx.events, 15, |e| *e == Ev::Status(HostStatus::Disconnected));
+        name_echo(&fx);
         wait_for(&fx.events, 20, |e| *e == Ev::Status(HostStatus::Connected));
         assert_eq!(fx.host.connections().len(), 1);
         fx.host.stop();
@@ -1598,6 +1628,31 @@ pub(crate) mod tests {
         let l = fx.host.layout().unwrap();
         assert_eq!(l.monitors.iter().filter(|m| m.info.pc_id == "SAME").count(), 1);
         assert_eq!(fx.host.connections().len(), 1);
+        // The refused PC is not dialled again (the retry wait is 3 s) until the settings change.
+        thread::sleep(Duration::from_secs(5));
+        assert_eq!(r1.handshakes.load(SeqCst) + r2.handshakes.load(SeqCst), 2);
+        assert_eq!(fx.host.connections().len(), 1);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn switch_request_that_goes_nowhere_keeps_the_lock() {
+        let (_r1, _r2, r3, fx) = three();
+        r3.hang_up();
+        wait_until("RX3 away", 15, || statuses(&fx)[2] == PcStatus::NoAnswer);
+        fx.hooks.run(|| ());
+        assert!(fx.hooks.key(0x91, 0x46, true), "lock key");
+        fx.hooks.key(0x91, 0x46, false);
+        fx.hooks.run(|| ());
+        let locked = || fx.hooks.registered.lock().unwrap().contains(&LOCK_HOTKEY_ID);
+        assert!(locked());
+        let game = mb_win::monitors::computer_name();
+        for target in [game.as_str(), "RX3", "NOPE"] {
+            let t = target.to_string();
+            fx.hooks.run(move || with_state(|s| s.on_switch_request(t))); // what a SwitchRequest from a PC runs
+            fx.hooks.run(move || with_state(|s| assert!(!s.relock_on_return)));
+            assert!(locked(), "{target} unlocked the game PC");
+        }
         fx.host.stop();
     }
 

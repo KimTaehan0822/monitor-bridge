@@ -63,6 +63,10 @@ impl Shared {
         }
     }
 
+    pub(super) fn pc_status(&self, idx: usize) -> Option<PcStatus> {
+        lock(&self.slots).get(idx).map(|s| s.status)
+    }
+
     /// Handshake done or link ended: a refused duplicate keeps saying so until it gets in.
     pub(super) fn set_pc_status_unless_duplicate(&self, idx: usize, s: PcStatus) {
         if let Some(slot) = lock(&self.slots).get_mut(idx).filter(|slot| slot.status != PcStatus::DuplicateName) {
@@ -121,6 +125,7 @@ impl Shared {
         }
         let (c, id) = (conn.clone(), pc_id.to_string());
         self.invoke(move || with_state(|s| s.on_link(idx, id, c)));
+        self.status(self.host_status());
         self.send_pc_list(); // new builds learn the new PC
         Named::New
     }

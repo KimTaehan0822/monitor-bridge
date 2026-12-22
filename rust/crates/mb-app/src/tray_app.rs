@@ -281,7 +281,7 @@ impl Service {
     /// Every link (the game PC has one per receiving PC).
     fn connections(&self) -> Vec<Arc<PeerConnection>> {
         match self {
-            Service::Host(h) => h.connections().into_iter().map(|(_, c)| c).collect(),
+            Service::Host(h) => h.connections().into_iter().filter_map(|(id, c)| id.map(|_| c)).collect(), // accepted links only
             Service::Receiver(r) => r.connection().into_iter().collect(),
         }
     }
