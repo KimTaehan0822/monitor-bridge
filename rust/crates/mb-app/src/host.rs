@@ -848,7 +848,7 @@ impl Drop for HostService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -958,7 +958,7 @@ mod tests {
         events: Receiver<Ev>,
     }
 
-    fn quiet_log() {
+    pub(crate) fn quiet_log() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| mb_core::log::set_path(std::env::temp_dir().join(format!("mb-app-test-{}.log", std::process::id()))));
     }
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     /// Builds CompatPeer once (parallel `dotnet run`s would fight over the build output).
-    fn peer_dll() -> &'static str {
+    pub(crate) fn peer_dll() -> &'static str {
         static DLL: OnceLock<String> = OnceLock::new();
         DLL.get_or_init(|| {
             let project = concat!(env!("CARGO_MANIFEST_DIR"), "/../../compat/CompatPeer");

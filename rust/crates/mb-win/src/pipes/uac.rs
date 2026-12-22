@@ -216,3 +216,65 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(2));
     }
 }
+
+/// A stand-in for the SYSTEM helper: a one-instance pipe server owned by this process (for the app's `UacLink` tests).
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake_helper {
+    use super::super::io::{create_server_instance, current_user_sid, pipe_sddl, run_overlapped, Handle};
+    use std::io::Result;
+    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+
+    pub struct FakeHelper {
+        h: Handle,
+    }
+
+    impl FakeHelper {
+        pub fn new(name: &str) -> Result<FakeHelper> {
+            Ok(FakeHelper { h: create_server_instance(name, &pipe_sddl(&current_user_sid()?))? })
+        }
+
+        /// The SID a client sees as this pipe's owner (pass it as `trusted_owner` to be trusted).
+        pub fn owner(&self) -> Result<String> {
+            super::owner_of(self.h.0)
+        }
+
+        /// Waits for a client.
+        pub fn accept(&self) -> Result<()> {
+            let h = self.h;
+            // SAFETY: the OVERLAPPED lives until `run_overlapped` has waited for the connect.
+            match run_overlapped(h.0, |ov| unsafe { ConnectNamedPipe(h.0, Some(ov)) }) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => Ok(()),
+                r => r.map(|_| ()),
+            }
+        }
+
+        pub fn write(&self, b: &[u8]) -> Result<u32> {
+            let h = self.h;
+            // SAFETY: `b` and the OVERLAPPED live until the write ended.
+            run_overlapped(h.0, |ov| unsafe { WriteFile(h.0, Some(b), None, Some(ov)) })
+        }
+
+        /// Bytes read; 0 or an error once the client is gone.
+        pub fn read(&self, b: &mut [u8]) -> Result<u32> {
+            let h = self.h;
+            // SAFETY: `b` and the OVERLAPPED live until the read ended.
+            run_overlapped(h.0, |ov| unsafe { ReadFile(h.0, Some(b), None, Some(ov)) })
+        }
+
+        /// Drops the client, as the helper going away.
+        pub fn disconnect(&self) {
+            // SAFETY: our own server handle.
+            unsafe {
+                let _ = DisconnectNamedPipe(self.h.0);
+            }
+        }
+    }
+
+    impl Drop for FakeHelper {
+        fn drop(&mut self) {
+            self.h.close();
+        }
+    }
+}

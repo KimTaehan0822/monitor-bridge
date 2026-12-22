@@ -19,3 +19,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com", "Win32_System_Variant", "Win32_System_TaskScheduler",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp", "Win32_Graphics_Dwm",
 ]
+
+[features]
+# A stand-in UAC helper pipe server for the app's tests.
+test-util = []

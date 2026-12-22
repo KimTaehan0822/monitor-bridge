@@ -10,3 +10,6 @@ path = "src/main.rs"
 [dependencies]
 mb-core = { path = "../mb-core" }
 mb-win = { path = "../mb-win" }
+
+[dev-dependencies]
+mb-win = { path = "../mb-win", features = ["test-util"] }
