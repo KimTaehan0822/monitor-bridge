@@ -6,7 +6,11 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostThreadMessageW, RegisterClassW, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
@@ -275,6 +279,75 @@ pub fn unlisten(hwnd: isize) {
     }
 }
 
+/// A hidden message-only window on its own thread that calls `on_change` whenever the clipboard changes
+/// (C# `ClipboardSync` was such a window). Dropping it stops listening.
+pub struct Watcher {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+thread_local! {
+    static ON_CHANGE: std::cell::RefCell<Option<Box<dyn Fn() + Send>>> = const { std::cell::RefCell::new(None) };
+}
+
+extern "system" fn watcher_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLIPBOARDUPDATE {
+        ON_CHANGE.with(|f| {
+            if let Some(f) = f.borrow().as_ref() {
+                f();
+            }
+        });
+        return LRESULT(0);
+    }
+    // SAFETY: default handling for everything else.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+pub fn watch(on_change: Box<dyn Fn() + Send>) -> Result<Watcher> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        ON_CHANGE.with(|f| *f.borrow_mut() = Some(on_change));
+        // SAFETY: the window lives and dies on this thread; the class may already exist from an earlier watcher.
+        unsafe {
+            let class = w!("MonitorBridgeClipboardWatcher");
+            let wc = WNDCLASSW { lpfnWndProc: Some(watcher_proc), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&wc);
+            let hwnd = match CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) {
+                Ok(h) => h,
+                Err(e) => return drop(tx.send(Err(Error::other(e)))),
+            };
+            if let Err(e) = AddClipboardFormatListener(hwnd) {
+                let _ = DestroyWindow(hwnd);
+                return drop(tx.send(Err(Error::other(e))));
+            }
+            let _ = tx.send(Ok(GetCurrentThreadId()));
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+    });
+    match rx.recv() {
+        Ok(Ok(thread_id)) => Ok(Watcher { thread_id, thread: Some(thread) }),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(Error::other("clipboard watcher thread ended")),
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // SAFETY: ends that thread's message loop.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +419,14 @@ mod tests {
     #[test]
     fn png_to_dib_rejects_garbage() {
         assert!(png_to_dib(b"nope").is_none());
+    }
+
+    /// Only starts and stops listening; nothing is read or written.
+    #[test]
+    fn watcher_starts_and_stops() {
+        let w = watch(Box::new(|| {})).unwrap();
+        drop(w);
+        drop(watch(Box::new(|| {})).unwrap()); // the window class is already registered the second time
     }
 
     #[test]
