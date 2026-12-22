@@ -14,6 +14,8 @@ export global Theme {
     out property <color> nav-text: dark ? #aab2c2 : #4a5466;
     out property <color> accent: dark ? #4c8dff : #2f6fe0;
     out property <color> on-accent: #ffffff;
+    // Fill under white text (primary button, selected segment): #4c8dff is only ~3.2:1 with white, #2f6fe0 is 4.7:1.
+    out property <color> accent-fill: #2f6fe0;
     out property <color> toggle-off: dark ? #4a5263 : #b3bac7;
     // Light-theme ok/problem: darker shades of the same hues, 4.5:1 on the light rows.
     out property <color> ok: dark ? #5fd38d : #1a7f45;

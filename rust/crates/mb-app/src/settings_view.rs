@@ -131,13 +131,14 @@ struct Visible {
     uac: bool,
 }
 
-/// Digits as a NumericUpDown would keep them: clamped into range, unreadable text falls back to `min`.
-fn num(s: &str, min: i32, max: i32) -> i32 {
+/// Digits as a NumericUpDown would keep them: clamped into range; empty or unreadable text keeps `before`
+/// (the value the window opened with), as NumericUpDown reverts to its last value.
+fn num(s: &str, min: i32, max: i32, before: &str) -> i32 {
     let s = s.trim();
     match s.parse::<i64>() {
         Ok(v) => v.clamp(min as i64, max as i64) as i32,
         Err(_) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => max, // too many digits
-        Err(_) => min,
+        Err(_) => before.parse().unwrap_or(min),
     }
 }
 
@@ -386,17 +387,21 @@ impl Settings {
         Settings { source: cfg.clone(), original: form.clone(), form, canvas, original_placements }
     }
 
+    fn port(&self) -> i32 {
+        num(&self.form.port, 1, 65535, &self.original.port)
+    }
+
     fn limit(&self) -> i32 {
-        num(&self.form.file_limit, 1, MAX_FILE_LIMIT_MB)
+        num(&self.form.file_limit, 1, MAX_FILE_LIMIT_MB, &self.original.file_limit)
     }
 
     fn speed(&self) -> i32 {
-        num(&self.form.speed, 0, MAX_SPEED_MBPS)
+        num(&self.form.speed, 0, MAX_SPEED_MBPS, &self.original.speed)
     }
 
     /// Writes numbers back as the window will keep them (after Enter or leaving the box).
     fn normalize_numbers(&mut self) {
-        self.form.port = num(&self.form.port, 1, 65535).to_string();
+        self.form.port = self.port().to_string();
         self.form.file_limit = self.limit().to_string();
         self.form.speed = self.speed().to_string();
     }
@@ -465,7 +470,7 @@ impl Settings {
         let mut c = self.source.clone(); // keeps keys this build does not know
         c.role = if f.host { Role::Host } else { Role::Receiver };
         c.receiver_address = f.address.trim().to_string();
-        c.port = num(&f.port, 1, 65535);
+        c.port = self.port();
         c.password = f.password.clone();
         c.enhanced_security = f.enhanced;
         c.hide_receiver_cursor = f.hide_cursor;
@@ -715,6 +720,11 @@ impl View {
         Ok(View { ui, outcome, live, state })
     }
 
+    /// What closing ended with; closing without 저장 (취소, Esc, the window's X) is `Cancelled`.
+    pub(crate) fn outcome(&self) -> Outcome {
+        self.outcome.borrow_mut().take().unwrap_or(Outcome::Cancelled)
+    }
+
     /// Shows the update link when GitHub has a newer release (checked off the UI thread).
     fn check_update(&self) {
         let w = self.ui.as_weak();
@@ -778,8 +788,9 @@ pub fn show(cfg: &AppConfig, live: SettingsLive) -> Outcome {
     if let Err(e) = ui.run() {
         mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
     }
-    let outcome = view.outcome.borrow_mut().take();
-    outcome.unwrap_or(Outcome::Cancelled)
+    // However the window closed, a hotkey capture is over: hotkeys must not stay paused.
+    (view.live.capturing)(false);
+    view.outcome()
 }
 
 #[cfg(test)]
@@ -855,34 +866,109 @@ mod tests {
         assert_eq!(n.placements.len(), 3);
     }
 
+    /// The real window, drawn offscreen (no OS window).
+    fn view(c: &AppConfig, live: SettingsLive) -> View {
+        crate::render::offscreen().unwrap();
+        View::new(c, live).unwrap()
+    }
+
+    fn saved(v: &View) -> Saved {
+        match v.outcome() {
+            Outcome::Saved(s) => s,
+            o => panic!("not saved: {o:?}"),
+        }
+    }
+
     #[test]
     fn cancel_changes_nothing() {
         let original = cfg();
-        let live = host_live();
-        let mut s = Settings::new(&original, &live);
-        s.form.password = "other".into();
-        s.form.host = false;
-        // Cancel never asks the state for a result; the caller's config and the live values stay as they were.
-        let outcome = Outcome::Cancelled;
-        assert!(matches!(outcome, Outcome::Cancelled));
+        let edit = |v: &View| {
+            v.ui.set_password("other".into());
+            v.ui.set_role(1);
+            v.ui.set_file_limit("9".into());
+            v.ui.invoke_changed();
+            assert!(v.ui.get_dirty());
+        };
+        let v = view(&original, host_live());
+        edit(&v);
+        v.ui.invoke_cancel();
+        assert!(matches!(v.outcome(), Outcome::Cancelled));
+        // The window's X.
+        let v = view(&original, host_live());
+        edit(&v);
+        v.ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(matches!(v.outcome(), Outcome::Cancelled));
         assert_eq!(original, cfg());
-        assert_eq!(live.theme, ThemeChoice::Dark);
-        // And a fresh window starts from the config again, not from the abandoned edits.
-        assert_eq!(Settings::new(&original, &live).form.password, "pw");
+        // Against 저장 with the same edits.
+        let v = view(&original, host_live());
+        edit(&v);
+        v.ui.invoke_save();
+        let n = saved(&v).config;
+        assert_eq!((n.password.as_str(), n.role, n.file_size_limit_mb), ("other", Role::Receiver, 9));
     }
 
     #[test]
     fn theme_preview_reverts_on_cancel() {
-        let live = SettingsLive { theme: ThemeChoice::Dark, ..Default::default() };
-        let mut s = Settings::new(&cfg(), &live);
-        s.form.theme = ThemeChoice::Light;
-        assert!(!s.form.theme.is_dark()); // previewed at once in this window
-        assert!(s.dirty());
-        // Cancel: the theme the rest of the app uses is still the one passed in.
-        assert!(live.theme.is_dark());
-        let again = Settings::new(&cfg(), &live);
-        assert_eq!(again.form.theme, ThemeChoice::Dark);
-        assert!(!again.dirty());
+        let v = view(&cfg(), SettingsLive { theme: ThemeChoice::Dark, ..Default::default() });
+        assert!(v.ui.global::<Theme>().get_dark());
+        v.ui.set_theme(1);
+        v.ui.invoke_changed();
+        assert!(!v.ui.global::<Theme>().get_dark()); // previewed at once in this window
+        assert!(v.ui.get_dirty());
+        v.ui.invoke_cancel();
+        assert!(matches!(v.outcome(), Outcome::Cancelled));
+        assert_eq!(v.live.theme, ThemeChoice::Dark); // what the rest of the app uses
+        let again = view(&cfg(), SettingsLive { theme: ThemeChoice::Dark, ..Default::default() });
+        assert!(again.ui.global::<Theme>().get_dark() && !again.ui.get_dirty());
+    }
+
+    #[test]
+    fn form_round_trips_through_the_window() {
+        let v = view(&cfg(), host_live());
+        let mut f = v.state.borrow().form.clone();
+        f.host = false;
+        f.address = "a".into();
+        f.port = "7".into();
+        f.password = "p".into();
+        f.enhanced = true;
+        f.hide_cursor = !f.hide_cursor;
+        f.start_locked = true;
+        f.file_limit = "8".into();
+        f.speed = "9".into();
+        f.auto_start = true;
+        f.stream_deck = true;
+        f.uac_helper = true;
+        f.theme = ThemeChoice::System;
+        write_form(&v.ui, &f);
+        let mut back = v.state.borrow().form.clone();
+        read_form(&v.ui, &mut back);
+        assert_eq!(back, f);
+    }
+
+    #[test]
+    fn empty_numbers_keep_their_value() {
+        let v = view(&with(|c| c.file_size_limit_mb = 800), host_live());
+        v.ui.set_port("".into());
+        v.ui.set_file_limit("".into());
+        v.ui.set_speed("x".into());
+        v.ui.invoke_numbers_finished();
+        assert_eq!((v.ui.get_port().as_str(), v.ui.get_file_limit().as_str(), v.ui.get_speed().as_str()), ("24850", "800", "30"));
+        v.ui.set_port("".into()); // still being typed when 저장 is pressed
+        v.ui.invoke_changed();
+        v.ui.invoke_save();
+        let n = saved(&v).config;
+        assert_eq!((n.port, n.file_size_limit_mb, n.file_speed_limit_mbps), (24850, 800, 30));
+    }
+
+    #[test]
+    fn stored_numpad_hotkey_survives_save() {
+        // Slint cannot tell NumPad5 from 5, so only a new capture may change it.
+        let v = view(&with(|c| c.lock_hotkey = "NumPad5".into()), host_live());
+        assert_eq!(v.ui.get_lock_key().as_str(), "NumPad5");
+        v.ui.set_password("other".into());
+        v.ui.invoke_changed();
+        v.ui.invoke_save();
+        assert_eq!(saved(&v).config.lock_hotkey, "NumPad5");
     }
 
     #[test]

@@ -128,7 +128,7 @@ export component SettingsWindow inherits Window {
                     for name[i] in ["연결", "단축키", "파일", "이 PC", "모니터 배치"]: NavItem {
                         label: name;
                         selected: page == i;
-                        clicked => { page = i; }
+                        clicked => { keys.focus(); page = i; }
                     }
                 }
 
@@ -375,19 +375,7 @@ export component SettingsWindow inherits Window {
                                         SecondaryButton { text: "관리자 권한으로 다시 켜기"; clicked => { root.restart-admin(); } }
                                     }
                                 }
-                                SettingRow {
-                                    label: version-text;
-                                    if update-text != "": Text {
-                                        text: update-text;
-                                        color: Theme.accent;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        accessible-role: button;
-                                        accessible-label: self.text;
-                                        accessible-action-default => { root.open-update(); }
-                                        TouchArea { mouse-cursor: pointer; clicked => { root.open-update(); } }
-                                    }
-                                }
+                                SettingRow { label: version-text; }
                             }
                         }
                     }
@@ -437,17 +425,27 @@ export component SettingsWindow inherits Window {
                 padding-top: 12px;
                 padding-bottom: 12px;
                 spacing: 8px;
-                Text {
+                VerticalLayout {
                     horizontal-stretch: 1;
-                    text: error;
-                    color: Theme.problem;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
+                    alignment: center;
+                    spacing: 3px;
+                    if error != "": Text { text: error; color: Theme.problem; font-size: 12px; wrap: word-wrap; }
+                    // Above the buttons on every menu, like C#.
+                    if update-text != "": Text {
+                        text: update-text;
+                        color: Theme.accent;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        accessible-role: button;
+                        accessible-label: self.text;
+                        accessible-action-default => { root.open-update(); }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.open-update(); } }
+                    }
                 }
-                if dirty: PrimaryButton { text: "저장"; enabled: error == ""; clicked => { root.save(); } }
-                if !dirty: SecondaryButton { text: "저장"; enabled: error == ""; clicked => { root.save(); } }
-                SecondaryButton { text: "취소"; clicked => { root.cancel(); } }
+                // Taking focus first ends a hotkey capture (focus-lost tells the app hotkeys may run again).
+                if dirty: PrimaryButton { text: "저장"; enabled: error == ""; clicked => { keys.focus(); root.save(); } }
+                if !dirty: SecondaryButton { text: "저장"; enabled: error == ""; clicked => { keys.focus(); root.save(); } }
+                SecondaryButton { text: "취소"; clicked => { keys.focus(); root.cancel(); } }
             }
         }
     }

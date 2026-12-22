@@ -111,7 +111,7 @@ export component Segmented inherits Rectangle {
     }
     HorizontalLayout {
         for item[i] in items: Rectangle {
-            background: i == selected ? Theme.accent : transparent;
+            background: i == selected ? Theme.accent-fill : transparent;
             accessible-role: tab;
             accessible-label: item;
             accessible-item-selected: i == selected;
@@ -250,8 +250,8 @@ component ButtonBase inherits Rectangle {
     preferred-width: t.preferred-width + 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: primary ? Theme.accent : Theme.control-border;
-    background: primary ? (ta.pressed ? Theme.accent.darker(0.15) : Theme.accent) : (ta.has-hover && enabled ? Theme.border : Theme.selected);
+    border-color: primary ? Theme.accent-fill : Theme.control-border;
+    background: primary ? (ta.pressed ? Theme.accent-fill.darker(0.15) : Theme.accent-fill) : (ta.has-hover && enabled ? Theme.border : Theme.selected);
     opacity: enabled ? 1 : 0.45;
     accessible-role: button;
     accessible-label: text;

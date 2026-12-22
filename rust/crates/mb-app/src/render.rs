@@ -37,7 +37,7 @@ thread_local! {
 }
 
 /// Offscreen drawing on this thread (Slint's platform is per thread). Fails if real windows already run here.
-fn offscreen() -> io::Result<Rc<MinimalSoftwareWindow>> {
+pub(crate) fn offscreen() -> io::Result<Rc<MinimalSoftwareWindow>> {
     WINDOW.with(|cell| {
         if let Some(w) = cell.get() {
             return Ok(w.clone());
