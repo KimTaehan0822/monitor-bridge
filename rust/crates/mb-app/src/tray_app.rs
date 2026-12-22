@@ -124,8 +124,7 @@ pub fn info_lines(build: &str, peer_build: Option<&str>, limit_mb: i32, peer_lim
     v
 }
 
-/// Nothing the link depends on changed (C# `SameConnection`): the services keep running. The stream PC's service
-/// reads the cursor setting from its own copy of the config, so on that PC a change there restarts it.
+/// Nothing the link depends on changed (C# `SameConnection`): the services keep running.
 pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
     a.role == b.role
         && a.receiver_address == b.receiver_address
@@ -134,7 +133,6 @@ pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
         && a.enhanced_security == b.enhanced_security
         && a.lock_hotkey == b.lock_hotkey
         && a.quick_switch_hotkey == b.quick_switch_hotkey
-        && (a.role == Role::Host || a.hide_receiver_cursor == b.hide_receiver_cursor)
 }
 
 /// The fields a save applies without restarting (C# `ShowSettings` in-place branch, plus the theme).
@@ -168,6 +166,45 @@ impl VisibleProgress {
             }
         }
     }
+}
+
+/// What the other PC said it runs (`Hello`), tied to the connection it came on. Hello arrives right after connect,
+/// before the 1 s tick notices the new connection, so the tick forgets it only for a different connection.
+#[derive(Default)]
+pub struct PeerBuild {
+    conn: usize,
+    build: Option<String>,
+    warned: bool,
+}
+
+impl PeerBuild {
+    /// Hello on connection `conn` (its pointer); true when the version notice should show (once per connection).
+    pub fn hello(&mut self, conn: usize, build: String, own: &str) -> bool {
+        if self.conn != conn {
+            self.conn = conn;
+            self.warned = false;
+        }
+        let differs = build != own;
+        self.build = Some(build);
+        let notice = differs && !self.warned;
+        self.warned |= differs;
+        notice
+    }
+
+    /// The tick saw this connection (0 = none).
+    pub fn connection(&mut self, conn: usize) {
+        if self.conn != conn {
+            *self = PeerBuild { conn, ..Default::default() };
+        }
+    }
+
+    pub fn build(&self) -> Option<&str> {
+        self.build.as_deref()
+    }
+}
+
+fn conn_id(c: Option<&Arc<PeerConnection>>) -> usize {
+    c.map_or(0, |c| Arc::as_ptr(c) as usize)
 }
 
 /// True the first time a release is seen; remembers it in `path` (C# update-seen.txt).
@@ -289,8 +326,7 @@ struct App {
     admin_notified: bool,
     started: bool,
     last_conn: Option<Arc<PeerConnection>>,
-    peer_build: Option<String>,
-    build_warned: bool,
+    peer_build: PeerBuild,
     visible: Rc<RefCell<VisibleProgress>>,
     settings: Option<settings_view::Opened>,
     menu: Option<(TrayMenu, Vec<Action>)>,
@@ -372,8 +408,7 @@ impl App {
             admin_notified: false,
             started: false,
             last_conn: None,
-            peer_build: None,
-            build_warned: false,
+            peer_build: PeerBuild::default(),
             visible: Rc::new(RefCell::new(VisibleProgress::default())),
             settings: None,
             menu: None,
@@ -435,7 +470,10 @@ impl App {
             self.notify("저장된 비밀번호를 이 PC에서 열 수 없어요(다른 PC나 다른 윈도우 계정에서 옮겨 온 설정). 비밀번호를 다시 입력해 주세요.");
         }
         self.fix_auto_start_path();
-        check_update();
+        // Ruling R17: not on the game PC (its screen is broadcast); its settings window shows the link.
+        if self.cfg.role == Role::Receiver {
+            check_update();
+        }
         let pw = &self.cfg.password;
         if pw.is_empty() || (self.cfg.enhanced_security && pw.chars().count() < AppConfig::ENHANCED_MIN_PASSWORD) {
             post(|app| app.show_settings());
@@ -614,8 +652,7 @@ impl App {
                     c.on_disconnected();
                 }
             }
-            self.peer_build = None;
-            self.build_warned = false;
+            self.peer_build.connection(conn_id(conn.as_ref()));
             self.last_conn = conn.clone();
             if let (Some(_), Some(c)) = (conn, clip) {
                 c.send_settings();
@@ -632,12 +669,10 @@ impl App {
         if build != BUILD {
             log::info(&format!("peer runs {build}, this PC runs {BUILD}"));
         }
-        let differs = build != BUILD;
-        self.peer_build = Some(build.clone());
-        if !differs || self.build_warned {
+        let conn = live(&self.live).and_then(|l| l.service.connection());
+        if !self.peer_build.hello(conn_id(conn.as_ref()), build.clone(), BUILD) {
             return;
         }
-        self.build_warned = true;
         self.notify(&format!(
             "두 PC의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 상대 PC: {build}. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 두 PC를 같은 버전으로 맞춰 주세요."
         ));
@@ -700,13 +735,10 @@ impl App {
     }
 
     fn show_transfer(&mut self) {
-        let (vis, slot) = (self.visible.clone(), self.live.clone());
-        let cancel_slot = self.live.clone();
+        let (slot, cancel_slot) = (self.live.clone(), self.live.clone());
+        // Unfiltered (C# `_clipboard?.Progress`): a finished or failed result stays while the window is open.
         windows_view::show_transfer(
-            move || {
-                let p = live(&slot).and_then(|l| l.clip.progress());
-                vis.borrow_mut().pick(p, Instant::now())
-            },
+            move || live(&slot).and_then(|l| l.clip.progress()),
             move || live(&cancel_slot).is_some_and(|l| l.clip.cancel_all()),
         );
     }
@@ -723,7 +755,7 @@ impl App {
         let clip = self.clip();
         let info = info_lines(
             BUILD,
-            self.peer_build.as_deref(),
+            self.peer_build.build(),
             self.cfg.file_size_limit_mb,
             clip.as_ref().and_then(|c| c.peer_limit_mb()),
             self.cfg.file_speed_limit_mbps,
@@ -879,8 +911,9 @@ impl App {
             if !next.hide_receiver_cursor {
                 mb_win::cursor_hider::restore(); // turned off while hidden: show it now
             }
-            if let Service::Host(h) = &l.service {
-                h.apply_layout(Some(next.placements.clone()));
+            match &l.service {
+                Service::Host(h) => h.apply_layout(Some(next.placements.clone())),
+                Service::Receiver(r) => r.set_hide_cursor(next.hide_receiver_cursor),
             }
             if let Err(e) = save(&self.cfg) {
                 self.notify(&format!("설정을 저장하지 못했어요: {e}"));
@@ -1098,7 +1131,7 @@ mod tests {
             change(&mut c);
             assert!(!same_connection(&a, &c));
         }
-        // The stream PC's service reads the cursor setting from its own copy: a change restarts it.
+        // The cursor setting applies in place on both roles (ReceiverService::set_hide_cursor), as C#.
         let shown = |c: &AppConfig| {
             let mut c = c.clone();
             c.hide_receiver_cursor = false;
@@ -1106,7 +1139,7 @@ mod tests {
         };
         let mut r = a.clone();
         r.role = Role::Receiver;
-        assert!(!same_connection(&r, &shown(&r)));
+        assert!(same_connection(&r, &shown(&r)));
         assert!(same_connection(&a, &shown(&a)));
     }
 
@@ -1143,5 +1176,21 @@ mod tests {
         assert_eq!(menu_position((1800, 1060), (300, 200), work), (1500, 840)); // tray at the bottom right
         assert_eq!(menu_position((100, 100), (300, 200), work), (100, 100));
         assert_eq!(menu_position((1900, 10), (300, 2000), work), (1600, 0));
+    }
+
+    #[test]
+    fn peer_build_survives_the_first_tick_of_its_connection() {
+        let mut pb = PeerBuild::default();
+        pb.connection(0);
+        // connect → Hello (before the tick saw the link) → tick
+        assert!(pb.hello(7, "0.7.0".into(), "0.8.0"), "notice once");
+        pb.connection(7);
+        assert_eq!(pb.build(), Some("0.7.0"));
+        assert!(!pb.hello(7, "0.7.0".into(), "0.8.0"), "not twice on one connection");
+        // link dropped and a new one: forgotten, the notice may show again
+        pb.connection(0);
+        assert_eq!(pb.build(), None);
+        assert!(pb.hello(9, "0.7.0".into(), "0.8.0"));
+        assert!(!PeerBuild::default().hello(3, "0.8.0".into(), "0.8.0"), "same build: no notice");
     }
 }

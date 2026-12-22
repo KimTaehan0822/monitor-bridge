@@ -102,6 +102,8 @@ struct Shared {
     mode_warned: AtomicBool,
     relay: HotkeyRelay,
     restoring: AtomicBool,
+    /// `cfg.hide_receiver_cursor`, changeable while running (C# re-read the shared config on every CursorLeave).
+    hide: AtomicBool,
     stopped: AtomicBool,
     on_connected: Callback<bool>,
     on_bridge_state: Callback<BridgeState>,
@@ -116,7 +118,7 @@ impl Shared {
     }
 
     fn hide_cursor(&self) {
-        if self.cfg.hide_receiver_cursor {
+        if self.hide.load(SeqCst) {
             self.desktop.hide_cursor();
         }
     }
@@ -314,6 +316,7 @@ impl ReceiverService {
     }
 
     pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, sink: Box<dyn InputSink>, desktop: Arc<dyn ReceiverDesktop>, bind: IpAddr) -> ReceiverService {
+        let hide = cfg.hide_receiver_cursor;
         let sh = Shared {
             cfg,
             notify,
@@ -326,6 +329,7 @@ impl ReceiverService {
             mode_warned: AtomicBool::new(false),
             relay: HotkeyRelay::new(),
             restoring: AtomicBool::new(false),
+            hide: AtomicBool::new(hide),
             stopped: AtomicBool::new(false),
             on_connected: OnceLock::new(),
             on_bridge_state: OnceLock::new(),
@@ -411,6 +415,12 @@ impl ReceiverService {
 
     pub fn connection(&self) -> Option<Arc<PeerConnection>> {
         self.sh.conn()
+    }
+
+    /// The "커서 숨기기" setting was saved: applies from the next time the cursor leaves (the caller shows a hidden
+    /// cursor again when it is turned off).
+    pub fn set_hide_cursor(&self, on: bool) {
+        self.sh.hide.store(on, SeqCst);
     }
 
     /// A Stream Deck button on this PC: the game PC acts as if its hotkey was pressed.
@@ -662,5 +672,21 @@ mod tests {
         let calls = fx.desktop.lock().unwrap().clone();
         assert!(calls.ends_with(&["restore".to_string(), "mouse_keys_release".to_string()]), "{calls:?}");
         assert!(fx.sink.lock().unwrap().contains(&"release_all".to_string()));
+    }
+
+    #[test]
+    fn hide_cursor_setting_applies_while_running() {
+        let fx = start("pw", false);
+        fx.rx.set_hide_cursor(false); // saved in settings while running (C# read the shared config each time)
+        let tcp = TcpStream::connect(("127.0.0.1", fx.port)).unwrap();
+        let conn = PeerConnection::new(SecureChannel::connect(tcp, "pw", false).unwrap(), PING, LINK_TIMEOUT);
+        let c = conn.clone();
+        thread::spawn(move || c.run(|_| {}));
+        assert_eq!(fx.connected.recv_timeout(Duration::from_secs(10)), Ok(true));
+        conn.send(Message::CursorLeave).unwrap();
+        conn.send(Message::CursorMove { os_x: 7, os_y: 8 }).unwrap(); // handled after the leave
+        wait_until("CursorMove", || fx.sink.lock().unwrap().contains(&"move 7,8".to_string()));
+        assert!(!fx.desktop.lock().unwrap().contains(&"hide".to_string()));
+        fx.rx.stop();
     }
 }
