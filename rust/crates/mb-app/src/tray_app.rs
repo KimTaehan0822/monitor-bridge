@@ -810,7 +810,7 @@ impl App {
     /// real size only once Windows tells it the monitor's scale, so the style and the placement happen here.
     fn watch_menu(&mut self, id: u64, at: (i32, i32)) {
         let tray_hwnd = self.tray.hwnd();
-        let work = mb_win::tray::work_area_at(at.0, at.1);
+        let work = menu_work_area(at.0, at.1);
         let styled = Arc::new(AtomicBool::new(false));
         let opened = Instant::now();
         let at_open = mb_win::tray::foreground();
@@ -1081,7 +1081,7 @@ impl slint::winit_030::CustomApplicationHandler for NoDeviceEvents {
 /// Shows the menu next to the tray click at (x, y). The tray's watch timer then gives it the tool-window style and
 /// keeps it inside the work area (`watch_menu`). False when it could not be shown.
 pub(crate) fn show_menu(ui: &TrayMenu, x: i32, y: i32) -> bool {
-    let work = mb_win::tray::work_area_at(x, y);
+    let work = menu_work_area(x, y);
     let scale = mb_win::tray::scale_at(x, y);
     let size = ((300.0 * scale) as i32, (ui.get_natural_height() * scale) as i32);
     let (px, py) = menu_position((x, y), size, work);
@@ -1092,6 +1092,13 @@ pub(crate) fn show_menu(ui: &TrayMenu, x: i32, y: i32) -> bool {
         return false;
     }
     true
+}
+
+/// The work area at the tray click, less a gap so the menu sits clear of the taskbar like Windows' own flyouts.
+pub(crate) fn menu_work_area(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    let (l, t, r, b) = mb_win::tray::work_area_at(x, y);
+    let gap = (12.0 * mb_win::tray::scale_at(x, y)) as i32;
+    (l, t, r - gap, b - gap)
 }
 
 /// Moves the open menu back inside the work area once its real size is known. Returns its rectangle.

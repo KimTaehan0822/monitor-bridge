@@ -866,6 +866,12 @@ pub fn open(cfg: &AppConfig, live: SettingsLive, done: impl FnOnce(Outcome) + 's
         return None;
     }
     view.check_update();
+    // The handle exists only after show(): the title bar follows the theme from then on.
+    crate::windows_view::after_shown(&view.ui, |ui, h, first| {
+        if first {
+            mb_win::dark_title::apply(h, ui.global::<Theme>().get_dark());
+        }
+    });
     Some(Opened { view, _timer: timer })
 }
 

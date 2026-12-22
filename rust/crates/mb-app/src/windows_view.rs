@@ -49,10 +49,33 @@ pub(crate) fn dark() -> bool {
 }
 
 /// Moves a shown window to where `at(width, height)` says (physical pixels).
-pub(crate) fn place(w: &slint::Window, at: impl FnOnce(i32, i32) -> (i32, i32)) {
-    let s = w.size();
-    let (x, y) = at(s.width as i32, s.height as i32);
-    w.set_position(PhysicalPosition::new(x, y));
+pub(crate) fn fit(w: &slint::Window, hwnd: isize, at: impl FnOnce(i32, i32) -> (i32, i32)) {
+    let (l, t, r, b) = mb_win::tray::window_rect(hwnd);
+    let (x, y) = at(r - l, b - t);
+    if (x, y) != (l, t) {
+        w.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+/// Runs `f` with the window's handle over the first frames after it exists (30 ms apart, 10 times): the handle,
+/// and the size at the monitor's scale, only arrive after `show()` returns. `first` is true on the first call.
+pub(crate) fn after_shown<C: ComponentHandle + 'static>(ui: &C, f: impl Fn(&C, isize, bool) + 'static) {
+    fn tick<C: ComponentHandle + 'static>(w: slint::Weak<C>, f: std::rc::Rc<dyn Fn(&C, isize, bool)>, tries: u32, calls: u32) {
+        slint::Timer::single_shot(Duration::from_millis(30), move || {
+            let Some(ui) = w.upgrade() else { return };
+            let calls = match hwnd(ui.window()) {
+                Some(h) => {
+                    f(&ui, h, calls == 0);
+                    calls + 1
+                }
+                None => calls,
+            };
+            if calls < 10 && tries < 200 {
+                tick(w, f, tries + 1, calls);
+            }
+        });
+    }
+    tick(ui.as_weak(), std::rc::Rc::new(f), 0, 0);
 }
 
 /// "게임컴" ↔ "송출컴": the PC that is not `peer`.
@@ -137,8 +160,13 @@ pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, 
     if let Err(e) = ui.show() {
         return mb_core::log::error(&format!("transfer window: {e}"));
     }
-    place(ui.window(), |w, h| (right - w - 16, bottom - h - 16));
     apply_theme(&ui.global::<Theme>(), ui.window(), dark());
+    after_shown(&ui, move |ui, h, first| {
+        fit(ui.window(), h, |w, hh| (right - w - 16, bottom - hh - 16));
+        if first {
+            mb_win::dark_title::apply(h, dark());
+        }
+    });
     TRANSFER.with(|t| *t.borrow_mut() = Some((ui, timer)));
 }
 
@@ -198,16 +226,26 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
     }
     // Next to the cursor, but fully on its screen.
     let (l, t, r, b) = mb_win::tray::work_area_at(cx, cy);
-    place(ui.window(), |w, h| ((cx + 12).min(r - w).max(l), (cy + 12).min(b - h).max(t)));
     apply_theme(&ui.global::<Theme>(), ui.window(), dark());
-    if let Some(h) = hwnd(ui.window()) {
-        mb_win::tray::as_tool_window(h);
-    }
+    after_shown(&ui, move |ui, h, first| {
+        fit(ui.window(), h, |w, hh| ((cx + 12).min(r - w).max(l), (cy + 12).min(b - hh).max(t)));
+        if first {
+            mb_win::dark_title::apply(h, dark());
+            mb_win::tray::as_tool_window(h);
+        }
+    });
     PASTE.with(|p| {
         if let Some(old) = p.borrow_mut().replace(ui) {
             let _ = old.hide();
         }
     });
+}
+
+/// `--preview-windows`: the transfer window and a paste question (answer ignored), as the tray opens them.
+pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
+    show_transfer(|| None, || false);
+    let (tx, _rx) = mpsc::channel();
+    open_paste("송출컴", offer, folder, tx);
 }
 
 /// The expanding ring at this screen point (C# `RippleWindow.Play`). UI thread.

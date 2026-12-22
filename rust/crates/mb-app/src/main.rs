@@ -135,6 +135,7 @@ impl Steps for Real {
             Command::RenderTrayMenu(dir) => done(render::render_tray_menu(&dir)),
             Command::PreviewSettings(path) => done(preview_settings(&path)),
             Command::PreviewMenu(path) => done(preview_menu(&path)),
+            Command::PreviewWindows(path) => done(preview_windows(&path)),
             Command::Paste(_) | Command::Run { .. } => unreachable!("handled by run"),
         }
     }
@@ -216,7 +217,7 @@ fn preview_menu(log_path: &Path) -> std::io::Result<()> {
     let (_, _, r, b) = mb_win::tray::work_area_at(0, 0);
     let at = (r - 60, b + 20);
     tray_app::show_menu(&ui, at.0, at.1);
-    let work = mb_win::tray::work_area_at(at.0, at.1);
+    let work = tray_app::menu_work_area(at.0, at.1);
     let first = format!("handle right after show: {:?}\n", windows_view::hwnd(ui.window()));
     let out = Rc::new(RefCell::new(String::new()));
     let (o, w, start) = (out.clone(), ui.as_weak(), std::time::Instant::now());
@@ -237,6 +238,22 @@ fn preview_menu(log_path: &Path) -> std::io::Result<()> {
     slint::run_event_loop_until_quit().map_err(|e| std::io::Error::other(e.to_string()))?;
     let text = first + &out.borrow();
     std::fs::write(log_path, text)
+}
+
+/// `--preview-windows`: the transfer window and the paste question as the app opens them, for 3 s. No services.
+/// Writes where each window ended up and the work area.
+fn preview_windows(log_path: &Path) -> std::io::Result<()> {
+    use mb_core::files::transfer::FileListOffer;
+    tray_app::select_backend().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let offer = FileListOffer { first_name: "MonitorBridge.exe".into(), count: 1, total_bytes: 11_981_312, id: Default::default() };
+    windows_view::preview(&offer, Path::new(r"C:\Users\Example\Downloads"));
+    slint::Timer::single_shot(std::time::Duration::from_secs(3), || {
+        let _ = slint::quit_event_loop();
+    });
+    let (cx, cy) = mb_win::tray::cursor_pos();
+    let work = mb_win::tray::work_area_at(cx, cy);
+    slint::run_event_loop_until_quit().map_err(|e| std::io::Error::other(e.to_string()))?;
+    std::fs::write(log_path, format!("cursor {cx},{cy} work {work:?}\n"))
 }
 
 /// Hardware checks that unit tests cannot do (C# `SelfTest`). Writes %TEMP%\MonitorBridge-selftest.txt.
