@@ -20,8 +20,8 @@ const NOTHING_OFFERED: &str = "상대 PC에서 복사한 파일이 없어요. �
 
 /// The clipboard as `ClipboardSync` uses it; tests use a fake so the real clipboard is never touched.
 pub trait ClipboardPort: Send + Sync {
-    /// Files first, then an image, then text.
-    fn read(&self) -> Option<ClipContent>;
+    /// Files first, then an image, then text. Err: could not open it; Ok(None): nothing we know is on it.
+    fn read(&self) -> io::Result<Option<ClipContent>>;
     fn write_text(&self, text: &str) -> io::Result<()>;
     fn write_png(&self, png: &[u8]) -> io::Result<()>;
     /// Calls `on_change` whenever the clipboard changes, until the returned value is dropped.
@@ -31,7 +31,7 @@ pub trait ClipboardPort: Send + Sync {
 pub struct WinClipboard;
 
 impl ClipboardPort for WinClipboard {
-    fn read(&self) -> Option<ClipContent> {
+    fn read(&self) -> io::Result<Option<ClipContent>> {
         clipboard::read()
     }
     fn write_text(&self, text: &str) -> io::Result<()> {
@@ -71,7 +71,15 @@ struct Inner {
 
 impl Inner {
     fn on_local_change(&self) {
-        let Some(content) = self.port.read() else { return };
+        let content = match self.port.read() {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                // Cleared, or something we cannot send: the copied files are no longer on offer (C# ClipboardSync).
+                self.files.withdraw();
+                return;
+            }
+            Err(_) => return, // busy: keep what is on offer
+        };
         // Files are only announced; they travel when the other PC asks (right-click paste). Offered even while
         // disconnected, so the offer is re-sent on reconnect.
         if let ClipContent::Files(paths) = &content {
@@ -347,6 +355,10 @@ mod tests {
             *self.content.lock().unwrap() = Some(c);
             self.changed();
         }
+        fn clear(&self) {
+            *self.content.lock().unwrap() = None;
+            self.changed();
+        }
         fn changed(&self) {
             if let Some(f) = self.on_change.lock().unwrap().as_ref() {
                 f();
@@ -363,8 +375,8 @@ mod tests {
     }
 
     impl ClipboardPort for FakeClip {
-        fn read(&self) -> Option<ClipContent> {
-            self.content.lock().unwrap().clone()
+        fn read(&self) -> io::Result<Option<ClipContent>> {
+            Ok(self.content.lock().unwrap().clone())
         }
         fn write_text(&self, text: &str) -> io::Result<()> {
             self.put(ClipContent::Text(text.into()))
@@ -509,6 +521,17 @@ mod tests {
         let (paths, folder) = b.saved.recv_timeout(Duration::from_secs(10)).expect("saved");
         assert_eq!((paths, folder), (vec![dest.join("편집용 영상.mp4")], dest.clone()));
         assert_eq!(std::fs::read(dest.join("편집용 영상.mp4")).unwrap(), b"video bytes");
+    }
+
+    #[test]
+    fn clearing_the_clipboard_withdraws_the_file_offer() {
+        let (a, b) = pair();
+        let src = a.dir.join("a.txt");
+        std::fs::write(&src, b"x").unwrap();
+        a.clip.copy(ClipContent::Files(vec![src]));
+        wait_for("offer", || b.sync.pending());
+        a.clip.clear();
+        wait_for("withdrawn", || b.sync.pending().is_none().then_some(()));
     }
 
     #[test]

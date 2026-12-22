@@ -194,30 +194,25 @@ fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
-/// What is on the clipboard now: files first, then an image, then text. None when empty or unreadable.
-pub fn read() -> Option<ClipContent> {
-    let open = match Open::new() {
-        Ok(o) => o,
-        Err(e) => {
-            mb_core::log::error(&format!("clipboard: could not open it: {e}"));
-            return None;
-        }
-    };
+/// What is on the clipboard now: files first, then an image, then text. Err: could not open it; Ok(None): empty or
+/// nothing we know.
+pub fn read() -> Result<Option<ClipContent>> {
+    let open = Open::new().inspect_err(|e| mb_core::log::error(&format!("clipboard: could not open it: {e}")))?;
     if let Some(d) = format_bytes(&open, CF_HDROP) {
         let files = parse_hdrop(&d);
         if !files.is_empty() {
-            return Some(ClipContent::Files(files));
+            return Ok(Some(ClipContent::Files(files)));
         }
     }
     if let Some(png) = format_bytes(&open, png_format()) {
-        return Some(ClipContent::Png(png));
+        return Ok(Some(ClipContent::Png(png)));
     }
     if let Some(png) = format_bytes(&open, CF_DIB).and_then(|d| dib_to_png(&d)) {
-        return Some(ClipContent::Png(png));
+        return Ok(Some(ClipContent::Png(png)));
     }
-    let t = format_bytes(&open, CF_UNICODETEXT)?;
+    let Some(t) = format_bytes(&open, CF_UNICODETEXT) else { return Ok(None) };
     let units: Vec<u16> = t.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-    (!units.is_empty()).then(|| ClipContent::Text(String::from_utf16_lossy(&units)))
+    Ok((!units.is_empty()).then(|| ClipContent::Text(String::from_utf16_lossy(&units))))
 }
 
 /// Puts a copy of `data` on the open clipboard as `format` (the system owns the memory after this).
@@ -452,21 +447,21 @@ mod tests {
     #[test]
     #[ignore]
     fn clipboard_live_round_trip() {
-        let saved = read();
+        let saved = read().unwrap();
         if !matches!(saved, None | Some(ClipContent::Text(_))) {
             eprintln!("skipped: the clipboard holds something other than text");
             return;
         }
         write_text("미리 보기 text 😀").unwrap();
-        assert_eq!(read(), Some(ClipContent::Text("미리 보기 text 😀".into())));
+        assert_eq!(read().unwrap(), Some(ClipContent::Text("미리 보기 text 😀".into())));
         let mut d = header(1, 1, 24);
         d.extend_from_slice(&[1, 2, 3, 0]);
         let png = dib_to_png(&d).unwrap();
         write_png(&png).unwrap();
-        assert_eq!(read(), Some(ClipContent::Png(png)));
+        assert_eq!(read().unwrap(), Some(ClipContent::Png(png)));
         let files = vec![PathBuf::from(r"C:\Windows\notepad.exe")];
         write_files_offer(&files).unwrap();
-        assert_eq!(read(), Some(ClipContent::Files(files)));
+        assert_eq!(read().unwrap(), Some(ClipContent::Files(files)));
         match saved {
             Some(ClipContent::Text(t)) => write_text(&t).unwrap(),
             _ => write_text("").unwrap(),

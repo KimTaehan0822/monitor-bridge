@@ -27,7 +27,7 @@ pub struct RenderOpts {
 }
 
 const MENUS: [&str; 5] = ["connection", "hotkeys", "files", "this-pc", "layout"];
-const SIZE: (u32, u32) = (780, 600);
+const SIZE: (u32, u32) = (780, 660);
 
 struct Offscreen(Rc<MinimalSoftwareWindow>);
 
