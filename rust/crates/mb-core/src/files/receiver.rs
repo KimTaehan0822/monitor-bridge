@@ -46,7 +46,7 @@ impl FileReceiver {
             || rel.contains(':')
             || rel.starts_with(['\\', '/'])
             || rel.chars().any(|c| (c as u32) < 0x20 || matches!(c, '"' | '<' | '>' | '|'))
-            || rel.split(['\\', '/']).any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || rel.split(['\\', '/']).any(|seg| seg.is_empty() || seg == "." || seg == ".." || is_reserved_name(seg))
         {
             return Err(unsafe_path());
         }
@@ -64,9 +64,6 @@ impl FileReceiver {
                 }
                 first = false;
             }
-        }
-        if !full.starts_with(&self.root) {
-            return Err(unsafe_path());
         }
         if is_directory {
             return fs::create_dir_all(&full);
@@ -154,7 +151,7 @@ impl FileReceiver {
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             for attempt in 1.. {
                 let target = Self::unique_name(dest, &name);
-                match fs::rename(src, &target) {
+                match move_no_replace(src, &target) {
                     Ok(()) => {
                         moved.push(target);
                         break;
@@ -184,6 +181,33 @@ impl FileReceiver {
             }
             let _ = fs::remove_dir_all(&p);
         }
+    }
+}
+
+/// Windows device names (`CON`, `NUL.txt`, `com1`...): opening them would write to a device, not a file.
+fn is_reserved_name(seg: &str) -> bool {
+    let base = seg.split('.').next().unwrap_or("").trim_end_matches(' ').to_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            base.strip_prefix(p).is_some_and(|d| matches!(d.chars().collect::<Vec<_>>()[..], [c] if c.is_ascii_digit() || matches!(c, '\u{b9}' | '\u{b2}' | '\u{b3}')))
+        })
+}
+
+/// Rename that fails if `to` exists (Rust's `fs::rename` replaces it on Windows; C# `File.Move` throws).
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+        unsafe { MoveFileExW(&HSTRING::from(from.as_os_str()), &HSTRING::from(to.as_os_str()), MOVE_FILE_FLAGS(0)) }
+            .map_err(|e| io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))
+    }
+    #[cfg(not(windows))]
+    {
+        if to.exists() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(from, to)
     }
 }
 
@@ -245,10 +269,23 @@ mod tests {
     #[test]
     fn rejects_traversal() {
         let dst = temp_dir("rx-dst");
-        for rel in ["..\\evil.txt", "a\\..\\..\\evil.txt", "C:\\evil.txt", "\\\\server\\share\\x", "\\rooted.txt", "a:b.txt", ""] {
+        for rel in ["..\\evil.txt", "a\\..\\..\\evil.txt", "C:\\evil.txt", "\\\\server\\share\\x", "\\rooted.txt", "a:b.txt", "", "CON", "a\\NUL.txt", "com1", "LPT9.log", "aux .txt", "x\\COM\u{b9}", "lpt\u{b2}.txt"] {
             let mut r = FileReceiver::new(&dst, &id()).unwrap();
             assert_eq!(r.add(rel, false, 1).unwrap_err().kind(), io::ErrorKind::InvalidData, "{rel:?}");
         }
+    }
+
+    #[test]
+    fn move_no_replace_never_overwrites() {
+        let (dest, src) = dirs();
+        let existing = make(&dest, "a.mkv", "user's file");
+        let from = make(&src, "a.mkv", "new");
+        assert!(move_no_replace(&from, &existing).is_err());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "user's file");
+        assert!(from.exists());
+        let free = dest.join("b.mkv");
+        move_no_replace(&from, &free).unwrap();
+        assert_eq!(fs::read_to_string(&free).unwrap(), "new");
     }
 
     #[test]
