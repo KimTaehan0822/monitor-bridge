@@ -11,7 +11,7 @@ use mb_core::layout::virtual_layout::VirtualLayout;
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel};
-use mb_core::peers::Peers;
+use mb_core::peers::{Peer, Peers};
 use mb_core::protocol::messages::{HotkeyConfig, Message, MouseButtonKind};
 use mb_core::routing::input_router::{InputRouter, LocalAction, RouterResult};
 use mb_core::streamdeck::BridgeState;
@@ -247,11 +247,10 @@ enum ConnectFail {
     Auth(AuthError),
 }
 
-fn connect(sh: &Shared, address: &str) -> Result<SecureChannel, ConnectFail> {
-    let port = u16::try_from(sh.cfg.port).map_err(|_| ConnectFail::Quiet)?;
+fn connect(sh: &Shared, host: &str, port: u16) -> Result<SecureChannel, ConnectFail> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut tcp = None;
-    for a in (address, port).to_socket_addrs().map_err(|_| ConnectFail::Quiet)? {
+    for a in (host, port).to_socket_addrs().map_err(|_| ConnectFail::Quiet)? {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -286,14 +285,16 @@ fn connect(sh: &Shared, address: &str) -> Result<SecureChannel, ConnectFail> {
     r.map_err(ConnectFail::Auth)
 }
 
-fn connect_loop(sh: Arc<Shared>, address: String, stop: mpsc::Receiver<()>) {
+fn connect_loop(sh: Arc<Shared>, peer: Peer, stop: mpsc::Receiver<()>) {
+    let Ok(default_port) = u16::try_from(sh.cfg.port) else { return };
+    let (host, port) = peer.endpoint(default_port);
     let (mut auth_warned, mut mode_warned) = (false, false);
     while !sh.stopped.load(SeqCst) {
-        match connect(&sh, &address) {
+        match connect(&sh, &host, port) {
             Ok(ch) => {
                 auth_warned = false;
                 mode_warned = false;
-                run_connection(&sh, ch, &address);
+                run_connection(&sh, ch, &format!("{host}:{port}"));
             }
             Err(_) if sh.stopped.load(SeqCst) => return,
             Err(ConnectFail::Auth(e @ AuthError::ModeMismatch { peer_enhanced })) => {
@@ -335,7 +336,7 @@ fn run_connection(sh: &Arc<Shared>, ch: SecureChannel, address: &str) {
     let _ = conn.send(Message::Hello { build: BUILD.into() });
     let c = conn.clone();
     sh.invoke(move || with_state(|s| s.on_connected(c)));
-    log::info(&format!("connected to {address}:{}", sh.cfg.port));
+    log::info(&format!("connected to {address}"));
     sh.status(if sh.locked() { HostStatus::Locked } else { HostStatus::Connected });
     conn.run(|m| sh.on_received(m));
 
@@ -753,7 +754,7 @@ impl HostService {
             let (tx, rx) = mpsc::channel();
             lock(&self.sh.stop_loops).push(tx);
             let sh = self.sh.clone();
-            if let Err(e) = thread::Builder::new().name("MonitorBridge connect".into()).spawn(move || connect_loop(sh, peer.address, rx)) {
+            if let Err(e) = thread::Builder::new().name("MonitorBridge connect".into()).spawn(move || connect_loop(sh, peer, rx)) {
                 log::error(&format!("connect thread: {e}"));
             }
         }
@@ -966,8 +967,8 @@ pub(crate) mod tests {
     fn start_host(port: u16, password: &str, enhanced: bool) -> Fx {
         quiet_log();
         let mut cfg = AppConfig::default();
-        cfg.receiver_address = "127.0.0.1".into();
-        cfg.port = port as i32;
+        // The port is in the address, so this also covers `Peer::endpoint`; `cfg.port` stays the default.
+        cfg.pcs = vec![mb_core::config::PcConfig { name: "송출컴".into(), address: format!("127.0.0.1:{port}"), hotkey: String::new() }];
         cfg.password = password.into();
         cfg.enhanced_security = enhanced;
         let (tx, events) = mpsc::channel::<Ev>();

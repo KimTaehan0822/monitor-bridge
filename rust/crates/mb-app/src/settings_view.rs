@@ -2,7 +2,7 @@
 //! settings and the tray saves them (ruling R10). Only the theme is previewed live, and only in this window.
 
 use crate::ui::{SettingsWindow, Theme, Tile};
-use mb_core::config::{AppConfig, Hotkey, Role};
+use mb_core::config::{AppConfig, Hotkey, PcConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
 use mb_core::layout::monitor_info::{MonitorInfo, PlacedMonitor, Placement};
 use mb_core::layout::virtual_layout::VirtualLayout;
@@ -369,7 +369,7 @@ impl Settings {
     fn new(cfg: &AppConfig, live: &SettingsLive) -> Settings {
         let form = Form {
             host: cfg.role == Role::Host,
-            address: cfg.receiver_address.clone(),
+            address: cfg.pcs.first().map(|p| p.address.clone()).unwrap_or_default(),
             port: cfg.port.clamp(1, 65535).to_string(),
             password: cfg.password.clone(),
             enhanced: cfg.enhanced_security,
@@ -471,7 +471,16 @@ impl Settings {
         let f = &self.form;
         let mut c = self.source.clone(); // keeps keys this build does not know
         c.role = if f.host { Role::Host } else { Role::Receiver };
-        c.receiver_address = f.address.trim().to_string();
+        // One field until the PC table: it edits the first PC; an untouched field changes nothing.
+        if f.address != self.original.address {
+            let address = f.address.trim().to_string();
+            match c.pcs.first_mut() {
+                _ if address.is_empty() => c.pcs.clear(),
+                Some(pc) => pc.address = address,
+                None => c.pcs.push(PcConfig { name: "송출컴".into(), address, hotkey: String::new() }),
+            }
+        }
+        c.receiver_address = c.pcs.first().map(|p| p.address.clone()).unwrap_or_default();
         c.port = self.port();
         c.password = f.password.clone();
         c.enhanced_security = f.enhanced;
@@ -889,6 +898,27 @@ mod tests {
         VirtualLayout::new(vec![s1.clone(), g.clone(), s2.clone()], vec![p(&s1, 0, 180), p(&g, 1920, 0), p(&s2, 4480, 180)])
     }
 
+    fn pc(name: &str, address: &str) -> PcConfig {
+        PcConfig { name: name.into(), address: address.into(), hotkey: String::new() }
+    }
+
+    #[test]
+    fn address_field_edits_the_pc_list() {
+        let saved = |cfg: &AppConfig, address: &str| {
+            let mut s = Settings::new(cfg, &SettingsLive::default());
+            s.form.address = address.into();
+            let c = s.save().expect("valid").config;
+            assert_eq!(c.receiver_address, c.pcs.first().map_or("", |p| p.address.as_str()));
+            c.pcs
+        };
+        assert_eq!(saved(&with(|c| c.pcs.clear()), " 10.0.0.2 "), [pc("송출컴", "10.0.0.2")]);
+        let two = with(|c| c.pcs = vec![PcConfig { hotkey: "F9".into(), ..pc("거실", "a") }, pc("노트북", "b")]);
+        assert_eq!(saved(&two, "a"), two.pcs); // untouched field: nothing is lost
+        assert_eq!(saved(&two, "c")[0], PcConfig { hotkey: "F9".into(), ..pc("거실", "c") });
+        assert_eq!(saved(&two, "c")[1], two.pcs[1]);
+        assert!(saved(&with(|c| c.role = Role::Receiver), "").is_empty());
+    }
+
     fn cfg() -> AppConfig {
         with(|_| {})
     }
@@ -897,7 +927,7 @@ mod tests {
     fn with(f: impl FnOnce(&mut AppConfig)) -> AppConfig {
         let mut c = AppConfig::default();
         c.password = "pw".into();
-        c.receiver_address = "192.168.0.10".into();
+        c.pcs = vec![pc("송출컴", "192.168.0.10")];
         f(&mut c);
         c
     }
@@ -935,7 +965,7 @@ mod tests {
         let saved = s.save().expect("valid");
         let n = &saved.config;
         assert_eq!(n.role, Role::Host);
-        assert_eq!(n.receiver_address, "10.0.0.2");
+        assert_eq!(n.pcs, [pc("송출컴", "10.0.0.2")]);
         assert_eq!(n.port, 5000);
         assert_eq!(n.password, "longpassword");
         assert!(n.enhanced_security && !n.hide_receiver_cursor && n.start_locked && n.auto_start && n.stream_deck_plugin);
@@ -1103,7 +1133,7 @@ mod tests {
 
     #[test]
     fn receiver_hides_host_fields() {
-        let mut s = Settings::new(&with(|c| { c.role = Role::Receiver; c.receiver_address.clear(); }), &SettingsLive::default());
+        let mut s = Settings::new(&with(|c| { c.role = Role::Receiver; c.pcs.clear(); }), &SettingsLive::default());
         assert_eq!(s.visible(), Visible { address: false, hotkeys: false, layout: false, hide_cursor: true, uac: true });
         s.form.lock_key = "F1".into();
         s.form.quick_key = "F1".into();

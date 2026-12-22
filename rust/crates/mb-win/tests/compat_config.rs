@@ -1,6 +1,6 @@
 //! A config saved by Rust (real DPAPI) must be read the same way by the C# `AppConfig` (through `CompatPeer`).
 
-use mb_core::config::{AppConfig, Role};
+use mb_core::config::{AppConfig, PcConfig, Role};
 use mb_core::layout::monitor_info::Placement;
 use mb_win::dpapi::Dpapi;
 use std::process::Command;
@@ -12,7 +12,9 @@ fn csharp_reads_rust_config() {
     let mut c = AppConfig::default();
     c.role = Role::Receiver;
     c.password = "pässword-한글-123".into();
-    c.receiver_address = "172.30.1.5".into();
+    // C# reads only ReceiverAddress (the first PC) and must not choke on the Pcs list.
+    let pc = |name: &str, address: &str| PcConfig { name: name.into(), address: address.into(), hotkey: "F9".into() };
+    c.pcs = vec![pc("송출컴", "172.30.1.5"), pc("노트북", "172.30.1.9")];
     c.port = 31337;
     c.lock_hotkey = "Pause".into();
     c.quick_switch_hotkey = "Ctrl+F12".into();

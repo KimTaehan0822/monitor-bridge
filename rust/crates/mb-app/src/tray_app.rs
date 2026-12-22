@@ -127,7 +127,7 @@ pub fn info_lines(build: &str, peer_build: Option<&str>, limit_mb: i32, peer_lim
 /// Nothing the link depends on changed (C# `SameConnection`): the services keep running.
 pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
     a.role == b.role
-        && a.receiver_address == b.receiver_address
+        && a.pcs == b.pcs
         && a.port == b.port
         && a.password == b.password
         && a.enhanced_security == b.enhanced_security
@@ -1206,11 +1206,15 @@ mod tests {
         );
     }
 
+    fn pc(address: &str) -> mb_core::config::PcConfig {
+        mb_core::config::PcConfig { name: "송출컴".into(), address: address.into(), hotkey: String::new() }
+    }
+
     #[test]
     fn settings_save_keeps_the_link_like_csharp() {
         let mut a = AppConfig::default();
         a.password = "pw".into();
-        a.receiver_address = "1.2.3.4".into();
+        a.pcs = vec![pc("1.2.3.4")];
         let mut b = a.clone();
         b.file_size_limit_mb = 900;
         b.file_speed_limit_mbps = 0;
@@ -1225,7 +1229,7 @@ mod tests {
         assert_eq!(cfg, b);
         for change in [
             |c: &mut AppConfig| c.role = Role::Receiver,
-            |c: &mut AppConfig| c.receiver_address = "x".into(),
+            |c: &mut AppConfig| c.pcs = vec![pc("x")],
             |c: &mut AppConfig| c.port = 1,
             |c: &mut AppConfig| c.password = "x".into(),
             |c: &mut AppConfig| c.enhanced_security = true,

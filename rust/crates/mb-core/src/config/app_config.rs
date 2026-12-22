@@ -18,12 +18,43 @@ pub enum Role {
     Receiver,
 }
 
+/// One receiving PC the game PC connects to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PcConfig {
+    pub name: String,
+    /// Host name or IP, optionally `:port` (see `Peer::endpoint`).
+    pub address: String,
+    pub hotkey: String,
+}
+
+pub fn validate_pcs(pcs: &[PcConfig]) -> Result<(), String> {
+    let mut seen = Vec::new();
+    for pc in pcs {
+        let address = pc.address.trim().to_lowercase();
+        if address.is_empty() {
+            return Err("주소를 넣어 주세요.".into());
+        }
+        if seen.contains(&address) {
+            return Err("같은 주소가 두 번 들어 있어요.".into());
+        }
+        seen.push(address);
+    }
+    if pcs.len() > AppConfig::MAX_PCS {
+        return Err("PC는 게임컴 말고 3대까지 연결할 수 있어요.".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppConfig {
     pub role: Role,
     pub password: String,
+    /// The first PC's address, kept so a C# build still connects to it. Saving overwrites it from `pcs`.
     pub receiver_address: String,
+    /// Receiving PCs, in order.
+    pub pcs: Vec<PcConfig>,
     pub port: i32,
     pub lock_hotkey: String,
     pub quick_switch_hotkey: String,
@@ -56,6 +87,7 @@ impl Default for AppConfig {
             role: Role::Host,
             password: String::new(),
             receiver_address: String::new(),
+            pcs: Vec::new(),
             port: 24850,
             lock_hotkey: "Scroll".into(),
             quick_switch_hotkey: "Ctrl+Alt+Oem3".into(),
@@ -76,6 +108,8 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub const ENHANCED_MIN_PASSWORD: usize = 8;
+    /// Receiving PCs, the game PC not counted.
+    pub const MAX_PCS: usize = 3;
 
     /// The sealed password could not be opened here (config copied from another PC or account).
     pub fn password_unreadable(&self) -> bool {
@@ -114,6 +148,9 @@ impl AppConfig {
                 cfg.password_unreadable = plain.is_none();
                 cfg.password = plain.unwrap_or_default();
             }
+            if !map.contains_key("Pcs") && !cfg.receiver_address.is_empty() {
+                cfg.pcs = vec![PcConfig { name: "송출컴".into(), address: cfg.receiver_address.clone(), hotkey: String::new() }];
+            }
             cfg.raw = map;
         }
         cfg
@@ -126,6 +163,7 @@ impl AppConfig {
         let mut map = self.raw.clone();
         let Value::Object(known) = serde_json::to_value(self)? else { unreachable!() };
         map.extend(known);
+        map.insert("ReceiverAddress".into(), self.pcs.first().map_or("", |p| &p.address).into());
         map.remove("ProtectedPassword");
         if self.enhanced_security {
             let sealed = vault.protect(&self.password);
@@ -176,6 +214,42 @@ mod tests {
         d
     }
 
+    fn pc(name: &str, address: &str) -> PcConfig {
+        PcConfig { name: name.into(), address: address.into(), hotkey: String::new() }
+    }
+
+    #[test]
+    fn migrates_receiver_address_to_pcs() {
+        let p = dir("mig").join("config.json");
+        std::fs::write(&p, r#"{"ReceiverAddress":"192.168.0.5"}"#).unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).pcs, vec![pc("송출컴", "192.168.0.5")]);
+        std::fs::write(&p, r#"{"ReceiverAddress":"192.168.0.5","Pcs":[]}"#).unwrap();
+        assert!(AppConfig::load(&p, &Fake).pcs.is_empty()); // a saved empty list stays empty
+    }
+
+    #[test]
+    fn saves_first_pc_as_receiver_address() {
+        let p = dir("first").join("config.json");
+        let pcs = vec![pc("송출컴", "10.0.0.1"), PcConfig { hotkey: "F9".into(), ..pc("노트북", "pc3") }];
+        AppConfig { pcs: pcs.clone(), receiver_address: "old".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["ReceiverAddress"], "10.0.0.1");
+        assert_eq!(v["Pcs"][1], serde_json::json!({ "Name": "노트북", "Address": "pc3", "Hotkey": "F9" }));
+        assert_eq!(AppConfig::load(&p, &Fake).pcs, pcs);
+        AppConfig { receiver_address: "old".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).receiver_address, "");
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_and_too_many() {
+        let err = |a: &[&str]| validate_pcs(&a.iter().map(|a| pc("x", a)).collect::<Vec<_>>()).err();
+        assert_eq!(err(&[]), None);
+        assert_eq!(err(&["a", "b", "c"]), None);
+        assert_eq!(err(&["a", " "]).as_deref(), Some("주소를 넣어 주세요."));
+        assert_eq!(err(&["PC3", " pc3 "]).as_deref(), Some("같은 주소가 두 번 들어 있어요."));
+        assert_eq!(err(&["a", "b", "c", "d"]).as_deref(), Some("PC는 게임컴 말고 3대까지 연결할 수 있어요."));
+    }
+
     #[test]
     fn theme_defaults_dark_and_round_trips() {
         let p = dir("theme").join("config.json");
@@ -203,7 +277,7 @@ mod tests {
     fn save_load_round_trip() {
         let p = dir("rt").join("sub/config.json");
         let mut c = AppConfig {
-            role: Role::Receiver, password: "pw".into(), receiver_address: "192.168.0.5".into(),
+            role: Role::Receiver, password: "pw".into(), pcs: vec![pc("송출컴", "192.168.0.5")],
             auto_start: true, file_speed_limit_mbps: 0, stream_deck_plugin: true, start_locked: true,
             ..Default::default()
         };
@@ -277,7 +351,7 @@ mod tests {
     #[test]
     fn korean_path_roundtrip() {
         let p = dir("kr").join("김태한").join("MonitorBridge").join("config.json");
-        AppConfig { receiver_address: "송출컴".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        AppConfig { pcs: vec![pc("송출컴", "송출컴")], ..Default::default() }.save(&p, &Fake).unwrap();
         assert_eq!(AppConfig::load(&p, &Fake).receiver_address, "송출컴");
     }
 

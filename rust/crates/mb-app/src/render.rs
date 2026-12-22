@@ -85,7 +85,7 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
     let mut cfg = AppConfig::default();
     cfg.password = "x".into();
     cfg.enhanced_security = opts.enhanced;
-    cfg.receiver_address = "192.168.0.10".into();
+    cfg.pcs = vec![mb_core::config::PcConfig { name: "송출컴".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
     cfg.file_size_limit_mb = 80_000;
     cfg.quick_switch_hotkey = String::new();
     cfg.role = if receiver { Role::Receiver } else { Role::Host };
