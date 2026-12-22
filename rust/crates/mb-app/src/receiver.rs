@@ -259,13 +259,17 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
         sh.limiter.succeed(ip);
     }
     sh.mode_warned.store(false, SeqCst);
-    if sh.stopped.load(SeqCst) {
-        return;
-    }
 
     // A new game PC connection replaces the old one.
     let conn = PeerConnection::new(ch, PING, LINK_TIMEOUT);
-    let old = lock(&sh.conn).replace(conn.clone());
+    let old = {
+        let mut slot = lock(&sh.conn);
+        // Checked under the lock `stop` takes the connection with, so a connection made during stop is closed.
+        if sh.stopped.load(SeqCst) {
+            return;
+        }
+        slot.replace(conn.clone())
+    };
     if let Some(old) = old {
         old.close();
     }
@@ -298,6 +302,7 @@ pub struct ReceiverService {
     sh: Arc<Shared>,
     hooks: Mutex<Option<Box<dyn Any + Send>>>,
     local: Mutex<Option<SocketAddr>>,
+    accept: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ReceiverService {
@@ -328,7 +333,7 @@ impl ReceiverService {
             on_message: OnceLock::new(),
             on_highlight: OnceLock::new(),
         };
-        ReceiverService { sh: Arc::new(sh), hooks: Mutex::new(None), local: Mutex::new(None) }
+        ReceiverService { sh: Arc::new(sh), hooks: Mutex::new(None), local: Mutex::new(None), accept: Mutex::new(None) }
     }
 
     // Callbacks: set each once, before `start`. They run on network threads: keep them short.
@@ -363,8 +368,9 @@ impl ReceiverService {
         };
         *lock(&self.local) = listener.local_addr().ok();
         let sh = self.sh.clone();
-        if let Err(e) = thread::Builder::new().name("MonitorBridge accept".into()).spawn(move || accept_loop(sh, listener)) {
-            return Err(e.to_string());
+        match thread::Builder::new().name("MonitorBridge accept".into()).spawn(move || accept_loop(sh, listener)) {
+            Ok(t) => *lock(&self.accept) = Some(t),
+            Err(e) => return Err(e.to_string()),
         }
         let (m, k) = (self.sh.clone(), self.sh.clone());
         let hooks = self.sh.desktop.hook_local_input(Box::new(move |_| m.on_local_mouse()), Box::new(move |e| k.on_local_key(e)));
@@ -377,14 +383,20 @@ impl ReceiverService {
         if self.sh.stopped.swap(true, SeqCst) {
             return;
         }
-        // Wake the blocking accept; it sees `stopped` and drops the listener.
+        // Wake the blocking accept; it sees `stopped` and drops the listener. Wait for that, so the port is free
+        // when stop returns (only if the wake got through: never hang here).
         if let Some(mut a) = *lock(&self.local) {
             if a.ip().is_unspecified() {
                 a.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
             }
-            let _ = TcpStream::connect_timeout(&a, Duration::from_secs(1));
+            let woke = TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok();
+            let t = lock(&self.accept).take();
+            if let (true, Some(t)) = (woke, t) {
+                let _ = t.join();
+            }
         }
-        if let Some(c) = self.sh.conn() {
+        let conn = lock(&self.sh.conn).take();
+        if let Some(c) = conn {
             c.close();
         }
         lock(&self.hooks).take();
@@ -499,8 +511,11 @@ mod tests {
     }
 
     fn start(password: &str, enhanced: bool) -> Fx {
+        start_on(free_port(), password, enhanced)
+    }
+
+    fn start_on(port: u16, password: &str, enhanced: bool) -> Fx {
         quiet_log();
-        let port = free_port();
         let mut cfg = AppConfig::default();
         cfg.port = port as i32;
         cfg.password = password.into();
@@ -522,7 +537,7 @@ mod tests {
         rx.on_connected(move |c| {
             let _ = ctx.lock().unwrap().send(c);
         });
-        rx.start().unwrap();
+        rx.start().expect("port opens");
         Fx { rx, port, sink, desktop, notes, connected }
     }
 
@@ -598,6 +613,16 @@ mod tests {
         let tcp = TcpStream::connect(("127.0.0.1", fx.port)).unwrap();
         assert!(SecureChannel::connect(tcp, "pw", true).is_err());
         assert!(fx.notes.recv_timeout(Duration::from_millis(300)).is_err(), "notified only once");
+    }
+
+    #[test]
+    fn port_is_free_right_after_stop() {
+        for _ in 0..20 {
+            let fx = start("pw", false);
+            fx.rx.stop();
+            let again = start_on(fx.port, "pw", false);
+            again.rx.stop();
+        }
     }
 
     #[test]

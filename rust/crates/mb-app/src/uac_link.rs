@@ -164,14 +164,12 @@ impl Inner {
             }
         });
         *lock(&self.session) = Some(Session { queue: tx, pipe: pipe.clone() });
-        // shortcut: a stop or drop landing between two reads is missed until the helper's next byte; the helper
-        // writes on every prompt change, and stop only matters at exit.
+        // `cancel` is sticky in `UacPipe`, so a stop or a dropped helper landing between two reads still ends this.
         let mut heard = false;
-        if !self.stopped.load(SeqCst) {
-            while let Ok(Some(b)) = pipe.read_status() {
-                heard = true;
-                self.set_prompt(b == 1);
-            }
+        while !self.stopped.load(SeqCst) {
+            let Ok(Some(b)) = pipe.read_status() else { break };
+            heard = true;
+            self.set_prompt(b == 1);
         }
         lock(&self.session).take(); // drops the queue sender: the writer ends
         pipe.cancel();
@@ -323,6 +321,41 @@ mod tests {
         assert!(fx.next_prompt());
         fx.helper.disconnect();
         assert!(!fx.next_prompt());
+    }
+
+    #[test]
+    fn stop_between_reads_frees_the_pipe() {
+        crate::host::tests::quiet_log();
+        let n = name();
+        let helper = Arc::new(FakeHelper::new(&n).unwrap());
+        let owner = helper.owner().unwrap();
+        let link = UacLink::new(&n, Box::new(|| true), &owner, Box::new(|_| {}), Duration::from_millis(10));
+        let (tx, prompt) = mpsc::channel();
+        let (tx, me) = (Mutex::new(tx), link.clone());
+        // Stops from the reader thread itself, between two reads: no read is pending to cancel.
+        link.on_prompt_changed(move |p| {
+            if p {
+                me.stop();
+            }
+            let _ = lock(&tx).send(p);
+        });
+        link.start();
+        let fx = Fx { helper, link, prompt };
+        fx.connect_and_say(1).unwrap();
+        assert!(fx.next_prompt());
+        assert!(!fx.next_prompt(), "session did not end after stop");
+        // The single-instance pipe is free again: a new link gets it.
+        fx.helper.disconnect();
+        let next = UacLink::new(&n, Box::new(|| true), &owner, Box::new(|_| {}), Duration::from_millis(10));
+        let (tx, prompt) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        next.on_prompt_changed(move |p| {
+            let _ = lock(&tx).send(p);
+        });
+        next.start();
+        let fx2 = Fx { helper: fx.helper.clone(), link: next, prompt };
+        fx2.connect_and_say(1).unwrap();
+        assert!(fx2.next_prompt());
     }
 
     #[test]

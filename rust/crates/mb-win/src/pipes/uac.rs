@@ -5,6 +5,7 @@
 use super::io::{err, run_overlapped, sid_to_string, Handle};
 use mb_core::uac::command::UacCommand;
 use std::io::{Error, ErrorKind, Result};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree, HLOCAL};
@@ -22,6 +23,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// An open connection. Reads and writes may run on different threads at the same time (overlapped I/O).
 pub struct UacPipe {
     handle: Handle,
+    /// Sticky: I/O started after `cancel` is cancelled too.
+    cancelled: AtomicBool,
 }
 
 impl UacPipe {
@@ -66,7 +69,7 @@ impl UacPipe {
             }
         };
         match owner_of(handle.0) {
-            Ok(owner) if owner.eq_ignore_ascii_case(trusted_owner) => Ok(UacPipe { handle }),
+            Ok(owner) if owner.eq_ignore_ascii_case(trusted_owner) => Ok(UacPipe { handle, cancelled: AtomicBool::new(false) }),
             Ok(owner) => {
                 handle.close();
                 mb_core::log::info(&format!("UAC helper: pipe owner {owner} is not trusted"));
@@ -80,9 +83,12 @@ impl UacPipe {
     }
 
     pub fn write(&self, c: &UacCommand) -> Result<()> {
+        if self.cancelled.load(SeqCst) {
+            return Err(Error::new(ErrorKind::Interrupted, "UAC pipe cancelled"));
+        }
         let bytes = c.to_bytes();
         // SAFETY: `bytes` and the OVERLAPPED live until `run_overlapped` has waited for the write.
-        let n = run_overlapped(self.handle.0, |ov| unsafe { WriteFile(self.handle.0, Some(&bytes), None, Some(ov)) })?;
+        let n = run_overlapped(self.handle.0, |ov| self.after_start(unsafe { WriteFile(self.handle.0, Some(&bytes), None, Some(ov)) }))?;
         if n as usize == bytes.len() {
             Ok(())
         } else {
@@ -92,9 +98,12 @@ impl UacPipe {
 
     /// The helper's next status byte (1 while a prompt is up, else 0); None once the helper is gone or `cancel` ran.
     pub fn read_status(&self) -> Result<Option<u8>> {
+        if self.cancelled.load(SeqCst) {
+            return Ok(None);
+        }
         let mut b = [0u8; 1];
         // SAFETY: `b` and the OVERLAPPED live until `run_overlapped` has waited for the read.
-        match run_overlapped(self.handle.0, |ov| unsafe { ReadFile(self.handle.0, Some(&mut b), None, Some(ov)) }) {
+        match run_overlapped(self.handle.0, |ov| self.after_start(unsafe { ReadFile(self.handle.0, Some(&mut b), None, Some(ov)) })) {
             Ok(1) => Ok(Some(b[0])),
             Ok(_) => Ok(None),
             Err(e) if matches!(e.raw_os_error(), Some(109) | Some(995)) => Ok(None), // broken pipe, operation aborted
@@ -102,12 +111,25 @@ impl UacPipe {
         }
     }
 
-    /// Ends a read or write waiting on another thread.
+    /// Ends a read or write waiting on another thread, and every one started later (they fail at once).
     pub fn cancel(&self) {
+        self.cancelled.store(true, SeqCst);
+        self.cancel_io();
+    }
+
+    fn cancel_io(&self) {
         // SAFETY: cancels our own pending I/O on our own handle.
         unsafe {
             let _ = CancelIoEx(self.handle.0, None);
         }
+    }
+
+    /// Checked after the I/O was issued, so a `cancel` racing with the start is never lost.
+    fn after_start(&self, r: windows::core::Result<()>) -> windows::core::Result<()> {
+        if self.cancelled.load(SeqCst) {
+            self.cancel_io();
+        }
+        r
     }
 }
 
@@ -207,6 +229,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         pipe.cancel();
         assert_eq!(t.join().unwrap().unwrap(), None);
+        h.close();
+    }
+
+    #[test]
+    fn cancel_is_sticky() {
+        quiet_log();
+        let name = unique("mb-uac");
+        let h = fake_helper(&name);
+        accept(h);
+        let pipe = Arc::new(UacPipe::connect_within(&name, &my_pipe_owner(), Duration::from_secs(2)).unwrap());
+        pipe.cancel(); // nothing pending yet
+        let p2 = pipe.clone();
+        let t = std::thread::spawn(move || p2.read_status());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(t.is_finished(), "a read started after cancel still waits");
+        assert_eq!(t.join().unwrap().unwrap(), None);
+        assert!(pipe.write(&UacCommand::release_all()).is_err());
         h.close();
     }
 
