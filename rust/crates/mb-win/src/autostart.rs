@@ -84,7 +84,8 @@ pub fn apply_elevated(enabled: bool) -> bool {
     let file = std::env::temp_dir().join("MonitorBridge-task.xml");
     // UTF-16 with a byte order mark, as the XML header says.
     let bytes: Vec<u8> = std::iter::once(0xFEFFu16).chain(task_xml(&user, &exe.to_string_lossy()).encode_utf16()).flat_map(|c| c.to_le_bytes()).collect();
-    if std::fs::write(&file, bytes).is_err() {
+    if let Err(e) = std::fs::write(&file, bytes) {
+        mb_core::log::error(&format!("autostart task file: {e}"));
         return false;
     }
     let ok = run_schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]) == 0;

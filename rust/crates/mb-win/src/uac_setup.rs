@@ -64,7 +64,8 @@ impl UacHelperSetup {
         if self.is_installed() {
             return self.update_file();
         }
-        if std::fs::create_dir_all(&self.dir).is_err() {
+        if let Err(e) = std::fs::create_dir_all(&self.dir) {
+            log::error(&format!("UAC helper folder: {e}"));
             return false;
         }
         if !self.write_file() {

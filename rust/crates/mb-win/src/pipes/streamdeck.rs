@@ -103,7 +103,11 @@ fn accept_loop(s: Arc<Shared>) {
                 let s2 = s.clone();
                 std::thread::spawn(move || serve(s2, pipe));
             }
-            _ => pipe.close(),
+            Ok(false) => pipe.close(),
+            Err(e) => {
+                mb_core::log::error(&format!("stream deck pipe: {e}"));
+                pipe.close();
+            }
         }
     }
 }

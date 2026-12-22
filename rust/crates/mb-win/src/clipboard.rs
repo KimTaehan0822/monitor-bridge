@@ -192,7 +192,13 @@ fn png_format() -> u32 {
 
 /// What is on the clipboard now: files first, then an image, then text. None when empty or unreadable.
 pub fn read() -> Option<ClipContent> {
-    let open = Open::new().ok()?;
+    let open = match Open::new() {
+        Ok(o) => o,
+        Err(e) => {
+            mb_core::log::error(&format!("clipboard: could not open it: {e}"));
+            return None;
+        }
+    };
     if let Some(d) = format_bytes(&open, CF_HDROP) {
         let files = parse_hdrop(&d);
         if !files.is_empty() {
@@ -377,8 +383,7 @@ mod tests {
         let png = dib_to_png(&d).unwrap();
         write_png(&png).unwrap();
         assert_eq!(read(), Some(ClipContent::Png(png)));
-        let files = vec![PathBuf::from(r"C:\Windows
-otepad.exe")];
+        let files = vec![PathBuf::from(r"C:\Windows\notepad.exe")];
         write_files_offer(&files).unwrap();
         assert_eq!(read(), Some(ClipContent::Files(files)));
         match saved {

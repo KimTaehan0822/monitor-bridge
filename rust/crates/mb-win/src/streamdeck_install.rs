@@ -164,7 +164,13 @@ mod win {
         for pid in &ids {
             // SAFETY: the handle is ours and closed after use; the buffer length is passed in `len`.
             unsafe {
-                let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, *pid) else { continue };
+                let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, *pid) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        mb_core::log::error(&format!("Stream Deck {pid}: cannot open: {e}"));
+                        continue;
+                    }
+                };
                 if exe.is_none() {
                     let mut buf = [0u16; 1024];
                     let mut len = buf.len() as u32;
@@ -172,7 +178,9 @@ mod win {
                         exe = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
                     }
                 }
-                let _ = TerminateProcess(h, 1);
+                if let Err(e) = TerminateProcess(h, 1) {
+                    mb_core::log::error(&format!("Stream Deck {pid}: cannot end: {e}"));
+                }
                 WaitForSingleObject(h, 5000);
                 let _ = CloseHandle(h);
             }

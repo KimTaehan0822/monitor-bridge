@@ -77,7 +77,8 @@ pub fn run_elevated(args: &str, wait: bool) -> Option<u32> {
         }
         let h = info.hProcess;
         if h.is_invalid() {
-            return Some(0);
+            mb_core::log::info("run elevated: no process handle");
+            return None; // C# treats a missing process as failure
         }
         let mut code = 0u32;
         if wait {

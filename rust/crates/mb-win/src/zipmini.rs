@@ -7,16 +7,22 @@ fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, msg.to_string())
 }
 
+fn slice(b: &[u8], start: usize, len: usize) -> Result<&[u8]> {
+    start.checked_add(len).and_then(|end| b.get(start..end)).ok_or_else(|| bad("zip truncated"))
+}
+
+const MAX_ENTRY: usize = 64 << 20;
+
 fn u16_at(b: &[u8], i: usize) -> Result<usize> {
-    b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize).ok_or_else(|| bad("zip truncated"))
+    slice(b, i, 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
 }
 
 fn u32_at(b: &[u8], i: usize) -> Result<usize> {
-    b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize).ok_or_else(|| bad("zip truncated"))
+    slice(b, i, 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
 fn u64_at(b: &[u8], i: usize) -> Result<u64> {
-    b.get(i..i + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| bad("zip truncated"))
+    slice(b, i, 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// The data of the zip64 extra block (id 1) inside an extra field.
@@ -43,13 +49,13 @@ pub fn read_all(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut pos = u32_at(zip, eocd + 16)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        if zip.get(pos..pos + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+        if slice(zip, pos, 4)? != &[0x50, 0x4b, 0x01, 0x02] {
             return Err(bad("bad central directory"));
         }
         let (method, mut csize, mut usize_) = (u16_at(zip, pos + 10)?, u32_at(zip, pos + 20)?, u32_at(zip, pos + 24)?);
         let (nlen, xlen, clen, mut local) = (u16_at(zip, pos + 28)?, u16_at(zip, pos + 30)?, u16_at(zip, pos + 32)?, u32_at(zip, pos + 42)?);
         // Zip64 (the packer writes it): a size or offset of 0xFFFFFFFF lives in the extra field, in this order.
-        let extra = zip.get(pos + 46 + nlen..pos + 46 + nlen + xlen).ok_or_else(|| bad("zip truncated"))?;
+        let extra = slice(zip, pos + 46 + nlen, xlen)?;
         if let Some(mut z) = zip64_field(extra) {
             for v in [&mut usize_, &mut csize, &mut local] {
                 if *v == 0xFFFF_FFFF {
@@ -58,13 +64,19 @@ pub fn read_all(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                 }
             }
         }
-        let name = String::from_utf8_lossy(zip.get(pos + 46..pos + 46 + nlen).ok_or_else(|| bad("zip truncated"))?).into_owned();
+        let name = String::from_utf8_lossy(slice(zip, pos + 46, nlen)?).into_owned();
         pos += 46 + nlen + xlen + clen;
-        if zip.get(local..local + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+        if slice(zip, local, 4)? != &[0x50, 0x4b, 0x03, 0x04] {
             return Err(bad("bad local header"));
         }
-        let start = local + 30 + u16_at(zip, local + 26)? + u16_at(zip, local + 28)?;
-        let raw = zip.get(start..start + csize).ok_or_else(|| bad("zip truncated"))?;
+        let start = (local.checked_add(30))
+            .and_then(|v| v.checked_add(u16_at(zip, local.checked_add(26)?).ok()?))
+            .and_then(|v| v.checked_add(u16_at(zip, local.checked_add(28)?).ok()?))
+            .ok_or_else(|| bad("zip truncated"))?;
+        let raw = slice(zip, start, csize)?;
+        if usize_ > MAX_ENTRY {
+            return Err(bad("zip entry too large"));
+        }
         let data = match method {
             0 => raw.to_vec(),
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, usize_.max(1)).map_err(|_| bad("bad deflate data"))?,
@@ -127,6 +139,14 @@ mod tests {
         assert_eq!((e[0].0.as_str(), e[0].1.len()), ("a/", 0));
         assert_eq!(e[1].1, b"hello hello hello hello");
         assert_eq!(e[2].1, [0u8, 1, 2, 3]);
+    }
+
+    #[test]
+    fn huge_offset_is_an_error_not_an_overflow() {
+        let mut zip = build(&[("a", b"hello hello")]);
+        let cd = zip.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        zip[cd + 42..cd + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_all(&zip).is_err());
     }
 
     #[test]
