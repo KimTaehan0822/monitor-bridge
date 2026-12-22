@@ -18,6 +18,7 @@
 	const hint = document.getElementById('hint')
 	let pcId = ''
 	let pcs = []
+	const names = {} // last known name by id, saved so the key keeps its title while that PC is away
 
 	function draw() {
 		const options = [new Option('PC를 고르세요', '')].concat(pcs.map((p) => new Option(p.name, p.id)))
@@ -32,6 +33,7 @@
 	function connectElgatoStreamDeckSocket(port, uuid, registerEvent, info, actionInfo) {
 		const action = JSON.parse(actionInfo)
 		pcId = action.payload.settings.pcId || ''
+		names[pcId] = action.payload.settings.pcName
 		const ws = new WebSocket('ws://127.0.0.1:' + port)
 		const send = (message) => ws.send(JSON.stringify(message))
 		ws.onopen = () => {
@@ -42,11 +44,12 @@
 			const message = JSON.parse(e.data)
 			if (message.event !== 'sendToPropertyInspector' || !Array.isArray(message.payload.pcs)) return
 			pcs = message.payload.pcs
+			for (const p of pcs) names[p.id] = p.name
 			draw()
 		}
 		select.onchange = () => {
 			pcId = select.value
-			send({ event: 'setSettings', context: uuid, payload: { pcId } })
+			send({ event: 'setSettings', context: uuid, payload: { pcId, pcName: names[pcId] } })
 		}
 		draw()
 	}

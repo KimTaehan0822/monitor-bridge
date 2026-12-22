@@ -5,13 +5,13 @@ import { titleFor, viewFor, type Kind, type State } from './view.js'
 const fail = (e: unknown) => console.error(String(e))
 
 /** Only the "PC로 이동" key has settings. */
-type Settings = { pcId?: string }
+type Settings = { pcId?: string; pcName?: string }
 
 /** One Monitor Bridge button: pressing it acts like the hotkey, its face shows the lock or the active PC. */
 export class BridgeAction extends SingletonAction<Settings> {
 	override readonly manifestId: string
-	/** Each visible key's chosen PC, by action id. */
-	private readonly pcIds = new Map<string, string | undefined>()
+	/** Each visible key's settings, by action id. */
+	private readonly settings = new Map<string, Settings>()
 
 	constructor(manifestId: string, private readonly kind: Kind, private readonly bridge: Bridge, private readonly state: () => State | null) {
 		super()
@@ -24,12 +24,12 @@ export class BridgeAction extends SingletonAction<Settings> {
 	}
 
 	override onWillAppear(ev: WillAppearEvent<Settings>): void {
-		this.pcIds.set(ev.action.id, ev.payload.settings.pcId)
+		this.settings.set(ev.action.id, ev.payload.settings)
 		if (ev.action.isKey()) this.draw(ev.action, this.state())
 	}
 
 	override onDidReceiveSettings(ev: DidReceiveSettingsEvent<Settings>): void {
-		this.pcIds.set(ev.action.id, ev.payload.settings.pcId)
+		this.settings.set(ev.action.id, ev.payload.settings)
 		if (ev.action.isKey()) this.draw(ev.action, this.state())
 	}
 
@@ -45,10 +45,11 @@ export class BridgeAction extends SingletonAction<Settings> {
 	}
 
 	private draw(a: KeyAction<Settings>, s: State | null): void {
-		const v = viewFor(this.kind, s, this.pcIds.get(a.id))
+		const { pcId, pcName } = this.settings.get(a.id) ?? {}
+		const v = viewFor(this.kind, s, pcId)
 		a.setState(v.state).catch(fail)
 		a.setImage(v.image).catch(fail)
-		if (this.kind === 'quick') a.setTitle(titleFor(this.kind, s)).catch(fail)
+		if (this.kind !== 'lock') a.setTitle(titleFor(this.kind, s, pcId, pcName)).catch(fail)
 	}
 
 	private sendPcs(s: State | null): void {

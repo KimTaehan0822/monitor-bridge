@@ -32,7 +32,11 @@ export function viewFor(kind: Kind, s: State | null, pcId?: string): { state: 0 
 	return s.locked ? { state, image: `imgs/${s.active}-locked.svg` } : { state }
 }
 
-/** The quick key shows the active PC's name; undefined keeps the state's own title. A user-set title always wins. */
-export function titleFor(kind: Kind, s: State | null): string | undefined {
+/**
+ * The quick key shows the active PC's name, a goto key its own PC's (`savedName` while that PC is not in the list);
+ * undefined keeps the state's own title. A user-set title always wins.
+ */
+export function titleFor(kind: Kind, s: State | null, pcId?: string, savedName?: string): string | undefined {
+	if (kind === 'goto') return pcId ? ((s?.connected ? s.pcs.find((p) => p.id === pcId)?.name : undefined) ?? savedName) : undefined
 	return kind === 'quick' && s?.connected ? s.activeName || undefined : undefined
 }

@@ -63,3 +63,12 @@ test('quick button title is the active PC name; otherwise the state\'s own title
 	assert.equal(titleFor('quick', null), undefined)
 	assert.equal(titleFor('lock', at('RX1')), undefined)
 })
+
+test('goto button title is the chosen PC name, the saved one while it is not in the list', () => {
+	assert.equal(titleFor('goto', at('GAME'), 'RX1', '옛 이름'), '편집')
+	assert.equal(titleFor('goto', at('GAME'), 'RX9', '노트북'), '노트북')
+	assert.equal(titleFor('goto', null, 'RX1', '편집'), '편집')
+	assert.equal(titleFor('goto', { ...at('GAME'), connected: false }, 'RX1', '편집'), '편집')
+	assert.equal(titleFor('goto', at('GAME'), 'RX9'), undefined)
+	assert.equal(titleFor('goto', at('GAME'), undefined, '편집'), undefined)
+})
