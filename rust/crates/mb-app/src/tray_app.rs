@@ -278,11 +278,17 @@ enum Service {
 }
 
 impl Service {
-    fn connection(&self) -> Option<Arc<PeerConnection>> {
+    /// Every link (the game PC has one per receiving PC).
+    fn connections(&self) -> Vec<Arc<PeerConnection>> {
         match self {
-            Service::Host(h) => h.connection(),
-            Service::Receiver(r) => r.connection(),
+            Service::Host(h) => h.connections().into_iter().map(|(_, c)| c).collect(),
+            Service::Receiver(r) => r.connection().into_iter().collect(),
         }
+    }
+
+    // shortcut: the tray follows the first live link only (version notice, transfer reset, settings on connect); per-PC status comes with the PC table.
+    fn connection(&self) -> Option<Arc<PeerConnection>> {
+        self.connections().into_iter().find(|c| !c.is_closed())
     }
 }
 
@@ -523,7 +529,7 @@ impl App {
         let peer = peer_name(role);
         let slot = self.live.clone();
         // Called under the file transfer's lock: only clones out of a short lock.
-        let conn = Box::new(move || live(&slot).and_then(|l| l.service.connection()));
+        let conn = Box::new(move || live(&slot).map(|l| l.service.connections()).unwrap_or_default());
         let (l, s) = (self.limit_mb.clone(), self.speed_mbps.clone());
         let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box()));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));

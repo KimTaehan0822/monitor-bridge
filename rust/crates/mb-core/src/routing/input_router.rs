@@ -894,6 +894,15 @@ mod tests {
     }
 
     #[test]
+    fn locked_on_a_receiver_does_not_cross_to_the_next() {
+        let mut r = in_c();
+        assert!(r.toggle_remote_lock());
+        let res = r.on_mouse_move(1280 + 1920, 720); // past C's right edge, where D touches it
+        assert_eq!(r.active_pc_id(), "stream2");
+        assert_eq!(res.out, vec![to("stream2", M::CursorMove { os_x: 1919, os_y: 320 })]);
+    }
+
+    #[test]
     fn cycle_visits_in_order_and_skips_offline() {
         let mut l = layout4();
         l.monitors.retain(|m| m.info.pc_id != "stream2");

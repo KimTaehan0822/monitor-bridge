@@ -45,7 +45,8 @@ impl ClipboardPort for WinClipboard {
     }
 }
 
-type ConnFn = dyn Fn() -> Option<Arc<PeerConnection>> + Send + Sync;
+/// Every link to another PC (the game PC has one per receiving PC).
+type ConnFn = dyn Fn() -> Vec<Arc<PeerConnection>> + Send + Sync;
 type Callback<T> = OnceLock<Box<dyn Fn(T) + Send + Sync>>;
 
 enum Job {
@@ -56,8 +57,13 @@ enum Job {
     Stop,
 }
 
-fn live(conn: &ConnFn) -> Option<Arc<PeerConnection>> {
-    conn().filter(|c| !c.is_closed())
+fn live(conn: &ConnFn) -> Vec<Arc<PeerConnection>> {
+    conn().into_iter().filter(|c| !c.is_closed()).collect()
+}
+
+// shortcut: files talk to the first link only, so with several receiving PCs only the first can copy files; Task 6 gives transfers a peer.
+fn first(conn: &ConnFn) -> Option<Arc<PeerConnection>> {
+    live(conn).into_iter().next()
 }
 
 /// What the clipboard worker thread needs.
@@ -88,7 +94,10 @@ impl Inner {
         }
         // Anything else now on the clipboard means the copied files are no longer what is on offer.
         self.files.withdraw();
-        let Some(conn) = live(&*self.conn) else { return };
+        let conns = live(&*self.conn);
+        if conns.is_empty() {
+            return;
+        }
         let (echo, m) = match content {
             ClipContent::Png(png) => (self.echo.is_echo(&png), Message::ClipboardImage(png)),
             ClipContent::Text(text) => (self.echo.is_echo(text.as_bytes()), Message::ClipboardText(text)),
@@ -97,8 +106,10 @@ impl Inner {
         if echo {
             return;
         }
-        if let Err(e) = conn.send_bulk(m) {
-            log::error(&format!("clipboard: {e}"));
+        for c in conns {
+            if let Err(e) = c.send_bulk(m.clone()) {
+                log::error(&format!("clipboard: {e}"));
+            }
         }
     }
 
@@ -183,16 +194,16 @@ impl ClipboardSync {
                 let _ = j.send(Job::Saved(paths, dest));
             }),
             Box::new(move |m| {
-                if let Some(c) = live(&*c1) {
+                if let Some(c) = first(&*c1) {
                     let _ = c.send(m);
                 }
             }),
-            Box::new(move |m| match live(&*c2) {
+            Box::new(move |m| match first(&*c2) {
                 Some(c) => c.send_bulk(m).map_err(io::Error::other),
                 None => Err(io::Error::other("연결이 끊겼어요")),
             }),
             Box::new(move || s()),
-            Box::new(move || live(&*c3).is_some()),
+            Box::new(move || first(&*c3).is_some()),
         );
         if let Some(p) = staging_record {
             files = files.with_staging_record(p);
@@ -263,10 +274,15 @@ impl ClipboardSync {
     /// Tells the peer our build, copy limit and speed limit (C# `SendSettings`, same order); call on every new
     /// connection and whenever the settings change. Also re-sends our file offer, which the peer forgot when the link dropped.
     pub fn send_settings(&self) {
-        let Some(c) = live(&*self.inner.conn) else { return };
-        let _ = c.send(Message::Hello { build: BUILD.into() });
-        let _ = c.send(Message::PeerSettings { file_limit_mb: ((self.limit_bytes)() >> 20) as i32 });
-        let _ = c.send(Message::PeerSpeed { mbps: (self.speed_mbps)() });
+        let conns = live(&*self.inner.conn);
+        if conns.is_empty() {
+            return;
+        }
+        for c in conns {
+            let _ = c.send(Message::Hello { build: BUILD.into() });
+            let _ = c.send(Message::PeerSettings { file_limit_mb: ((self.limit_bytes)() >> 20) as i32 });
+            let _ = c.send(Message::PeerSpeed { mbps: (self.speed_mbps)() });
+        }
         self.inner.files.reannounce();
     }
 
@@ -423,7 +439,7 @@ mod tests {
         let (s, n, sp) = (slot.clone(), notices.clone(), speed.clone());
         let sync = ClipboardSync::build(
             clip.clone(),
-            Box::new(move || s.lock().unwrap().clone()),
+            Box::new(move || s.lock().unwrap().clone().into_iter().collect()),
             Box::new(|| 1 << 30),
             Box::new(move || sp.load(SeqCst)),
             peer_name,

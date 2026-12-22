@@ -1,5 +1,5 @@
 //! Game PC side (C# `Host/HostService.cs`): owns the keyboard and mouse, decides where input goes, keeps
-//! reconnecting to the stream PC.
+//! one link to each receiving PC (reconnecting each on its own).
 //!
 //! The router and the rest of the hook-thread state live in a thread-local on the hook thread (`HOOK`), so hook
 //! callbacks never wait on a lock. Other threads reach it with `HookSource::invoke`.
@@ -18,13 +18,20 @@ use mb_core::streamdeck::BridgeState;
 use mb_win::hooks::{Hooks, KeyEvent, MouseEvent, LOCK_HOTKEY_ID, QUICK_HOTKEY_ID};
 use mb_win::injector::{InputSink, RealWin32Input, SendInputSink, Win32Input};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod links;
+use links::{HostLink, Named, PcSlot};
+pub use links::PcStatus;
+
+/// System hotkey ids for the PC keys while the game PC is locked: this plus the PC's place in the table.
+pub const PC_HOTKEY_BASE: i32 = 0x4D10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostStatus {
@@ -136,7 +143,8 @@ struct LayoutState {
     /// The current arrangement (`None` before `start`).
     current: Option<VirtualLayout>,
     placements: Vec<Placement>,
-    remote: Vec<MonitorInfo>,
+    /// Each connected receiving PC's monitors, by pc_id.
+    remote: BTreeMap<String, Vec<MonitorInfo>>,
     missing_notified: HashSet<String>,
 }
 
@@ -147,9 +155,11 @@ struct Shared {
     pc_id: String,
     /// For threads other than the hook thread (which keeps its own copy in `HookState`).
     hooks: Mutex<Option<Arc<dyn HookSource>>>,
-    // shortcut: one peer's connection and handshake socket; make these per peer with multi-PC support.
-    conn: Mutex<Option<Arc<PeerConnection>>>,
-    handshaking: Mutex<Option<TcpStream>>,
+    links: Mutex<Vec<HostLink>>,
+    /// The config's PCs (one per endpoint), in table order; a PC's index here is its place everywhere.
+    slots: Mutex<Vec<PcSlot>>,
+    /// Sockets mid-handshake, by PC index, so stop() can cut them short.
+    handshaking: Mutex<HashMap<usize, TcpStream>>,
     layout: Mutex<LayoutState>,
     locked: AtomicBool,
     stopped: AtomicBool,
@@ -178,6 +188,17 @@ impl Shared {
         self.locked.load(SeqCst)
     }
 
+    /// For the tray icon: connected while any PC is.
+    fn host_status(&self) -> HostStatus {
+        if self.locked() {
+            HostStatus::Locked
+        } else if lock(&self.links).is_empty() {
+            HostStatus::Disconnected
+        } else {
+            HostStatus::Connected
+        }
+    }
+
     fn invoke(&self, f: impl FnOnce() + Send + 'static) {
         let hooks = lock(&self.hooks).clone();
         if let Some(h) = hooks {
@@ -186,7 +207,7 @@ impl Shared {
     }
 
     fn build_layout(&self, ls: &LayoutState) -> VirtualLayout {
-        let monitors = self.desktop.monitors(&self.pc_id).into_iter().chain(ls.remote.iter().cloned()).collect();
+        let monitors = self.desktop.monitors(&self.pc_id).into_iter().chain(ls.remote.values().flatten().cloned()).collect();
         VirtualLayout::new(monitors, ls.placements.clone())
     }
 
@@ -206,8 +227,12 @@ impl Shared {
         let missing: Vec<Placement> = ls.placements.iter().filter(|p| !known.contains(&p.key)).cloned().collect();
         // Monitors that sleep or power off disappear for a while: keep their spot so they come back where they were.
         ls.placements = layout.to_placements().into_iter().chain(missing.iter().cloned()).collect();
-        let missing_keys: HashSet<String> = missing.iter().map(|p| p.key.clone()).collect();
-        let warn = !ls.remote.is_empty() && !missing.is_empty() && missing_keys != ls.missing_notified;
+        // A PC that is away keeps its spots silently; only connected PCs' monitors count as gone.
+        let missing_keys: HashSet<String> = {
+            let here = |pc: &str| pc == self.pc_id || ls.remote.contains_key(pc);
+            missing.iter().filter(|p| here(p.key.split('/').next().unwrap_or(""))).map(|p| p.key.clone()).collect()
+        };
+        let (warn, gone) = (!ls.remote.is_empty() && !missing_keys.is_empty() && missing_keys != ls.missing_notified, missing_keys.len());
         ls.missing_notified = missing_keys;
         ls.current = Some(layout.clone());
         let placements = ls.placements.clone();
@@ -223,19 +248,30 @@ impl Shared {
         }
         drop(ls); // callbacks may call back in (layout(), apply_layout()) or be slow (config save)
         if warn {
-            (self.notify)(&format!("모니터 {}대가 보이지 않아요. 다시 켜지면 원래 자리로 돌아와요.", missing.len()));
+            (self.notify)(&format!("모니터 {gone}대가 보이지 않아요. 다시 켜지면 원래 자리로 돌아와요."));
         }
         fire(&self.on_placements_changed, placements);
     }
 
-    fn on_received(self: &Arc<Self>, m: Message) {
+    fn on_received(self: &Arc<Self>, idx: usize, conn: &Arc<PeerConnection>, m: Message) {
         match m {
             Message::MonitorList(list) => {
-                lock(&self.layout).remote = list;
+                if let Some(first) = list.first() {
+                    if self.name_link(idx, conn, &first.pc_id) == Named::Refused {
+                        return;
+                    }
+                }
+                let Some(pc) = self.link_pc_id(conn) else { return };
+                lock(&self.layout).remote.insert(pc, list);
                 self.apply_layout(None);
             }
+            Message::PeerName { pc_id } => self.on_peer_name(idx, conn, &pc_id),
             Message::HotkeyRequest(r) => self.invoke(move || with_state(|s| s.on_hotkey_request(r.quick))),
-            Message::Hello { build } => fire(&self.on_peer_build, build),
+            Message::SwitchRequest { pc_id } => self.invoke(move || with_state(|s| s.on_switch_request(pc_id))),
+            Message::Hello { build } => {
+                self.on_hello(idx, conn, &build);
+                fire(&self.on_peer_build, build);
+            }
             m => fire(&self.on_message, m),
         }
     }
@@ -247,7 +283,7 @@ enum ConnectFail {
     Auth(AuthError),
 }
 
-fn connect(sh: &Shared, host: &str, port: u16) -> Result<SecureChannel, ConnectFail> {
+fn connect(sh: &Shared, idx: usize, host: &str, port: u16) -> Result<SecureChannel, ConnectFail> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut tcp = None;
     for a in (host, port).to_socket_addrs().map_err(|_| ConnectFail::Quiet)? {
@@ -264,7 +300,9 @@ fn connect(sh: &Shared, host: &str, port: u16) -> Result<SecureChannel, ConnectF
     let _ = tcp.set_nodelay(true);
     mb_win::net::set_send_buffer(&tcp, 64 * 1024);
     let guard = tcp.try_clone().map_err(|_| ConnectFail::Quiet)?;
-    *lock(&sh.handshaking) = guard.try_clone().ok(); // so stop() can cut the handshake short
+    if let Ok(g) = guard.try_clone() {
+        lock(&sh.handshaking).insert(idx, g); // so stop() can cut the handshake short
+    }
     if sh.stopped.load(SeqCst) {
         return Err(ConnectFail::Quiet);
     }
@@ -278,44 +316,47 @@ fn connect(sh: &Shared, host: &str, port: u16) -> Result<SecureChannel, ConnectF
     });
     let r = SecureChannel::connect(tcp, &sh.cfg.password, sh.cfg.enhanced_security);
     drop(done);
-    *lock(&sh.handshaking) = None;
+    lock(&sh.handshaking).remove(&idx);
     if timer.join().unwrap_or(true) {
         return Err(ConnectFail::Quiet); // our timeout cut it: not a password problem
     }
     r.map_err(ConnectFail::Auth)
 }
 
-fn connect_loop(sh: Arc<Shared>, peer: Peer, stop: mpsc::Receiver<()>) {
+fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()>) {
     let Ok(default_port) = u16::try_from(sh.cfg.port) else { return };
     let (host, port) = peer.endpoint(default_port);
     let (mut auth_warned, mut mode_warned) = (false, false);
     while !sh.stopped.load(SeqCst) {
-        match connect(&sh, &host, port) {
+        match connect(&sh, idx, &host, port) {
             Ok(ch) => {
                 auth_warned = false;
                 mode_warned = false;
-                run_connection(&sh, ch, &format!("{host}:{port}"));
+                run_connection(&sh, idx, ch, &format!("{host}:{port}"));
             }
             Err(_) if sh.stopped.load(SeqCst) => return,
             Err(ConnectFail::Auth(e @ AuthError::ModeMismatch { peer_enhanced })) => {
                 log::info(&e.to_string());
+                sh.set_pc_status(idx, PcStatus::ModeMismatch);
                 if !mode_warned {
-                    (sh.notify)(if peer_enhanced {
-                        "송출컴에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요."
+                    let who = sh.pc_word(idx);
+                    (sh.notify)(&if peer_enhanced {
+                        format!("{who}에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요.")
                     } else {
-                        "송출컴에서도 향상된 보안 모드를 켜 주세요. 두 PC 모두 켜야 연결돼요."
+                        format!("{who}에서도 향상된 보안 모드를 켜 주세요. 두 PC 모두 켜야 연결돼요.")
                     });
                 }
                 mode_warned = true;
             }
             Err(ConnectFail::Auth(e @ (AuthError::WrongPassword | AuthError::Dropped))) => {
                 log::info(&e.to_string());
+                sh.set_pc_status(idx, PcStatus::WrongPassword);
                 if !auth_warned {
-                    (sh.notify)("송출컴과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.");
+                    (sh.notify)(&format!("{}과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.", sh.pc_word(idx)));
                 }
                 auth_warned = true;
             }
-            Err(_) => {}
+            Err(_) => sh.set_pc_status(idx, PcStatus::NoAnswer),
         }
         if !matches!(stop.recv_timeout(RETRY), Err(RecvTimeoutError::Timeout)) {
             return;
@@ -323,28 +364,34 @@ fn connect_loop(sh: Arc<Shared>, peer: Peer, stop: mpsc::Receiver<()>) {
     }
 }
 
-fn run_connection(sh: &Arc<Shared>, ch: SecureChannel, address: &str) {
+fn run_connection(sh: &Arc<Shared>, idx: usize, ch: SecureChannel, address: &str) {
     let conn = PeerConnection::new(ch, PING, LINK_TIMEOUT);
-    *lock(&sh.conn) = Some(conn.clone());
+    sh.add_link(idx, conn.clone());
     if sh.stopped.load(SeqCst) {
-        conn.close();
+        conn.close(); // checked after adding: stop() closes the links it finds, this catches the rest
     }
     let keys = HotkeyConfig { lock: sh.cfg.lock_hotkey.clone(), quick: sh.cfg.quick_switch_hotkey.clone() };
     if let Err(e) = conn.send(Message::HotkeyConfig(keys)) {
         log::error(&e.to_string());
     }
     let _ = conn.send(Message::Hello { build: BUILD.into() });
-    let c = conn.clone();
-    sh.invoke(move || with_state(|s| s.on_connected(c)));
+    // The hook thread hears of the link once its pc_id is known (`name_link`): only then can input go there.
+    sh.set_pc_status_unless_duplicate(idx, PcStatus::Connected);
     log::info(&format!("connected to {address}"));
-    sh.status(if sh.locked() { HostStatus::Locked } else { HostStatus::Connected });
-    conn.run(|m| sh.on_received(m));
+    sh.status(sh.host_status());
+    conn.run(|m| sh.on_received(idx, &conn, m));
 
-    *lock(&sh.conn) = None;
-    lock(&sh.layout).remote.clear();
-    sh.invoke(|| with_state(|s| s.on_disconnected()));
-    log::info("disconnected");
-    sh.status(if sh.locked() { HostStatus::Locked } else { HostStatus::Disconnected });
+    if let Some(pc) = sh.remove_link(&conn) {
+        // Its monitors leave the layout; their placements stay, like monitors that went to sleep.
+        lock(&sh.layout).remote.remove(&pc);
+        sh.invoke(move || with_state(|s| s.on_link_gone(idx)));
+        if !sh.stopped.load(SeqCst) {
+            sh.apply_layout(None);
+        }
+    }
+    sh.set_pc_status_unless_duplicate(idx, PcStatus::NoAnswer);
+    log::info(&format!("disconnected from {address}"));
+    sh.status(sh.host_status());
 }
 
 // ---- hook thread ----
@@ -355,16 +402,20 @@ struct HookState {
     router: InputRouter,
     lock: Option<(Hotkey, HotkeyMatcher)>,
     quick: Option<(Hotkey, HotkeyMatcher)>,
-    conn: Option<Arc<PeerConnection>>,
-    /// Off while disconnected: then every key and move goes straight to other apps.
+    /// (PC index, its key) for each PC with a key of its own.
+    pc_keys: Vec<(usize, Hotkey, HotkeyMatcher)>,
+    /// (PC index, pc_id, link) of every named link, in table order: this thread's own copy, so input never waits on a lock.
+    links: Vec<(usize, String, Arc<PeerConnection>)>,
+    /// Off while no PC is connected: then every key and move goes straight to other apps.
     routing: bool,
     remote_lock_shown: bool,
     /// A hotkey box in the settings window is waiting for a key.
     keys_suspended: bool,
-    /// Left a game-PC lock with quick switch; lock again once back here.
+    /// Left a game-PC lock with quick switch; lock again once back here. Arriving on another receiver forgets it.
     relock_on_return: bool,
-    /// What the Stream Deck and the stream PC were last told.
+    /// What the Stream Deck and the receiving PCs were last told.
     last_state: Option<BridgeState>,
+    last_active: String,
 }
 
 thread_local! {
@@ -409,24 +460,43 @@ impl HookState {
     fn reset_keys(&mut self) {
         reset(&mut self.lock);
         reset(&mut self.quick);
+        for (_, _, m) in &mut self.pc_keys {
+            m.reset();
+        }
     }
 
-    fn on_connected(&mut self, conn: Arc<PeerConnection>) {
-        // Nothing was tracked while disconnected; start from the real cursor and clean hotkey state.
-        self.conn = Some(conn);
-        self.reset_keys();
-        let (x, y) = self.sh.desktop.cursor_pos();
-        self.router.resync(x, y);
-        self.routing = true;
-        self.last_state = None; // a new stream PC has not been told anything yet
+    /// A link got its pc_id: input can go there.
+    fn on_link(&mut self, idx: usize, pc_id: String, conn: Arc<PeerConnection>) {
+        if self.links.is_empty() {
+            // Nothing was tracked while disconnected; start from the real cursor and clean hotkey state.
+            self.reset_keys();
+            let (x, y) = self.sh.desktop.cursor_pos();
+            self.router.resync(x, y);
+            self.routing = true;
+        }
+        self.links.retain(|l| l.0 != idx);
+        self.links.push((idx, pc_id, conn));
+        self.links.sort_by_key(|l| l.0);
+        self.last_state = None; // the new PC has not been told anything yet
         self.publish_state();
     }
 
-    fn on_disconnected(&mut self) {
-        self.conn = None;
-        self.routing = false;
-        let r = disconnect_all(&mut self.router);
+    /// That PC's link dropped: its monitors leave the router, the cursor comes home if it was there.
+    fn on_link_gone(&mut self, idx: usize) {
+        let Some(i) = self.links.iter().position(|l| l.0 == idx) else { return };
+        let (_, pc, _) = self.links.remove(i);
+        self.routing = !self.links.is_empty();
+        let r = self.router.on_disconnected(&pc);
         self.execute(&r);
+    }
+
+    fn pc_of(&self, idx: usize) -> Option<String> {
+        self.links.iter().find(|l| l.0 == idx).map(|l| l.1.clone())
+    }
+
+    /// The order quick switch goes round: the game PC, then the PC table.
+    fn order(&self) -> Vec<String> {
+        std::iter::once(self.sh.pc_id.clone()).chain(self.links.iter().map(|l| l.1.clone())).collect()
     }
 
     fn handle_key(&mut self, e: KeyEvent) -> bool {
@@ -438,12 +508,26 @@ impl HookState {
         let hit = |k: &mut Option<(Hotkey, HotkeyMatcher)>, suspended: bool| !suspended && k.as_mut().is_some_and(|(_, m)| m.on_key(vk, e.down));
         let lock_hit = hit(&mut self.lock, self.keys_suspended);
         let quick_hit = hit(&mut self.quick, self.keys_suspended);
+        let mut pc_hit = None;
+        if !self.keys_suspended {
+            for (i, _, m) in &mut self.pc_keys {
+                if m.on_key(vk, e.down) && pc_hit.is_none() {
+                    pc_hit = Some(*i);
+                }
+            }
+        }
         if lock_hit {
             self.press_lock();
             return true;
         }
         if quick_hit {
             self.press_quick();
+            return true;
+        }
+        if let Some(i) = pc_hit {
+            if let Some(pc) = self.pc_of(i) {
+                self.press_switch(Some(&pc));
+            }
             return true;
         }
         let r = self.router.on_key(e.scan, e.extended, e.down, e.vk as u16);
@@ -471,15 +555,15 @@ impl HookState {
         self.execute(&r)
     }
 
-    fn send(&self, m: Message) {
-        if let Some(c) = &self.conn {
+    fn send_to(&self, pc_id: &str, m: Message) {
+        if let Some((_, _, c)) = self.links.iter().find(|l| l.1 == pc_id) {
             let _ = c.send(m); // closed links fail quietly; the connect loop notices
         }
     }
 
     fn execute(&mut self, r: &RouterResult) -> bool {
-        for (_, m) in &r.out {
-            self.send(m.clone()); // shortcut: one link, so every PC's messages go to it; per-PC links come with the host rewrite
+        for (pc, m) in &r.out {
+            self.send_to(pc, m.clone());
         }
         let d = &self.sh.desktop;
         for a in &r.local {
@@ -511,11 +595,16 @@ impl HookState {
             self.remote_lock_shown = self.router.remote_locked();
             self.sh.status(if self.remote_lock_shown {
                 HostStatus::Locked
-            } else if self.conn.is_none() {
+            } else if self.links.is_empty() {
                 HostStatus::Disconnected
             } else {
                 HostStatus::Connected
             });
+        }
+        // Relocking is for coming back from the PC it was locked on, not from a third one.
+        let active = self.router.active_pc_id();
+        if active != self.last_active && self.router.is_remote() && self.last_active != self.sh.pc_id {
+            self.relock_on_return = false;
         }
         // Back on the game PC by any path (quick switch, pushing an edge, disconnect): lock again for the game.
         if self.relock_on_return && !self.router.is_remote() && !self.sh.locked() {
@@ -526,15 +615,21 @@ impl HookState {
         r.block
     }
 
-    /// Tells the Stream Deck and the stream PC when the lock or the active PC changed.
+    /// Tells the Stream Deck and every receiving PC when the lock or the active PC changed.
     fn publish_state(&mut self) {
-        let s = BridgeState { connected: self.conn.is_some(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote() };
-        if self.last_state == Some(s) {
+        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote() };
+        let active = self.router.active_pc_id();
+        if self.last_state == Some(s) && self.last_active == active {
             return;
         }
         self.last_state = Some(s);
+        self.last_active = active.to_string();
         fire(&self.sh.on_bridge_state, s);
-        self.send(Message::PeerState { locked: s.locked, remote: s.remote });
+        for (_, pc, c) in &self.links {
+            // `remote` is "the cursor is on you", as with two PCs.
+            let _ = c.send(Message::PeerState { locked: s.locked, remote: *pc == self.last_active });
+            let _ = c.send(Message::ActivePc { pc_id: self.last_active.clone() });
+        }
     }
 
     /// Game PC: unhook entirely (games). Stream PC: keep routing but stop at its monitor edges.
@@ -551,11 +646,40 @@ impl HookState {
     }
 
     fn press_quick(&mut self) {
+        self.press_switch(None);
+    }
+
+    /// Quick switch (`None`: the next PC) or a jump to one PC.
+    fn press_switch(&mut self, target: Option<&str>) {
         // The lock follows the cursor: leaving a stream-PC lock arrives locked on the game PC.
         if self.router.remote_locked() {
             self.relock_on_return = true;
         }
-        self.quick_switch();
+        let r = self.switch(target);
+        self.jump(&r);
+    }
+
+    fn switch(&mut self, target: Option<&str>) -> RouterResult {
+        match target {
+            None => {
+                let order = self.order();
+                self.router.cycle(&order)
+            }
+            Some(pc) => self.router.switch_to(pc),
+        }
+    }
+
+    /// A receiving PC asked to switch (its PC key or Stream Deck): empty is quick switch.
+    fn on_switch_request(&mut self, pc_id: String) {
+        if !self.routing || self.keys_suspended {
+            return;
+        }
+        let target = (!pc_id.is_empty()).then_some(pc_id);
+        if self.sh.locked() {
+            self.leave_lock(None, target);
+        } else {
+            self.press_switch(target.as_deref());
+        }
     }
 
     /// The stream PC saw our lock or quick-switch key (its Stream Deck or keyboard): act as if pressed here.
@@ -572,15 +696,20 @@ impl HookState {
         }
     }
 
-    fn quick_switch(&mut self) {
-        let order = self.router.pc_ids();
-        let r = self.router.cycle(&order);
-        self.execute(&r);
+    /// Runs a switch and shows where the cursor landed: a ripple there, on whichever PC.
+    fn jump(&mut self, r: &RouterResult) {
+        let from = self.last_active.clone();
+        self.execute(r);
+        let to = self.router.active_pc_id().to_string();
+        if to == from {
+            return;
+        }
+        if self.router.is_remote() {
+            self.send_to(&to, Message::Highlight); // after CursorEnter, so the PC ripples where the cursor landed
+        }
         for a in &r.local {
-            match *a {
-                LocalAction::ParkAndHide { .. } => self.send(Message::Highlight), // after CursorEnter, so the stream PC ripples where the cursor landed
-                LocalAction::UnparkAndShow { os_x, os_y } => fire(&self.sh.on_ripple, (os_x, os_y)),
-                _ => {}
+            if let LocalAction::UnparkAndShow { os_x, os_y } = *a {
+                fire(&self.sh.on_ripple, (os_x, os_y));
             }
         }
     }
@@ -599,6 +728,11 @@ impl HookState {
                 (self.sh.notify)("가둔 동안 빠른 전환 키를 쓸 수 없어요. 다른 프로그램이 같은 키를 쓰고 있을 수 있어요.");
             }
         }
+        for (i, k, _) in &self.pc_keys {
+            if !self.hooks.register_hotkey(PC_HOTKEY_BASE + *i as i32, k) {
+                log::error(&format!("could not register the key {k} of PC {i} for the lock"));
+            }
+        }
         self.sh.locked.store(true, SeqCst);
         self.sh.status(HostStatus::Locked);
         self.publish_state();
@@ -610,42 +744,58 @@ impl HookState {
             return;
         }
         if id == QUICK_HOTKEY_ID {
-            if self.conn.is_none() {
-                return; // nowhere to go; stay locked
-            }
-            self.unlock();
-            // Ctrl/Alt went down while the hooks were off, so the router never saw them. Tell it, so entering the
-            // stream PC releases them here; otherwise the game keeps them pressed.
-            if let Some((quick_key, _)) = self.quick {
-                for vk in quick_key.physical_keys() {
-                    if let Some(sc) = self.sh.desktop.held_scan(vk) {
-                        self.router.on_key((sc & 0xFF) as u16, sc & 0xFF00 != 0, true, vk as u16);
-                    }
-                }
-            }
-            self.quick_switch();
-            self.relock_on_return = self.router.is_remote();
-            // Stay locked on the stream PC too: only the quick-switch key brings the cursor back, not an edge.
-            if self.router.is_remote() {
-                self.router.toggle_remote_lock();
-                self.execute(&RouterResult { block: true, out: vec![], local: vec![] });
-            }
+            let key = self.quick.as_ref().map(|(k, _)| *k);
+            self.leave_lock(key, None);
             return;
+        }
+        if let Some(&(i, key, _)) = self.pc_keys.iter().find(|(i, _, _)| PC_HOTKEY_BASE + *i as i32 == id) {
+            if let Some(pc) = self.pc_of(i) {
+                self.leave_lock(Some(key), Some(pc));
+            }
+            return; // that PC is not connected; stay locked
         }
         self.relock_on_return = false; // unlocked on purpose
         self.unlock();
     }
 
+    /// Quick switch (`target` `None`) or a PC jump while the game PC is locked; `key` is the hotkey that did it.
+    fn leave_lock(&mut self, key: Option<Hotkey>, target: Option<String>) {
+        if self.links.is_empty() {
+            return; // nowhere to go; stay locked
+        }
+        self.unlock();
+        // Ctrl/Alt went down while the hooks were off, so the router never saw them. Tell it, so entering the
+        // receiving PC releases them here; otherwise the game keeps them pressed.
+        if let Some(key) = key {
+            for vk in key.physical_keys() {
+                if let Some(sc) = self.sh.desktop.held_scan(vk) {
+                    self.router.on_key((sc & 0xFF) as u16, sc & 0xFF00 != 0, true, vk as u16);
+                }
+            }
+        }
+        let r = self.switch(target.as_deref());
+        self.jump(&r);
+        self.relock_on_return = self.router.is_remote();
+        // Stay locked on that PC too: only a switch key brings the cursor back, not an edge.
+        if self.router.is_remote() {
+            self.router.toggle_remote_lock();
+            self.execute(&RouterResult { block: true, out: vec![], local: vec![] });
+        }
+    }
+
     fn unlock(&mut self) {
         self.hooks.unregister_hotkey(LOCK_HOTKEY_ID);
         self.hooks.unregister_hotkey(QUICK_HOTKEY_ID);
+        for (i, _, _) in &self.pc_keys {
+            self.hooks.unregister_hotkey(PC_HOTKEY_BASE + *i as i32);
+        }
         self.reset_keys();
         // The router saw no moves while locked; start from where the cursor is now.
         let (x, y) = self.sh.desktop.cursor_pos();
         self.router.resync(x, y);
         self.hooks.hook_up();
         self.sh.locked.store(false, SeqCst);
-        self.sh.status(if self.conn.is_none() { HostStatus::Disconnected } else { HostStatus::Connected });
+        self.sh.status(if self.links.is_empty() { HostStatus::Disconnected } else { HostStatus::Connected });
         self.publish_state();
     }
 }
@@ -666,15 +816,21 @@ impl HostService {
 
     pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, desktop: Arc<dyn Desktop>, hooks: HookFactory) -> HostService {
         let placements = cfg.placements.clone();
+        let port = u16::try_from(cfg.port).unwrap_or_default();
+        let slots = links::dedup(Peers::from_config(&cfg).0, port)
+            .into_iter()
+            .map(|peer| PcSlot { peer, status: PcStatus::NoAnswer, pc_id: None, old_notified: false })
+            .collect();
         let sh = Shared {
             cfg,
             notify,
             desktop,
             pc_id: mb_win::monitors::computer_name(),
             hooks: Mutex::new(None),
-            conn: Mutex::new(None),
-            handshaking: Mutex::new(None),
-            layout: Mutex::new(LayoutState { current: None, placements, remote: Vec::new(), missing_notified: HashSet::new() }),
+            links: Mutex::new(Vec::new()),
+            slots: Mutex::new(slots),
+            handshaking: Mutex::new(HashMap::new()),
+            layout: Mutex::new(LayoutState { current: None, placements, remote: BTreeMap::new(), missing_notified: HashSet::new() }),
             locked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop_loops: Mutex::new(Vec::new()),
@@ -696,11 +852,11 @@ impl HostService {
     pub fn on_bridge_state(&self, cb: impl Fn(BridgeState) + Send + Sync + 'static) {
         let _ = self.sh.on_bridge_state.set(Box::new(cb));
     }
-    /// The stream PC's build (`Hello`).
+    /// A receiving PC's build (`Hello`).
     pub fn on_peer_build(&self, cb: impl Fn(String) + Send + Sync + 'static) {
         let _ = self.sh.on_peer_build.set(Box::new(cb));
     }
-    /// Every other message from the stream PC (clipboard, files, ...).
+    /// Every other message from a receiving PC (clipboard, files, ...).
     pub fn on_message(&self, cb: impl Fn(Message) + Send + Sync + 'static) {
         let _ = self.sh.on_message.set(Box::new(cb));
     }
@@ -725,6 +881,8 @@ impl HostService {
             l
         };
         let (x, y) = self.sh.desktop.cursor_pos();
+        let peers: Vec<Peer> = lock(&self.sh.slots).iter().map(|s| s.peer.clone()).collect();
+        let pc_keys = peers.iter().enumerate().filter_map(|(i, p)| Hotkey::parse(&p.hotkey).map(|k| (i, k, HotkeyMatcher::new(k)))).collect();
         let (sh, h) = (self.sh.clone(), hooks.clone());
         hooks.invoke(Box::new(move || {
             if !sh.has_host_monitor(&layout) {
@@ -735,10 +893,12 @@ impl HostService {
             let st = HookState {
                 lock: key(&sh.cfg.lock_hotkey),
                 quick: key(&sh.cfg.quick_switch_hotkey),
+                pc_keys,
                 router: InputRouter::new(layout, &sh.pc_id, vp(x, y)),
+                last_active: sh.pc_id.clone(),
                 sh,
                 hooks: h,
-                conn: None,
+                links: Vec::new(),
                 routing: false,
                 remote_lock_shown: false,
                 keys_suspended: false,
@@ -751,11 +911,11 @@ impl HostService {
                 }
             });
         }));
-        for peer in Peers::from_config(&self.sh.cfg).0 {
+        for (idx, peer) in peers.into_iter().enumerate() {
             let (tx, rx) = mpsc::channel();
             lock(&self.sh.stop_loops).push(tx);
             let sh = self.sh.clone();
-            if let Err(e) = thread::Builder::new().name("MonitorBridge connect".into()).spawn(move || connect_loop(sh, peer, rx)) {
+            if let Err(e) = thread::Builder::new().name("MonitorBridge connect".into()).spawn(move || connect_loop(sh, idx, peer, rx)) {
                 log::error(&format!("connect thread: {e}"));
             }
         }
@@ -766,16 +926,17 @@ impl HostService {
         }
     }
 
-    /// Ends the connection and the loops, sends the cursor home and removes the hooks. Safe to call twice.
+    /// Ends the links and the loops, sends the cursor home and removes the hooks. Safe to call twice.
     pub fn stop(&self) {
         if self.sh.stopped.swap(true, SeqCst) {
             return;
         }
         lock(&self.sh.stop_loops).clear();
-        if let Some(s) = lock(&self.sh.handshaking).take() {
+        for (_, s) in lock(&self.sh.handshaking).drain() {
             let _ = s.shutdown(Shutdown::Both);
         }
-        if let Some(c) = lock(&self.sh.conn).clone() {
+        let conns: Vec<_> = lock(&self.sh.links).iter().map(|l| l.conn.clone()).collect();
+        for c in conns {
             c.close();
         }
         let hooks = lock(&self.sh.hooks).take();
@@ -795,14 +956,28 @@ impl HostService {
         self.sh.desktop.restore_cursor();
     }
 
-    /// The current arrangement, stream PC monitors included (C# `Layout`); `None` before `start`.
+    /// The current arrangement, receiving PCs' monitors included (C# `Layout`); `None` before `start`.
     /// Takes only the layout lock, which hook callbacks never take.
     pub fn layout(&self) -> Option<VirtualLayout> {
         lock(&self.sh.layout).current.clone()
     }
 
-    pub fn connection(&self) -> Option<Arc<PeerConnection>> {
-        lock(&self.sh.conn).clone()
+    /// Every live link, with the receiving PC's pc_id once known, in the order they connected.
+    pub fn connections(&self) -> Vec<(Option<String>, Arc<PeerConnection>)> {
+        lock(&self.sh.links).iter().map(|l| (l.pc_id.clone(), l.conn.clone())).collect()
+    }
+
+    /// Sends to that PC's link; false when it is not connected.
+    #[allow(dead_code)] // for the per-PC clipboard and files (task 6)
+    pub fn send_to(&self, pc_id: &str, m: Message) -> bool {
+        let conn = lock(&self.sh.links).iter().find(|l| l.pc_id.as_deref() == Some(pc_id)).map(|l| l.conn.clone());
+        conn.is_some_and(|c| c.send(m).is_ok())
+    }
+
+    /// Each PC of the table (one per endpoint) with how it is doing, for the settings window.
+    #[allow(dead_code)] // for the settings window's PC table (task 8)
+    pub fn pc_statuses(&self) -> Vec<(String, PcStatus)> {
+        lock(&self.sh.slots).iter().map(|s| (s.peer.address.clone(), s.status)).collect()
     }
 
     /// Rebuilds the layout (new placements from the settings window, or `None` to just re-read monitors).
@@ -849,7 +1024,7 @@ impl Drop for HostService {
     }
 }
 
-/// The one link is gone: every remote PC's monitors leave the layout, and the cursor comes home if it was away.
+/// Stopping: every receiving PC's monitors leave the router, and the cursor comes home if it was away.
 fn disconnect_all(router: &mut InputRouter) -> RouterResult {
     let mut r = RouterResult { block: false, out: vec![], local: vec![] };
     for pc in router.pc_ids().into_iter().skip(1) {
@@ -864,6 +1039,8 @@ fn disconnect_all(router: &mut InputRouter) -> RouterResult {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use mb_core::config::PcConfig;
+    use mb_core::protocol::messages::PcEntry;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
@@ -878,6 +1055,8 @@ pub(crate) mod tests {
     /// Runs jobs on its own thread like the real hook thread; events are fed by the test.
     struct FakeHooks {
         tx: Mutex<Sender<Job>>,
+        /// Ids of the system hotkeys registered now.
+        registered: Mutex<Vec<i32>>,
     }
 
     impl FakeHooks {
@@ -888,7 +1067,7 @@ pub(crate) mod tests {
                     job();
                 }
             });
-            Arc::new(FakeHooks { tx: Mutex::new(tx) })
+            Arc::new(FakeHooks { tx: Mutex::new(tx), registered: Mutex::new(Vec::new()) })
         }
         /// Runs `f` on the fake hook thread after everything queued so far.
         fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -909,10 +1088,13 @@ pub(crate) mod tests {
         }
         fn hook_up(&self) {}
         fn unhook(&self) {}
-        fn register_hotkey(&self, _id: i32, _h: &Hotkey) -> bool {
+        fn register_hotkey(&self, id: i32, _h: &Hotkey) -> bool {
+            self.registered.lock().unwrap().push(id);
             true
         }
-        fn unregister_hotkey(&self, _id: i32) {}
+        fn unregister_hotkey(&self, id: i32) {
+            self.registered.lock().unwrap().retain(|x| *x != id);
+        }
     }
 
     /// One 1920x1080 monitor at 0,0; records cursor calls instead of making them.
@@ -977,11 +1159,19 @@ pub(crate) mod tests {
         ONCE.call_once(|| mb_core::log::set_path(std::env::temp_dir().join(format!("mb-app-test-{}.log", std::process::id()))));
     }
 
+    fn pc(name: &str, port: u16, hotkey: &str) -> PcConfig {
+        PcConfig { name: name.into(), address: format!("127.0.0.1:{port}"), hotkey: hotkey.into() }
+    }
+
     fn start_host(port: u16, password: &str, enhanced: bool) -> Fx {
+        // The port is in the address, so this also covers `Peer::endpoint`; `cfg.port` stays the default.
+        start_host_pcs(vec![pc("송출컴", port, "")], password, enhanced)
+    }
+
+    fn start_host_pcs(pcs: Vec<PcConfig>, password: &str, enhanced: bool) -> Fx {
         quiet_log();
         let mut cfg = AppConfig::default();
-        // The port is in the address, so this also covers `Peer::endpoint`; `cfg.port` stays the default.
-        cfg.pcs = vec![mb_core::config::PcConfig { name: "송출컴".into(), address: format!("127.0.0.1:{port}"), hotkey: String::new() }];
+        cfg.pcs = pcs;
         cfg.password = password.into();
         cfg.enhanced_security = enhanced;
         let (tx, events) = mpsc::channel::<Ev>();
@@ -1140,7 +1330,7 @@ pub(crate) mod tests {
         let server = Server::start("pw", false);
         let fx = start_host(server.port, "pw", false);
         wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
-        assert!(fx.host.connection().is_some());
+        assert_eq!(fx.host.connections().len(), 1);
         // CompatPeer echoes every message: the first two back are the first two we sent.
         let seen = wait_for(&fx.events, 10, |e| matches!(e, Ev::Build(_)));
         let first: Vec<_> = seen.into_iter().filter(|e| matches!(e, Ev::Msg(_) | Ev::Build(_))).take(2).collect();
@@ -1189,7 +1379,7 @@ pub(crate) mod tests {
         wait_for(&fx.events, 30, |e| *e == Ev::Status(HostStatus::Connected));
         // The echo peer sends our own monitor list back: a stream PC monitor appears right of ours.
         let stream = MonitorInfo { pc_id: "STREAM-TEST".into(), device_name: r"\\.\DISPLAY1".into(), width: 1920, height: 1080, os_x: 0, os_y: 0, scale: 1.0 };
-        let conn = fx.host.connection().unwrap();
+        let conn = fx.host.connections()[0].1.clone();
         conn.send(Message::MonitorList(vec![stream])).unwrap();
         conn.send(Message::Highlight).unwrap(); // echoed after the list, so the layout is queued by then
         wait_for(&fx.events, 10, |e| *e == Ev::Msg(Message::Highlight));
@@ -1233,7 +1423,265 @@ pub(crate) mod tests {
         server.restart();
         wait_for(&fx.events, 15, |e| *e == Ev::Status(HostStatus::Disconnected));
         wait_for(&fx.events, 20, |e| *e == Ev::Status(HostStatus::Connected));
-        assert!(fx.host.connection().is_some());
+        assert_eq!(fx.host.connections().len(), 1);
+        fx.host.stop();
+    }
+
+    // ---- several receiving PCs ----
+
+    fn rx_monitor(pc_id: &str) -> MonitorInfo {
+        MonitorInfo { pc_id: pc_id.into(), device_name: r"\\.\DISPLAY1".into(), width: 1920, height: 1080, os_x: 0, os_y: 0, scale: 1.0 }
+    }
+
+    /// A receiving PC on its own 127.0.0.1 port: sends its monitor list (then `PeerName` when it is a new build),
+    /// then `Hello`, and records what it gets. `hang_up` drops the link and refuses later handshakes.
+    struct FakeRx {
+        port: u16,
+        dead: Arc<AtomicBool>,
+        conn: Arc<Mutex<Option<Arc<PeerConnection>>>>,
+        got: Arc<Mutex<Vec<Message>>>,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeRx {
+        fn start(pc_id: &str, new_build: bool) -> FakeRx {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let rx = FakeRx { port, dead: Arc::default(), conn: Arc::default(), got: Arc::default(), handshakes: Arc::default() };
+            let (dead, slot, got, n, pc_id) = (rx.dead.clone(), rx.conn.clone(), rx.got.clone(), rx.handshakes.clone(), pc_id.to_string());
+            thread::spawn(move || {
+                for tcp in l.incoming() {
+                    let Ok(tcp) = tcp else { continue };
+                    if dead.load(SeqCst) {
+                        continue; // hung up: the handshake fails, like a PC that is off
+                    }
+                    let Ok(ch) = SecureChannel::accept(tcp, "pw", false) else { continue };
+                    n.fetch_add(1, SeqCst);
+                    let c = PeerConnection::new(ch, PING, LINK_TIMEOUT);
+                    *slot.lock().unwrap() = Some(c.clone());
+                    let _ = c.send(Message::MonitorList(vec![rx_monitor(&pc_id)]));
+                    if new_build {
+                        let _ = c.send(Message::PeerName { pc_id: pc_id.clone() });
+                    }
+                    let _ = c.send(Message::Hello { build: "0.8.0+old".into() });
+                    let got = got.clone();
+                    thread::spawn(move || c.run(|m| got.lock().unwrap().push(m)));
+                }
+            });
+            rx
+        }
+
+        fn hang_up(&self) {
+            self.dead.store(true, SeqCst);
+            if let Some(c) = self.conn.lock().unwrap().take() {
+                c.close();
+            }
+        }
+
+        fn send(&self, m: Message) {
+            self.conn.lock().unwrap().as_ref().expect("connected").send(m).unwrap();
+        }
+
+        fn has(&self, pred: impl Fn(&Message) -> bool) -> bool {
+            self.got.lock().unwrap().iter().any(pred)
+        }
+
+        fn wait(&self, what: &str, pred: impl Fn(&Message) -> bool) {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !self.has(&pred) {
+                assert!(Instant::now() < end, "{what}: got {:?}", self.got.lock().unwrap());
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn clear(&self) {
+            self.got.lock().unwrap().clear();
+        }
+    }
+
+    impl Drop for FakeRx {
+        fn drop(&mut self) {
+            self.hang_up();
+        }
+    }
+
+    fn wait_until(what: &str, secs: u64, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while !f() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn statuses(fx: &Fx) -> Vec<PcStatus> {
+        fx.host.pc_statuses().into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Waits until every PC is connected and its monitor is in the layout (and so in the router: same queue).
+    fn wait_all_in_layout(fx: &Fx, ids: &[&str]) {
+        wait_until("every PC connected and in the layout", 20, || {
+            let in_layout = fx.host.layout().is_some_and(|l| ids.iter().all(|id| l.monitors.iter().any(|m| m.info.pc_id == *id)));
+            in_layout && statuses(fx).iter().all(|s| *s == PcStatus::Connected)
+        });
+        fx.hooks.run(|| ());
+    }
+
+    fn quick(fx: &Fx) {
+        fx.hooks.key(0x11, 0x1D, true);
+        fx.hooks.key(0x12, 0x38, true);
+        assert!(fx.hooks.key(0xC0, 0x29, true), "quick switch key is swallowed");
+        fx.hooks.key(0xC0, 0x29, false);
+        fx.hooks.key(0x12, 0x38, false);
+        fx.hooks.key(0x11, 0x1D, false);
+    }
+
+    fn enter(m: &Message) -> bool {
+        matches!(m, Message::CursorEnter { .. })
+    }
+
+    fn three() -> (FakeRx, FakeRx, FakeRx, Fx) {
+        let (r1, r2, r3) = (FakeRx::start("RX1", true), FakeRx::start("RX2", true), FakeRx::start("RX3", true));
+        let fx = start_host_pcs(vec![pc("하나", r1.port, ""), pc("둘", r2.port, "Ctrl+Alt+D2"), pc("셋", r3.port, "")], "pw", false);
+        wait_all_in_layout(&fx, &["RX1", "RX2", "RX3"]);
+        (r1, r2, r3, fx)
+    }
+
+    #[test]
+    fn connects_to_three_receivers() {
+        let (r1, r2, r3, fx) = three();
+        let addrs: Vec<String> = fx.host.pc_statuses().into_iter().map(|(a, _)| a).collect();
+        assert_eq!(addrs, [&r1, &r2, &r3].map(|r| format!("127.0.0.1:{}", r.port)));
+        let l = fx.host.layout().unwrap();
+        assert_eq!(l.monitors.len(), 4, "{:?}", l.monitors);
+        assert_eq!(fx.host.connections().len(), 3);
+        assert!(fx.host.connections().iter().all(|(id, _)| id.is_some()));
+        assert!(fx.host.send_to("RX2", Message::Highlight));
+        r2.wait("send_to reaches that PC only", |m| *m == Message::Highlight);
+        assert!(!r1.has(|m| *m == Message::Highlight) && !r3.has(|m| *m == Message::Highlight));
+        let seen = drain(&fx.events, 200);
+        assert!(seen.contains(&Ev::Status(HostStatus::Connected)), "{seen:?}");
+        fx.host.stop();
+    }
+
+    #[test]
+    fn one_receiver_drops_others_stay() {
+        let (r1, r2, r3, fx) = three();
+        drain(&fx.events, 100);
+        r2.hang_up();
+        wait_until("only the middle PC stops answering", 15, || statuses(&fx) == [PcStatus::Connected, PcStatus::NoAnswer, PcStatus::Connected]);
+        // Its monitor leaves the layout but keeps its spot in the placements.
+        let seen = wait_for(&fx.events, 10, |e| matches!(e, Ev::Placements(_)));
+        let Some(Ev::Placements(p)) = seen.last() else { unreachable!() };
+        assert!(p.iter().any(|p| p.key == r"RX2/\\.\DISPLAY1"), "{p:?}");
+        assert!(!fx.host.layout().unwrap().monitors.iter().any(|m| m.info.pc_id == "RX2"));
+        assert!(!seen.contains(&Ev::Status(HostStatus::Disconnected)), "{seen:?}");
+        fx.hooks.run(|| ());
+        // Quick switch still goes round the PCs that are left: game -> RX1 -> RX3.
+        quick(&fx);
+        r1.wait("RX1 entered", enter);
+        quick(&fx);
+        r3.wait("RX3 entered, skipping RX2", enter);
+        assert!(!r2.has(enter));
+        fx.host.stop();
+    }
+
+    #[test]
+    fn duplicate_pc_id_is_refused() {
+        let (r1, r2) = (FakeRx::start("SAME", true), FakeRx::start("SAME", true));
+        let fx = start_host_pcs(vec![pc("하나", r1.port, ""), pc("둘", r2.port, "")], "pw", false);
+        wait_until("one PC connected, the other refused", 20, || {
+            let mut s = statuses(&fx);
+            s.sort_by_key(|s| *s as u8);
+            s == [PcStatus::Connected, PcStatus::DuplicateName]
+        });
+        thread::sleep(Duration::from_millis(300));
+        let l = fx.host.layout().unwrap();
+        assert_eq!(l.monitors.iter().filter(|m| m.info.pc_id == "SAME").count(), 1);
+        assert_eq!(fx.host.connections().len(), 1);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn same_endpoint_is_connected_once() {
+        let r = FakeRx::start("RX1", true);
+        let fx = start_host_pcs(vec![pc("하나", r.port, ""), pc("둘", r.port, "")], "pw", false);
+        wait_all_in_layout(&fx, &["RX1"]);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(r.handshakes.load(SeqCst), 1);
+        assert_eq!(fx.host.pc_statuses().len(), 1);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn pc_list_only_to_new_builds() {
+        let (old, new) = (FakeRx::start("OLD", false), FakeRx::start("NEW", true));
+        let fx = start_host_pcs(vec![pc("옛PC", old.port, ""), pc("새PC", new.port, "Ctrl+Alt+D2")], "pw", false);
+        wait_all_in_layout(&fx, &["OLD", "NEW"]);
+        let game = mb_win::monitors::computer_name();
+        let entry = |id: &str, name: &str, hotkey: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: hotkey.into() };
+        let full = vec![entry(&game, "게임컴", ""), entry("OLD", "옛PC", ""), entry("NEW", "새PC", "Ctrl+Alt+D2")];
+        new.wait("the full PC list", |m| *m == Message::PcList(full.clone()));
+        thread::sleep(Duration::from_millis(300));
+        assert!(!old.has(|m| matches!(m, Message::PcList(_))));
+        let notes: Vec<_> = drain(&fx.events, 300).into_iter().filter_map(|e| if let Ev::Notify(n) = e { Some(n) } else { None }).collect();
+        assert_eq!(notes, vec!["옛PC은 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요.".to_string()]);
+        // Both hear which PC is active, and PeerState says remote only to the PC the cursor is on.
+        old.wait("ActivePc", |m| *m == Message::ActivePc { pc_id: game.clone() });
+        new.wait("ActivePc", |m| *m == Message::ActivePc { pc_id: game.clone() });
+        old.clear();
+        new.clear();
+        quick(&fx);
+        new.wait("NEW told it is not active", |m| *m == Message::PeerState { locked: false, remote: false });
+        old.wait("OLD told it is active", |m| *m == Message::PeerState { locked: false, remote: true });
+        new.wait("ActivePc OLD", |m| *m == Message::ActivePc { pc_id: "OLD".into() });
+        fx.host.stop();
+    }
+
+    #[test]
+    fn switch_request_jumps() {
+        let (r1, r2, r3, fx) = three();
+        r3.send(Message::SwitchRequest { pc_id: "RX2".into() });
+        r2.wait("RX2 entered", enter);
+        assert!(!r1.has(enter));
+        // Receiver to receiver: the arriving PC ripples too.
+        r3.send(Message::SwitchRequest { pc_id: "RX1".into() });
+        r1.wait("RX1 entered", enter);
+        r1.wait("RX1 highlights", |m| *m == Message::Highlight);
+        r2.wait("RX2 left", |m| *m == Message::CursorLeave);
+        r2.clear();
+        // Empty: the next PC in table order.
+        r3.send(Message::SwitchRequest { pc_id: String::new() });
+        r2.wait("RX2 entered again", enter);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn pc_hotkey_jumps() {
+        let (r1, r2, _r3, fx) = three();
+        fx.hooks.key(0x11, 0x1D, true);
+        fx.hooks.key(0x12, 0x38, true);
+        assert!(fx.hooks.key(0x32, 0x03, true), "the PC key is swallowed");
+        fx.hooks.key(0x32, 0x03, false);
+        fx.hooks.key(0x12, 0x38, false);
+        fx.hooks.key(0x11, 0x1D, false);
+        r2.wait("RX2 entered", enter);
+        assert!(!r1.has(enter));
+        // Back home, lock the game PC: the hooks are off, so the PC keys become system hotkeys.
+        quick(&fx); // RX2 -> RX3
+        quick(&fx); // RX3 -> game
+        r2.clear();
+        assert!(fx.hooks.key(0x91, 0x46, true), "lock key");
+        fx.hooks.run(|| ());
+        let id = PC_HOTKEY_BASE + 1;
+        assert!(fx.hooks.registered.lock().unwrap().contains(&id), "{:?}", fx.hooks.registered.lock().unwrap());
+        fx.hooks.run(move || hook_hotkey(id));
+        r2.wait("RX2 entered from the lock", enter);
+        assert!(!fx.hooks.registered.lock().unwrap().contains(&id));
+        // Locked on RX2; going on to RX3 and then home does not lock the game PC again (that is only for coming back from RX2).
+        quick(&fx);
+        quick(&fx);
+        fx.hooks.run(|| ());
+        assert!(!fx.hooks.registered.lock().unwrap().contains(&LOCK_HOTKEY_ID));
         fx.host.stop();
     }
 }
