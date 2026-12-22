@@ -155,10 +155,15 @@ impl Shared {
             return;
         }
         log::info(&format!("PC {idx} runs an older build ({build}): no PC list"));
-        let name = lock(&self.slots).get_mut(idx).filter(|s| !s.old_notified).map(|s| {
-            s.old_notified = true;
-            s.peer.name.clone()
-        });
+        // With one receiving PC there is no PC list to miss: no notice, as in 0.8.0.
+        let name = {
+            let mut slots = lock(&self.slots);
+            let many = slots.len() >= 2;
+            slots.get_mut(idx).filter(|s| many && !s.old_notified).map(|s| {
+                s.old_notified = true;
+                s.peer.name.clone()
+            })
+        };
         if let Some(name) = name {
             (self.notify)(&format!("{name}은 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요."));
         }

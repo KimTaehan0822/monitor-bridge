@@ -1821,6 +1821,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn one_old_receiver_gets_no_old_build_notice() {
+        let old = FakeRx::start("OLD", false);
+        let fx = start_host_pcs(vec![pc("송출컴", old.port, "")], "pw", false);
+        wait_all_in_layout(&fx, &["OLD"]);
+        old.wait("Hello reached the game PC (it answers with ActivePc)", |m| matches!(m, Message::ActivePc { .. }));
+        thread::sleep(Duration::from_millis(300));
+        let notes: Vec<_> = drain(&fx.events, 300).into_iter().filter(|e| matches!(e, Ev::Notify(_))).collect();
+        assert!(notes.is_empty(), "two PCs see what 0.8.0 showed: {notes:?}");
+        fx.host.stop();
+    }
+
+    #[test]
     fn switch_request_jumps() {
         let (r1, r2, r3, fx) = three();
         r3.send(Message::SwitchRequest { pc_id: "RX2".into() });
