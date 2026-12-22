@@ -208,7 +208,7 @@ fn compat_old_peer_ignores_new_messages() {
 
     let pc = || "stream".to_string();
     for m in [
-        Message::PcList(vec![PcEntry { pc_id: pc(), name: "방송 PC".into(), hotkey: String::new() }]),
+        Message::PcList(vec![PcEntry { pc_id: pc(), name: "방송 PC".into(), hotkey: String::new(), address: "192.168.0.5".into() }]),
         Message::SwitchRequest { pc_id: pc() },
         Message::ActivePc { pc_id: pc() },
         Message::RelayedOffer { from_pc_id: pc(), id: [7; 16], count: 1, total_bytes: 2, first_name: "a.txt".into() },

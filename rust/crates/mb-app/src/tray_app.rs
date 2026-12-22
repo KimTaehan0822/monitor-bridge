@@ -6,7 +6,7 @@
 //! arrive on their own threads and `post` their work to it. Slint callbacks also `post`, so the app is never borrowed
 //! twice.
 
-use crate::clipboard_sync::ClipboardSync;
+use crate::clipboard_sync::{ClipboardSync, Link, Opener};
 use crate::host::{HostService, HostStatus, BUILD};
 use crate::receiver::ReceiverService;
 use crate::settings_view::{self, n0, Outcome, Saved, SettingsLive, ThemeChoice, MAX_FILE_LIMIT_MB};
@@ -168,43 +168,45 @@ impl VisibleProgress {
     }
 }
 
-/// What the other PC said it runs (`Hello`), tied to the connection it came on. Hello arrives right after connect,
-/// before the 1 s tick notices the new connection, so the tick forgets it only for a different connection.
+/// What each other PC said it runs (`Hello`), tied to the connection it came on. Hello arrives right after connect,
+/// before the 1 s tick notices the new connection, so the tick forgets only connections that are gone.
 #[derive(Default)]
 pub struct PeerBuild {
-    conn: usize,
-    build: Option<String>,
-    warned: bool,
+    /// Connection (its pointer), build, notice shown.
+    links: Vec<(usize, String, bool)>,
 }
 
 impl PeerBuild {
-    /// Hello on connection `conn` (its pointer); true when the version notice should show (once per connection).
+    /// Hello on connection `conn`; true when the version notice should show (once per connection).
     pub fn hello(&mut self, conn: usize, build: String, own: &str) -> bool {
-        if self.conn != conn {
-            self.conn = conn;
-            self.warned = false;
-        }
         let differs = build != own;
-        self.build = Some(build);
-        let notice = differs && !self.warned;
-        self.warned |= differs;
-        notice
-    }
-
-    /// The tick saw this connection (0 = none).
-    pub fn connection(&mut self, conn: usize) {
-        if self.conn != conn {
-            *self = PeerBuild { conn, ..Default::default() };
+        match self.links.iter_mut().find(|l| l.0 == conn) {
+            Some(l) => {
+                let notice = differs && !l.2;
+                l.1 = build;
+                l.2 |= differs;
+                notice
+            }
+            None => {
+                self.links.push((conn, build, differs));
+                differs
+            }
         }
     }
 
+    /// The tick's live connections: the others are forgotten.
+    pub fn connections(&mut self, live: &[usize]) {
+        self.links.retain(|l| live.contains(&l.0));
+    }
+
+    // shortcut: the tray menu shows the first link's build only; per-PC builds belong in the PC table (task 8).
     pub fn build(&self) -> Option<&str> {
-        self.build.as_deref()
+        self.links.first().map(|l| l.1.as_str())
     }
 }
 
-fn conn_id(c: Option<&Arc<PeerConnection>>) -> usize {
-    c.map_or(0, |c| Arc::as_ptr(c) as usize)
+fn conn_id(c: &Arc<PeerConnection>) -> usize {
+    Arc::as_ptr(c) as usize
 }
 
 /// True the first time a release is seen; remembers it in `path` (C# update-seen.txt).
@@ -278,17 +280,17 @@ enum Service {
 }
 
 impl Service {
-    /// Every link (the game PC has one per receiving PC).
-    fn connections(&self) -> Vec<Arc<PeerConnection>> {
+    /// Every accepted link (the game PC has one per receiving PC); a receiver calls the game PC "".
+    fn connections(&self) -> Vec<Link> {
         match self {
-            Service::Host(h) => h.connections().into_iter().filter_map(|(id, c)| id.map(|_| c)).collect(), // accepted links only
-            Service::Receiver(r) => r.connection().into_iter().collect(),
+            Service::Host(h) => h.named_links(),
+            Service::Receiver(r) => r.connection().into_iter().map(|c| (String::new(), c, false)).collect(),
         }
     }
 
-    // shortcut: the tray follows the first live link only (version notice, transfer reset, settings on connect); per-PC status comes with the PC table.
+    /// The first live link: "connected" in the settings window.
     fn connection(&self) -> Option<Arc<PeerConnection>> {
-        self.connections().into_iter().find(|c| !c.is_closed())
+        self.connections().into_iter().map(|(_, c, _)| c).find(|c| !c.is_closed())
     }
 }
 
@@ -296,7 +298,6 @@ impl Service {
 struct Live {
     service: Service,
     clip: Arc<ClipboardSync>,
-    peer: &'static str,
 }
 
 type LiveSlot = Arc<Mutex<Option<Live>>>;
@@ -338,7 +339,6 @@ struct App {
     click: Click,
     admin_notified: bool,
     started: bool,
-    last_conn: Option<Arc<PeerConnection>>,
     peer_build: PeerBuild,
     visible: Rc<RefCell<VisibleProgress>>,
     settings: Option<settings_view::Opened>,
@@ -421,7 +421,6 @@ impl App {
             click: Click::Nothing,
             admin_notified: false,
             started: false,
-            last_conn: None,
             peer_build: PeerBuild::default(),
             visible: Rc::new(RefCell::new(VisibleProgress::default())),
             settings: None,
@@ -533,7 +532,12 @@ impl App {
         // Called under the file transfer's lock: only clones out of a short lock.
         let conn = Box::new(move || live(&slot).map(|l| l.service.connections()).unwrap_or_default());
         let (l, s) = (self.limit_mb.clone(), self.speed_mbps.clone());
-        let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box()));
+        // A receiver fetches another receiver's files over a file link straight to it (the game PC never relays them).
+        let opener: Option<Box<Opener>> = (role == Role::Receiver).then(|| {
+            let (port, password, enhanced) = (u16::try_from(self.cfg.port).unwrap_or_default(), self.cfg.password.clone(), self.cfg.enhanced_security);
+            Box::new(move |address: &str| crate::links::open(address, crate::links::file_port(port), &password, enhanced)) as Box<Opener>
+        });
+        let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
         let cfg = Arc::new(self.cfg.clone());
         let service = if role == Role::Host {
@@ -542,9 +546,11 @@ impl App {
             h.on_status(|s| post(move |app| app.set_status(s)));
             let p = self.pipe.clone();
             h.on_bridge_state(move |s| p.publish(&s));
-            h.on_peer_build(|b| post(move |app| app.on_peer_build(b)));
+            h.on_peer_build(|(c, b)| post(move |app| app.on_peer_build(conn_id(&c), b)));
             let c = clip.clone();
-            h.on_message(move |m| c.on_message(m));
+            h.on_message(move |(pc, m)| c.on_message(&pc, m));
+            let c = clip.clone();
+            h.on_pc_list(move |list| c.set_pcs(list));
             h.on_ripple(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
             h.on_placements_changed(|p| post(move |app| app.on_placements(p)));
             Service::Host(h)
@@ -558,14 +564,18 @@ impl App {
             r.on_connected(|c| post(move |app| app.set_status(if c { HostStatus::Connected } else { HostStatus::Disconnected })));
             let p = self.pipe.clone();
             r.on_bridge_state(move |s| p.publish(&s));
-            r.on_peer_build(|b| post(move |app| app.on_peer_build(b)));
+            r.on_peer_build(|(c, b)| post(move |app| app.on_peer_build(conn_id(&c), b)));
             let c = clip.clone();
-            r.on_message(move |m| c.on_message(m));
+            r.on_message(move |m| c.on_message("", m));
+            let c = clip.clone();
+            r.on_pc_list(move |list| c.set_pcs(list));
+            let c = clip.clone();
+            r.on_file_link(move |link| c.on_file_link(link));
             // The game PC already moved the cursor here.
             r.on_highlight(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
             Service::Receiver(r)
         };
-        set_live(&self.live, Some(Live { service: service.clone(), clip, peer }));
+        set_live(&self.live, Some(Live { service: service.clone(), clip }));
         match &service {
             Service::Host(h) => h.start(self.cfg.start_locked && !self.started),
             Service::Receiver(r) => {
@@ -653,27 +663,13 @@ impl App {
         self.refresh_tooltip();
     }
 
-    /// Every second: notice connection changes and refresh the transfer line in the tray tooltip.
+    /// Every second: notice link changes (per PC: a gone link ends its transfers, a new one gets our settings) and
+    /// refresh the transfer line in the tray tooltip.
     fn on_tick(&mut self) {
-        let conn = live(&self.live).and_then(|l| l.service.connection()).filter(|c| !c.is_closed());
-        // Compare the connection object, not a flag: a drop and reconnect inside one second is still a new link.
-        let same = match (&conn, &self.last_conn) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            let clip = self.clip();
-            if self.last_conn.is_some() {
-                if let Some(c) = &clip {
-                    c.on_disconnected();
-                }
-            }
-            self.peer_build.connection(conn_id(conn.as_ref()));
-            self.last_conn = conn.clone();
-            if let (Some(_), Some(c)) = (conn, clip) {
-                c.send_settings();
-            }
+        if let Some(l) = live(&self.live) {
+            l.clip.check_links();
+            let ids: Vec<usize> = l.service.connections().iter().filter(|(_, c, _)| !c.is_closed()).map(|(_, c, _)| conn_id(c)).collect();
+            self.peer_build.connections(&ids);
         }
         self.refresh_tooltip();
         if self.theme == ThemeChoice::System {
@@ -682,12 +678,11 @@ impl App {
     }
 
     /// Different builds keep working for mouse and keyboard (unknown messages are skipped); say so once.
-    fn on_peer_build(&mut self, build: String) {
+    fn on_peer_build(&mut self, conn: usize, build: String) {
         if build != BUILD {
             log::info(&format!("peer runs {build}, this PC runs {BUILD}"));
         }
-        let conn = live(&self.live).and_then(|l| l.service.connection());
-        if !self.peer_build.hello(conn_id(conn.as_ref()), build.clone(), BUILD) {
+        if !self.peer_build.hello(conn, build.clone(), BUILD) {
             return;
         }
         self.notify(&format!(
@@ -1039,7 +1034,7 @@ fn on_paste(slot: &LiveSlot, asking: &Arc<AtomicBool>, folder: PathBuf) {
     let (slot, flag) = (slot.clone(), asking.clone());
     let spawned = std::thread::Builder::new().name("MonitorBridge paste".into()).spawn(move || {
         match live(&slot) {
-            Some(l) => l.clip.paste_into(&folder, |offer| windows_view::ask_paste(l.peer, offer, &folder)),
+            Some(l) => l.clip.paste_into(&folder, |peer, offer| windows_view::ask_paste(peer, offer, &folder)),
             None if !folder.is_dir() => post(|app| app.notify("이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.")),
             None => post(|app| app.notify(NOTHING_OFFERED)),
         }
@@ -1298,14 +1293,19 @@ mod tests {
     #[test]
     fn peer_build_survives_the_first_tick_of_its_connection() {
         let mut pb = PeerBuild::default();
-        pb.connection(0);
+        pb.connections(&[]);
         // connect → Hello (before the tick saw the link) → tick
         assert!(pb.hello(7, "0.7.0".into(), "0.8.0"), "notice once");
-        pb.connection(7);
+        pb.connections(&[7]);
         assert_eq!(pb.build(), Some("0.7.0"));
         assert!(!pb.hello(7, "0.7.0".into(), "0.8.0"), "not twice on one connection");
+        // another PC's link: its own notice, the first one's stays shown once
+        assert!(pb.hello(8, "0.7.0".into(), "0.8.0"), "per link");
+        pb.connections(&[7, 8]);
         // link dropped and a new one: forgotten, the notice may show again
-        pb.connection(0);
+        pb.connections(&[8]);
+        assert_eq!(pb.build(), Some("0.7.0"));
+        pb.connections(&[]);
         assert_eq!(pb.build(), None);
         assert!(pb.hello(9, "0.7.0".into(), "0.8.0"));
         assert!(!PeerBuild::default().hello(3, "0.8.0".into(), "0.8.0"), "same build: no notice");

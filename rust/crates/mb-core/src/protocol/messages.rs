@@ -73,6 +73,8 @@ pub struct PcEntry {
     pub name: String,
     /// Empty = no hotkey.
     pub hotkey: String,
+    /// Host part of the address the game PC dials for it (the game PC itself: empty), so receivers can link directly.
+    pub address: String,
 }
 
 /// Stream PC asks the game PC to lock (`quick == false`) or quick-switch.

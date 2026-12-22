@@ -2,6 +2,8 @@
 //! peer asks for them (right-click paste) and land in the folder it chose. Source files are only ever read.
 //! No Windows or UI code here: everything the outside world does goes through the callbacks given to `new`.
 //! The callbacks run on the network or sender threads and must not call back into `FileTransfer`.
+//! Several PCs: every message names the PC it goes to or came from (its `pc_id`; with two PCs always the other one).
+//! One transfer at a time on this PC: a request that comes while one runs waits (at most 3) and starts after it ends.
 
 use super::bundle::FileBundle;
 use super::pacer::SpeedPacer;
@@ -12,6 +14,7 @@ use crate::log;
 use crate::protocol::messages::{Guid16, Message};
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,6 +24,10 @@ pub const CHUNK_SIZE: usize = 60 * 1024; // fits one 64KB fragment with its head
 const MIB: u64 = 1 << 20;
 const NO_ID: Guid16 = [0; 16];
 const DISCONNECTED_NOTICE: &str = "연결이 끊겨서 파일 전송이 멈췄어요. 다시 가져와 주세요.";
+pub const WAITING_NOTICE: &str = "앞 전송이 끝나면 시작해요";
+const MAX_WAITING: usize = 3;
+/// `send` to this goes to every PC linked to this one (the file offer).
+pub const EVERY_PC: &str = "*";
 
 /// `%TEMP%\MonitorBridge`
 pub fn temp_root() -> PathBuf {
@@ -35,6 +42,8 @@ pub enum RequestResult {
     Busy,
     TooBig,
     NotConnected,
+    /// Another transfer runs: this one starts when it ends.
+    Queued,
 }
 
 /// What the peer has copied (the `FileListOffer` message).
@@ -55,19 +64,44 @@ impl FileListOffer {
     }
 }
 
+/// Sends a message to a PC by its pc_id.
+pub type SendFn = dyn Fn(&str, Message) + Send + Sync;
+pub type SendBulkFn = dyn Fn(&str, Message) -> io::Result<()> + Send + Sync;
+/// A PC's name for notices (None: the two-PC words).
+pub type PcNameFn = dyn Fn(&str) -> Option<String> + Send + Sync;
+
 struct Callbacks {
     /// This PC's copy limit in bytes.
     limit_bytes: Box<dyn Fn() -> u64 + Send + Sync>,
     notify: Box<dyn Fn(&str) + Send + Sync>,
     /// Saved items' final paths and their folder; the caller tells the person.
     saved: Box<dyn Fn(Vec<PathBuf>, PathBuf) + Send + Sync>,
-    /// Sends a small message to the peer right away.
-    send: Box<dyn Fn(Message) + Send + Sync>,
-    /// Queues a file message behind cursor traffic; may block, errors once the link is closed.
-    send_bulk: Box<dyn Fn(Message) -> io::Result<()> + Send + Sync>,
+    /// Sends a small message to that PC (`EVERY_PC`: all) right away.
+    send: Box<SendFn>,
+    /// Queues a file message to that PC behind cursor traffic; may block, errors once the link is closed.
+    send_bulk: Box<SendBulkFn>,
     /// This PC's send limit in MB/s (0 = none), read per chunk so a saved change applies at once.
     speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
-    is_connected: Box<dyn Fn() -> bool + Send + Sync>,
+    is_connected: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// That PC's name with three PCs or more; None keeps the two-PC words ("게임컴", "상대 PC").
+    pc_name: Box<PcNameFn>,
+}
+
+/// A request that waits for the transfer running now.
+enum Waiting {
+    /// That PC asked for our files.
+    Send { to: String, id: Guid16 },
+    /// The person pasted that PC's files here.
+    Fetch { from: String, id: Guid16, folder: PathBuf },
+}
+
+impl Waiting {
+    fn pc(&self) -> &str {
+        match self {
+            Waiting::Send { to, .. } => to,
+            Waiting::Fetch { from, .. } => from,
+        }
+    }
 }
 
 struct State {
@@ -76,20 +110,25 @@ struct State {
     offer_id: Guid16,
     offer_paths: Option<Vec<PathBuf>>,
     offer_msg: Option<FileListOffer>,
-    sending: Option<(Guid16, Arc<AtomicBool>)>,
+    /// To which PC, which offer.
+    sending: Option<(String, Guid16, Arc<AtomicBool>)>,
     // Receiver side.
-    pending: Option<FileListOffer>,
-    requested_id: Guid16,
+    /// The latest offer of any PC, with that PC.
+    pending: Option<(String, FileListOffer)>,
+    /// Asked that PC for that offer; its files have not started coming yet.
+    requested: Option<(String, Guid16)>,
     requested_folder: PathBuf,
     rx: Option<FileReceiver>,
+    rx_from: String,
     rx_id: Guid16,
     rx_remaining: i64,
     rx_dest: PathBuf,
     rx_staging: PathBuf,
     rx_tops: Vec<String>,
     track: TransferTracker,
-    peer_limit_mb: Option<i32>,
-    peer_speed_mbps: Option<i32>,
+    peer_limit_mb: HashMap<String, i32>,
+    peer_speed_mbps: HashMap<String, i32>,
+    waiting: VecDeque<Waiting>,
 }
 
 struct Inner {
@@ -164,6 +203,19 @@ fn remove_if_empty(staging: &Path) {
 }
 
 impl State {
+    /// A transfer runs, or a request waits for its answer.
+    fn busy(&self) -> bool {
+        self.sending.is_some() || self.rx.is_some() || self.requested.is_some()
+    }
+
+    fn requested_is(&self, from: &str, id: Guid16) -> bool {
+        id != NO_ID && self.requested.as_ref().is_some_and(|(f, r)| f == from && *r == id)
+    }
+
+    fn rx_is(&self, from: &str, id: Guid16) -> bool {
+        self.rx.is_some() && self.rx_from == from && self.rx_id == id
+    }
+
     /// Drops the receive in progress and leaves no trace in the chosen folder.
     fn drop_rx(&mut self) {
         if let Some(mut rx) = self.rx.take() {
@@ -182,12 +234,12 @@ impl FileTransfer {
         peer_name: String,
         notify: Box<dyn Fn(&str) + Send + Sync>,
         saved: Box<dyn Fn(Vec<PathBuf>, PathBuf) + Send + Sync>,
-        send: Box<dyn Fn(Message) + Send + Sync>,
-        send_bulk: Box<dyn Fn(Message) -> io::Result<()> + Send + Sync>,
+        send: Box<SendFn>,
+        send_bulk: Box<SendBulkFn>,
         speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
-        is_connected: Box<dyn Fn() -> bool + Send + Sync>,
+        is_connected: Box<dyn Fn(&str) -> bool + Send + Sync>,
     ) -> Self {
-        let cb = Callbacks { limit_bytes, notify, saved, send, send_bulk, speed_mbps, is_connected };
+        let cb = Callbacks { limit_bytes, notify, saved, send, send_bulk, speed_mbps, is_connected, pc_name: Box::new(|_| None) };
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
         let state = State {
             offer_seq: 0,
@@ -196,17 +248,19 @@ impl FileTransfer {
             offer_msg: None,
             sending: None,
             pending: None,
-            requested_id: NO_ID,
+            requested: None,
             requested_folder: PathBuf::new(),
             rx: None,
+            rx_from: String::new(),
             rx_id: NO_ID,
             rx_remaining: 0,
             rx_dest: PathBuf::new(),
             rx_staging: PathBuf::new(),
             rx_tops: Vec::new(),
             track: TransferTracker::new(&peer_name, None),
-            peer_limit_mb: None,
-            peer_speed_mbps: None,
+            peer_limit_mb: HashMap::new(),
+            peer_speed_mbps: HashMap::new(),
+            waiting: VecDeque::new(),
         };
         Self {
             inner: Arc::new(Inner {
@@ -223,6 +277,22 @@ impl FileTransfer {
     pub fn with_staging_record(mut self, path: PathBuf) -> Self {
         Arc::get_mut(&mut self.inner).expect("not shared yet").staging_record = path;
         self
+    }
+
+    /// Names the PCs in notices when there are three or more (see `Callbacks::pc_name`). Call right after `new`.
+    pub fn with_pc_names(mut self, pc_name: Box<PcNameFn>) -> Self {
+        Arc::get_mut(&mut self.inner).expect("not shared yet").cb.pc_name = pc_name;
+        self
+    }
+
+    /// "게임컴"/"송출컴" with two PCs, that PC's name with more.
+    pub fn peer_label(&self, pc: &str) -> String {
+        (self.inner.cb.pc_name)(pc).unwrap_or_else(|| self.inner.peer_name.clone())
+    }
+
+    /// "상대 PC" with two PCs, that PC's name with more.
+    fn peer_word(&self, pc: &str) -> String {
+        (self.inner.cb.pc_name)(pc).unwrap_or_else(|| "상대 PC".into())
     }
 
     /// Call once at start: removes half-received files a crash left in recorded folders (folders with `.keep` survive),
@@ -253,25 +323,35 @@ impl FileTransfer {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn peer_limit_mb(&self) -> Option<i32> {
-        self.st().peer_limit_mb
+    pub fn peer_limit_mb(&self, pc: &str) -> Option<i32> {
+        self.st().peer_limit_mb.get(pc).copied()
     }
-    pub fn set_peer_limit_mb(&self, v: Option<i32>) {
-        self.st().peer_limit_mb = v;
+    pub fn set_peer_limit_mb(&self, pc: &str, v: Option<i32>) {
+        set_or_clear(&mut self.st().peer_limit_mb, pc, v);
     }
-    pub fn peer_speed_mbps(&self) -> Option<i32> {
-        self.st().peer_speed_mbps
+    pub fn peer_speed_mbps(&self, pc: &str) -> Option<i32> {
+        self.st().peer_speed_mbps.get(pc).copied()
     }
-    pub fn set_peer_speed_mbps(&self, v: Option<i32>) {
-        self.st().peer_speed_mbps = v;
+    pub fn set_peer_speed_mbps(&self, pc: &str, v: Option<i32>) {
+        set_or_clear(&mut self.st().peer_speed_mbps, pc, v);
+    }
+
+    /// PCs a transfer runs or waits with (their links must stay open).
+    pub fn busy_with(&self) -> Vec<String> {
+        let s = self.st();
+        let mut pcs: Vec<String> = s.waiting.iter().map(|w| w.pc().to_string()).collect();
+        pcs.extend(s.sending.as_ref().map(|(to, _, _)| to.clone()));
+        pcs.extend(s.requested.as_ref().map(|(from, _)| from.clone()));
+        pcs.extend(s.rx.is_some().then(|| s.rx_from.clone()));
+        pcs
     }
 
     pub fn progress(&self) -> Option<TransferProgress> {
         self.st().track.current()
     }
 
-    /// What the peer has copied and we could fetch, or None.
-    pub fn pending(&self) -> Option<FileListOffer> {
+    /// What another PC copied last and we could fetch (with that PC), or None.
+    pub fn pending(&self) -> Option<(String, FileListOffer)> {
         self.st().pending.clone()
     }
 
@@ -308,7 +388,7 @@ impl FileTransfer {
             }
             // Sent under the same lock as the check, so a late offer can never overtake a newer copy.
             let msg = s.offer_msg.clone().unwrap_or_else(FileListOffer::empty);
-            (me.inner.cb.send)(msg.to_message());
+            (me.inner.cb.send)(EVERY_PC, msg.to_message());
         });
     }
 
@@ -319,40 +399,71 @@ impl FileTransfer {
         s.offer_id = NO_ID;
         s.offer_paths = None;
         s.offer_msg = None;
-        (self.inner.cb.send)(FileListOffer::empty().to_message());
+        (self.inner.cb.send)(EVERY_PC, FileListOffer::empty().to_message());
     }
 
-    /// On (re)connect: tell the peer what is on offer, or that nothing is, so it never keeps a stale list.
-    /// The same id is re-sent, so a request already on its way still matches.
-    pub fn reannounce(&self) {
+    /// On (re)connect: tell that PC (`EVERY_PC`: all) what is on offer, or that nothing is, so it never keeps a
+    /// stale list. The same id is re-sent, so a request already on its way still matches.
+    pub fn reannounce(&self, to: &str) {
         let s = self.st();
-        (self.inner.cb.send)(s.offer_msg.clone().unwrap_or_else(FileListOffer::empty).to_message());
+        (self.inner.cb.send)(to, s.offer_msg.clone().unwrap_or_else(FileListOffer::empty).to_message());
     }
 
     /// Caller holds the lock (passes the state in).
-    fn start_send(&self, s: &mut State, id: Guid16, paths: Vec<PathBuf>) {
+    fn start_send(&self, s: &mut State, to: &str, id: Guid16, paths: Vec<PathBuf>) {
         let cancel = Arc::new(AtomicBool::new(false));
-        s.sending = Some((id, cancel.clone()));
-        let me = self.clone();
-        std::thread::spawn(move || me.run_send(id, paths, cancel));
+        s.sending = Some((to.to_string(), id, cancel.clone()));
+        let (me, to) = (self.clone(), to.to_string());
+        std::thread::spawn(move || me.run_send(&to, id, paths, cancel));
     }
 
-    fn clear_sending(s: &mut State, cancel: &Arc<AtomicBool>) {
-        if s.sending.as_ref().is_some_and(|(_, c)| Arc::ptr_eq(c, cancel)) {
+    /// This send ended: the next waiting request may start.
+    fn clear_sending(&self, s: &mut State, cancel: &Arc<AtomicBool>) {
+        if s.sending.as_ref().is_some_and(|(_, _, c)| Arc::ptr_eq(c, cancel)) {
             s.sending = None;
+            self.start_next(s);
         }
     }
 
-    fn run_send(&self, id: Guid16, paths: Vec<PathBuf>, cancel: Arc<AtomicBool>) {
+    /// Starts the oldest waiting request when nothing runs; one whose offer is gone is answered and skipped.
+    fn start_next(&self, s: &mut State) {
+        while !s.busy() {
+            let Some(w) = s.waiting.pop_front() else { return };
+            match w {
+                Waiting::Send { to, id } => match s.offer_paths.clone() {
+                    Some(p) if id == s.offer_id && (self.inner.cb.is_connected)(&to) => self.start_send(s, &to, id, p),
+                    _ => (self.inner.cb.send)(&to, Message::FileCancel(id)),
+                },
+                Waiting::Fetch { from, id, folder } => {
+                    if (self.inner.cb.is_connected)(&from) {
+                        s.requested = Some((from.clone(), id));
+                        s.requested_folder = folder;
+                        (self.inner.cb.send)(&from, Message::FileRequest(id));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits behind the running transfer; false when the line is full.
+    fn wait(s: &mut State, w: Waiting) -> bool {
+        if s.waiting.len() >= MAX_WAITING {
+            return false;
+        }
+        s.waiting.push_back(w);
+        true
+    }
+
+    fn run_send(&self, to: &str, id: Guid16, paths: Vec<PathBuf>, cancel: Arc<AtomicBool>) {
         let name = name_of(&paths);
-        match self.send_all(id, &paths, &name, &cancel) {
+        match self.send_all(to, id, &paths, &name, &cancel) {
             Ok(()) => {}
             Err(SendErr::Cancelled) => {
                 self.st().track.finish(true, id, TransferState::Cancelled);
             }
             Err(SendErr::Read(msg)) => {
                 log::error(&msg);
-                self.refuse(id, &cancel, &format!("파일을 읽지 못해서 보내지 않았어요: {msg}"));
+                self.refuse(to, id, &cancel, &format!("파일을 읽지 못해서 보내지 않았어요: {msg}"));
             }
             Err(SendErr::Net(e)) => {
                 // Typically the connection closed mid-transfer; whichever path ends it first tells the person.
@@ -360,11 +471,11 @@ impl FileTransfer {
                 let failed = {
                     let mut s = self.st();
                     let failed = s.track.finish(true, id, TransferState::Failed);
-                    Self::clear_sending(&mut s, &cancel);
+                    self.clear_sending(&mut s, &cancel);
                     failed
                 };
                 // If the link is still up, the receiver must not be left waiting for files that will not come.
-                (self.inner.cb.send)(Message::FileCancel(id));
+                (self.inner.cb.send)(to, Message::FileCancel(id));
                 if failed {
                     (self.inner.cb.notify)(DISCONNECTED_NOTICE);
                 }
@@ -372,38 +483,43 @@ impl FileTransfer {
         }
     }
 
-    fn send_all(&self, id: Guid16, paths: &[PathBuf], name: &str, cancel: &Arc<AtomicBool>) -> Result<(), SendErr> {
+    fn send_all(&self, to: &str, id: Guid16, paths: &[PathBuf], name: &str, cancel: &Arc<AtomicBool>) -> Result<(), SendErr> {
         let cb = &self.inner.cb;
         let bulk = |m: Message| -> Result<(), SendErr> {
             if cancel.load(Ordering::SeqCst) {
                 return Err(SendErr::Cancelled);
             }
-            (cb.send_bulk)(m).map_err(|e| if cancel.load(Ordering::SeqCst) { SendErr::Cancelled } else { SendErr::Net(e) })
+            (cb.send_bulk)(to, m).map_err(|e| if cancel.load(Ordering::SeqCst) { SendErr::Cancelled } else { SendErr::Net(e) })
         };
         // Re-read now: the files may have changed or gone since they were copied.
         let (entries, total) = FileBundle::plan(paths);
         if entries.is_empty() {
-            self.refuse(id, cancel, "복사해 둔 파일을 찾을 수 없어서 보내지 않았어요. 파일을 다시 복사해 주세요.");
+            self.refuse(to, id, cancel, "복사해 둔 파일을 찾을 수 없어서 보내지 않았어요. 파일을 다시 복사해 주세요.");
             return Ok(());
         }
         let own = (cb.limit_bytes)();
-        let peer = self.peer_limit_mb().map(|p| p.max(0) as u64 * MIB);
+        let peer = self.peer_limit_mb(to).map(|p| p.max(0) as u64 * MIB);
         if total as u64 > TransferProgress::effective_limit(own, peer) {
             let why = match peer {
-                Some(pb) if pb < own => format!("상대 PC 한도({}MB)보다 커서 보내지 않았어요. 상대 PC 설정에서 한도를 올려 주세요.", n0(pb / MIB)),
+                Some(pb) if pb < own => {
+                    let w = self.peer_word(to);
+                    format!("{w} 한도({}MB)보다 커서 보내지 않았어요. {w} 설정에서 한도를 올려 주세요.", n0(pb / MIB))
+                }
                 _ => format!("파일이 이 PC 한도({}MB)를 넘어서 보내지 않았어요.", n0(own / MIB)),
             };
-            self.refuse(id, cancel, &why);
+            self.refuse(to, id, cancel, &why);
             return Ok(());
         }
+        let label = self.peer_label(to);
         {
             let mut s = self.st();
             if cancel.load(Ordering::SeqCst) {
                 return Ok(());
             }
             s.track.begin(true, id, name, total);
+            s.track.set_peer(true, id, &label);
         }
-        (cb.notify)(&format!("{}으로 파일을 보내기 시작했어요: {name} ({})", self.inner.peer_name, TransferProgress::size(total)));
+        (cb.notify)(&format!("{label}으로 파일을 보내기 시작했어요: {name} ({})", TransferProgress::size(total)));
         bulk(Message::FileOfferStart { id, total_bytes: total, count: entries.len() as i32 })?;
         for e in &entries {
             bulk(Message::FileEntry { id, relative_path: e.relative_path.replace('/', "\\"), is_directory: e.is_directory, length: e.length })?;
@@ -424,7 +540,7 @@ impl FileTransfer {
                 let speed = {
                     let mut s = self.st();
                     s.track.advance(true, id, n as i64);
-                    TransferProgress::effective_speed((cb.speed_mbps)(), s.peer_speed_mbps)
+                    TransferProgress::effective_speed((cb.speed_mbps)(), s.peer_speed_mbps.get(to).copied())
                 };
                 let wait = pacer.delay_ms(n as i32, speed);
                 if wait > 0 {
@@ -437,7 +553,7 @@ impl FileTransfer {
         let done = {
             let mut s = self.st();
             let done = s.track.finish(true, id, TransferState::Done);
-            Self::clear_sending(&mut s, cancel);
+            self.clear_sending(&mut s, cancel);
             done
         };
         if done {
@@ -447,13 +563,13 @@ impl FileTransfer {
     }
 
     /// Sender gives up on a request: tell the peer so it stops waiting, and tell the person why.
-    fn refuse(&self, id: Guid16, cancel: &Arc<AtomicBool>, why: &str) {
+    fn refuse(&self, to: &str, id: Guid16, cancel: &Arc<AtomicBool>, why: &str) {
         {
             let mut s = self.st();
             s.track.finish(true, id, TransferState::Failed);
-            Self::clear_sending(&mut s, cancel);
+            self.clear_sending(&mut s, cancel);
         }
-        (self.inner.cb.send)(Message::FileCancel(id));
+        (self.inner.cb.send)(to, Message::FileCancel(id));
         (self.inner.cb.notify)(why);
     }
 
@@ -461,29 +577,34 @@ impl FileTransfer {
 
     /// Right-click paste: ask the peer for what it offered, to be saved into `folder`.
     /// `offer_id` is the offer the person saw in the question; a newer copy since then is not fetched.
+    /// Another transfer running: it waits (`Queued`), or `Busy` when 3 already wait.
     pub fn request(&self, folder: &Path, offer_id: Guid16) -> RequestResult {
-        let id = {
+        let (from, id) = {
             let mut s = self.st();
-            let Some(p) = s.pending.clone() else { return RequestResult::NothingOffered };
+            let Some((from, p)) = s.pending.clone() else { return RequestResult::NothingOffered };
             if p.id != offer_id {
                 return RequestResult::Changed;
             }
             // A request into a dead link is never answered, so the wait would never end ("already transferring").
-            if !(self.inner.cb.is_connected)() {
+            if !(self.inner.cb.is_connected)(&from) {
                 return RequestResult::NotConnected;
             }
-            if s.rx.is_some() || s.requested_id != NO_ID {
-                return RequestResult::Busy;
-            }
-            let peer = s.peer_limit_mb.map(|p| p.max(0) as u64 * MIB);
+            let peer = s.peer_limit_mb.get(&from).map(|p| (*p).max(0) as u64 * MIB);
             if p.total_bytes.max(0) as u64 > TransferProgress::effective_limit((self.inner.cb.limit_bytes)(), peer) {
                 return RequestResult::TooBig;
             }
-            s.requested_id = p.id;
+            if s.requested_is(&from, p.id) || s.rx_is(&from, p.id) || s.waiting.iter().any(|w| matches!(w, Waiting::Fetch { from: f, id, .. } if *f == from && *id == p.id)) {
+                return RequestResult::Busy; // that one is already on its way
+            }
+            if s.busy() {
+                let w = Waiting::Fetch { from, id: p.id, folder: folder.to_path_buf() };
+                return if Self::wait(&mut s, w) { RequestResult::Queued } else { RequestResult::Busy };
+            }
+            s.requested = Some((from.clone(), p.id));
             s.requested_folder = folder.to_path_buf();
-            p.id
+            (from, p.id)
         };
-        (self.inner.cb.send)(Message::FileRequest(id));
+        (self.inner.cb.send)(&from, Message::FileRequest(id));
         RequestResult::Started
     }
 
@@ -492,24 +613,24 @@ impl FileTransfer {
         let (mut sent, mut received) = (false, false);
         {
             let mut s = self.st();
-            if let Some((id, cancel)) = s.sending.take() {
+            if let Some((to, id, cancel)) = s.sending.take() {
                 cancel.store(true, Ordering::SeqCst);
                 s.track.finish(true, id, TransferState::Cancelled);
-                (self.inner.cb.send)(Message::FileCancel(id));
+                (self.inner.cb.send)(&to, Message::FileCancel(id));
                 sent = true;
             }
             if s.rx.is_some() {
                 let id = s.rx_id;
                 s.track.finish(false, id, TransferState::Cancelled);
-                (self.inner.cb.send)(Message::FileCancel(id));
+                (self.inner.cb.send)(&s.rx_from, Message::FileCancel(id));
                 s.drop_rx(); // only the hidden staging copy; nothing outside it
                 received = true;
             }
-            if s.requested_id != NO_ID {
-                (self.inner.cb.send)(Message::FileCancel(s.requested_id));
-                s.requested_id = NO_ID;
+            if let Some((from, id)) = s.requested.take() {
+                (self.inner.cb.send)(&from, Message::FileCancel(id));
                 received = true;
             }
+            self.start_next(&mut s);
         }
         if received {
             (self.inner.cb.notify)("파일 전송을 취소했어요. 받던 파일은 지웠어요.");
@@ -519,62 +640,88 @@ impl FileTransfer {
         sent || received
     }
 
-    /// The link dropped: nothing in flight can finish, so say so instead of showing a frozen percentage.
-    pub fn on_disconnected(&self) {
+    /// The link to that PC dropped: nothing in flight with it can finish, so say so instead of showing a frozen
+    /// percentage. What waited for it is dropped; transfers with other PCs go on.
+    pub fn on_disconnected(&self, pc: &str) {
         let failed = {
             let mut s = self.st();
-            if let Some((_, cancel)) = s.sending.take() {
+            let mut failed = false;
+            if s.sending.as_ref().is_some_and(|(to, _, _)| to == pc) {
+                let (_, id, cancel) = s.sending.take().expect("checked");
                 cancel.store(true, Ordering::SeqCst);
+                failed |= s.track.finish(true, id, TransferState::Failed);
             }
-            s.drop_rx();
+            if s.rx.is_some() && s.rx_from == pc {
+                let id = s.rx_id;
+                failed |= s.track.finish(false, id, TransferState::Failed);
+                s.drop_rx();
+            }
             // pending stays: the peer may already have re-announced on the new link. Its reannounce replaces it.
-            s.requested_id = NO_ID;
-            s.track.fail_all()
+            if s.requested.as_ref().is_some_and(|(from, _)| from == pc) {
+                s.requested = None;
+            }
+            s.waiting.retain(|w| w.pc() != pc);
+            self.start_next(&mut s);
+            failed
         };
         if failed {
             (self.inner.cb.notify)(DISCONNECTED_NOTICE);
         }
     }
 
-    /// Called on the network thread for every file message from the peer.
-    pub fn on_message(&self, m: Message) {
+    /// Called for every file message from that PC (on one thread, in order).
+    pub fn on_message(&self, from: &str, m: Message) {
         let mut s = self.st();
-        if let Err(e) = self.handle(&mut s, m) {
+        if let Err(e) = self.handle(&mut s, from, m) {
             log::error(&format!("{e}"));
             if s.rx.is_some() {
                 let id = s.rx_id;
                 s.track.finish(false, id, TransferState::Failed);
-                (self.inner.cb.send)(Message::FileCancel(id));
+                (self.inner.cb.send)(&s.rx_from, Message::FileCancel(id));
             }
             s.drop_rx();
-            (self.inner.cb.notify)(&format!("상대 PC에서 온 파일을 받지 못했어요: {e}"));
+            (self.inner.cb.notify)(&format!("{}에서 온 파일을 받지 못했어요: {e}", self.peer_word(from)));
         }
+        // Whatever ended here (done, refused, stopped), the next waiting request may start.
+        self.start_next(&mut s);
     }
 
-    fn handle(&self, s: &mut State, m: Message) -> io::Result<()> {
+    fn handle(&self, s: &mut State, from: &str, m: Message) -> io::Result<()> {
         let cb = &self.inner.cb;
         match m {
             Message::FileListOffer { id, count, total_bytes, first_name } => {
-                s.pending = (count > 0).then_some(FileListOffer { id, count, total_bytes, first_name });
+                if count > 0 {
+                    s.pending = Some((from.to_string(), FileListOffer { id, count, total_bytes, first_name }));
+                } else if s.pending.as_ref().is_some_and(|(pc, _)| pc == from) {
+                    s.pending = None; // that PC copied something else; another PC's offer stays
+                }
             }
             Message::FileRequest(id) => {
-                let paths = s.offer_paths.clone();
-                match paths {
-                    Some(p) if id == s.offer_id && s.sending.is_none() => self.start_send(s, id, p),
-                    _ => (cb.send)(Message::FileCancel(id)),
+                let sending_to_it = s.sending.as_ref().is_some_and(|(to, _, _)| to == from);
+                match s.offer_paths.clone() {
+                    Some(p) if id == s.offer_id && !sending_to_it => {
+                        if s.sending.is_none() && s.rx.is_none() {
+                            self.start_send(s, from, id, p);
+                        } else if Self::wait(s, Waiting::Send { to: from.to_string(), id }) {
+                            (cb.notify)(WAITING_NOTICE);
+                        } else {
+                            (cb.send)(from, Message::FileCancel(id));
+                        }
+                    }
+                    _ => (cb.send)(from, Message::FileCancel(id)),
                 }
             }
             Message::FileOfferStart { id, total_bytes, .. } => {
                 // Files only come when asked for: anything unrequested is refused, nothing is written.
-                if id == NO_ID || id != s.requested_id || s.rx.is_some() {
-                    (cb.send)(Message::FileCancel(id));
+                if !s.requested_is(from, id) || s.rx.is_some() {
+                    (cb.send)(from, Message::FileCancel(id));
                     return Ok(());
                 }
-                s.requested_id = NO_ID;
+                s.requested = None;
                 let limit = (cb.limit_bytes)();
                 if total_bytes < 0 || total_bytes as u64 > limit {
                     (cb.notify)(&format!("파일이 이 PC 한도({}MB)보다 커서 받지 않았어요. 설정에서 한도를 올려 주세요.", n0(limit / MIB)));
-                    (cb.send)(Message::FileCancel(id));
+                    (cb.send)(from, Message::FileCancel(id));
                     return Ok(());
                 }
                 let dest = s.requested_folder.clone();
@@ -589,7 +736,7 @@ impl FileTransfer {
                 if let Err(e) = prepared {
                     log::error(&format!("{e}"));
                     (cb.notify)(&format!("이 폴더({})에 쓸 수 없어서 받지 않았어요. 다른 폴더에서 다시 가져와 주세요.", dest.display()));
-                    (cb.send)(Message::FileCancel(id));
+                    (cb.send)(from, Message::FileCancel(id));
                     return Ok(());
                 }
                 // So a crash is cleaned up next start.
@@ -597,20 +744,19 @@ impl FileTransfer {
                     log::error(&format!("{e}"));
                 }
                 s.rx = Some(FileReceiver::new(&staging, &id)?);
+                s.rx_from = from.to_string();
                 s.rx_staging = staging;
                 s.rx_dest = dest;
                 s.rx_id = id;
                 s.rx_remaining = total_bytes;
                 s.rx_tops.clear();
-                let first = s.pending.as_ref().filter(|p| p.id == id).map(|p| p.first_name.clone()).unwrap_or_default();
+                let first = s.pending.as_ref().filter(|(_, p)| p.id == id).map(|(_, p)| p.first_name.clone()).unwrap_or_default();
+                let label = self.peer_label(from);
                 s.track.begin(false, id, &first, total_bytes);
-                (cb.notify)(&format!(
-                    "{}에서 파일을 받기 시작했어요: {}. 트레이 아이콘을 누르면 진행 상황이 보여요.",
-                    self.inner.peer_name,
-                    TransferProgress::size(total_bytes)
-                ));
+                s.track.set_peer(false, id, &label);
+                (cb.notify)(&format!("{label}에서 파일을 받기 시작했어요: {}. 트레이 아이콘을 누르면 진행 상황이 보여요.", TransferProgress::size(total_bytes)));
             }
-            Message::FileEntry { id, relative_path, is_directory, length } if s.rx.is_some() && id == s.rx_id => {
+            Message::FileEntry { id, relative_path, is_directory, length } if s.rx_is(from, id) => {
                 s.rx.as_mut().expect("checked").add(&relative_path, is_directory, length)?;
                 let top = relative_path.split(['\\', '/']).next().unwrap_or("").to_string();
                 if !s.rx_tops.iter().any(|t| t.eq_ignore_ascii_case(&top)) {
@@ -619,7 +765,7 @@ impl FileTransfer {
                     s.track.set_name(false, id, &name);
                 }
             }
-            Message::FileChunk { id, data } if s.rx.is_some() && id == s.rx_id => {
+            Message::FileChunk { id, data } if s.rx_is(from, id) => {
                 s.rx_remaining -= data.len() as i64;
                 if s.rx_remaining < 0 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "More data than announced"));
@@ -627,7 +773,7 @@ impl FileTransfer {
                 s.rx.as_mut().expect("checked").write(&data)?;
                 s.track.advance(false, id, data.len() as i64);
             }
-            Message::FileOfferEnd(id) if s.rx.is_some() && id == s.rx_id => {
+            Message::FileOfferEnd(id) if s.rx_is(from, id) => {
                 let tops = s.rx.as_mut().expect("checked").complete()?;
                 let (saved, not_moved) = FileReceiver::move_into(&tops, &s.rx_dest);
                 if !not_moved.is_empty() {
@@ -643,21 +789,24 @@ impl FileTransfer {
                 (cb.saved)(saved, s.rx_dest.clone());
             }
             Message::FileCancel(id) => {
-                if s.sending.as_ref().is_some_and(|(sid, _)| *sid == id) {
+                let w = self.peer_word(from);
+                if s.sending.as_ref().is_some_and(|(to, sid, _)| to == from && *sid == id) {
                     // The peer stopped it (its cancel button, or it refused); it shows its own reason.
                     if s.track.finish(true, id, TransferState::Failed) {
-                        (cb.notify)("상대 PC에서 파일 전송을 멈췄어요.");
+                        (cb.notify)(&format!("{w}에서 파일 전송을 멈췄어요."));
                     }
-                    if let Some((_, c)) = s.sending.take() {
+                    if let Some((_, _, c)) = s.sending.take() {
                         c.store(true, Ordering::SeqCst);
                     }
-                } else if s.rx.is_some() && id == s.rx_id {
+                } else if s.rx_is(from, id) {
                     s.drop_rx();
                     s.track.finish(false, id, TransferState::Cancelled);
-                    (cb.notify)("상대 PC에서 파일 전송을 멈췄어요. 받던 파일은 지웠어요.");
-                } else if id == s.requested_id && id != NO_ID {
-                    s.requested_id = NO_ID; // the sender could not send; its PC shows why
-                    (cb.notify)("상대 PC가 파일을 보내지 못했어요. 상대 PC에 뜬 알림을 확인해 주세요.");
+                    (cb.notify)(&format!("{w}에서 파일 전송을 멈췄어요. 받던 파일은 지웠어요."));
+                } else if s.requested_is(from, id) {
+                    s.requested = None; // the sender could not send; its PC shows why
+                    (cb.notify)(&format!("{w}가 파일을 보내지 못했어요. {w}에 뜬 알림을 확인해 주세요."));
+                } else {
+                    s.waiting.retain(|q| !matches!(q, Waiting::Send { to, id: wid } if to == from && *wid == id)); // it no longer wants it
                 }
             }
             _ => {}
@@ -673,6 +822,13 @@ impl FileTransfer {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&self.inner.staging_record)?;
         writeln!(f, "{}", staging.display())
     }
+}
+
+fn set_or_clear(map: &mut HashMap<String, i32>, pc: &str, v: Option<i32>) {
+    match v {
+        Some(v) => map.insert(pc.to_string(), v),
+        None => map.remove(pc),
+    };
 }
 
 /// Sleeps in short slices so a cancel stops a paced send at once.
@@ -699,10 +855,17 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
+    /// The PC the tests talk to; `Q` is a third PC.
+    const P: &str = "peer";
+    const Q: &str = "third";
+
     #[derive(Default)]
     struct Shared {
         replies: Mutex<Vec<Message>>,
         bulk: Mutex<Vec<Message>>,
+        /// The same messages with the PC each went to.
+        replies_to: Mutex<Vec<(String, Message)>>,
+        bulk_to: Mutex<Vec<(String, Message)>>,
         notices: Mutex<Vec<String>>,
         saved: Mutex<Option<Vec<PathBuf>>>,
         connected: AtomicBool,
@@ -731,11 +894,15 @@ mod tests {
                 "게임컴".into(),
                 Box::new(move |n| a.notices.lock().unwrap().push(n.to_string())),
                 Box::new(move |p, _| *b.saved.lock().unwrap() = Some(p)),
-                Box::new(move |m| c.replies.lock().unwrap().push(m)),
-                Box::new(move |m| {
+                Box::new(move |to, m| {
+                    c.replies_to.lock().unwrap().push((to.to_string(), m.clone()));
+                    c.replies.lock().unwrap().push(m);
+                }),
+                Box::new(move |to, m| {
                     if d.fail_bulk.load(Ordering::SeqCst) {
                         return Err(io::Error::other("boom"));
                     }
+                    d.bulk_to.lock().unwrap().push((to.to_string(), m.clone()));
                     let chunks = {
                         let mut v = d.bulk.lock().unwrap();
                         v.push(m.clone());
@@ -750,7 +917,7 @@ mod tests {
                     Ok(())
                 }),
                 Box::new(move || speed),
-                Box::new(move || f.connected.load(Ordering::SeqCst)),
+                Box::new(move |_| f.connected.load(Ordering::SeqCst)),
             )
             .with_staging_record(self.dir.join("staging.txt"))
         }
@@ -779,6 +946,12 @@ mod tests {
         }
         fn notices(&self) -> Vec<String> {
             self.sh.notices.lock().unwrap().clone()
+        }
+        fn sent_to(&self, pc: &str, m: Message) -> bool {
+            self.sh.replies_to.lock().unwrap().contains(&(pc.to_string(), m))
+        }
+        fn bulk_to(&self, pc: &str) -> Vec<Message> {
+            self.sh.bulk_to.lock().unwrap().iter().filter(|(to, _)| to == pc).map(|(_, m)| m.clone()).collect()
         }
 
         fn wait_for<T>(&self, mut f: impl FnMut() -> Option<T>) -> T {
@@ -830,17 +1003,17 @@ mod tests {
     fn requested(rig: &Rig, folder: &Path, size: i64, limit: u64) -> (FileTransfer, Guid16) {
         let t = rig.transfer(limit, 0);
         let id = new_id();
-        t.on_message(offer_msg(id, size, "a.txt"));
+        t.on_message(P, offer_msg(id, size, "a.txt"));
         assert_eq!(t.request(folder, id), RequestResult::Started);
         (t, id)
     }
 
     fn stream(t: &FileTransfer, id: Guid16, name: &str, data: &[u8], end: bool) {
-        t.on_message(Message::FileOfferStart { id, total_bytes: data.len() as i64, count: 1 });
-        t.on_message(Message::FileEntry { id, relative_path: name.into(), is_directory: false, length: data.len() as i64 });
-        t.on_message(Message::FileChunk { id, data: data.to_vec() });
+        t.on_message(P, Message::FileOfferStart { id, total_bytes: data.len() as i64, count: 1 });
+        t.on_message(P, Message::FileEntry { id, relative_path: name.into(), is_directory: false, length: data.len() as i64 });
+        t.on_message(P, Message::FileChunk { id, data: data.to_vec() });
         if end {
-            t.on_message(Message::FileOfferEnd(id));
+            t.on_message(P, Message::FileOfferEnd(id));
         }
     }
 
@@ -851,7 +1024,7 @@ mod tests {
         let rig = Rig::new();
         let t = rig.new_t();
         let id = gid(7);
-        t.on_message(offer_msg(id, 10, "a.txt")); // offered before the link dropped
+        t.on_message(P, offer_msg(id, 10, "a.txt")); // offered before the link dropped
         rig.sh.connected.store(false, Ordering::SeqCst);
         assert_eq!(t.request(&rig.folder("dest"), id), RequestResult::NotConnected);
         assert!(!rig.replies().iter().any(|m| matches!(m, Message::FileRequest(_)))); // nothing sent into a dead link
@@ -883,7 +1056,7 @@ mod tests {
         let t = rig.new_t();
         t.offer(&[rig.source("a.txt", 10)]);
         let o = rig.wait_offer();
-        t.on_message(Message::FileRequest(o.id));
+        t.on_message(P, Message::FileRequest(o.id));
         rig.wait_end();
         let b = rig.bulk();
         assert!(matches!(b[0], Message::FileOfferStart { id, total_bytes: 10, count: 1 } if id == o.id));
@@ -896,7 +1069,7 @@ mod tests {
     #[test]
     fn unknown_request_refused() {
         let rig = Rig::new();
-        rig.new_t().on_message(Message::FileRequest(gid(9)));
+        rig.new_t().on_message(P, Message::FileRequest(gid(9)));
         assert_eq!(rig.replies(), vec![Message::FileCancel(gid(9))]);
     }
 
@@ -908,7 +1081,7 @@ mod tests {
         t.offer(&[src.clone()]);
         let o = rig.wait_offer();
         fs::remove_file(src).unwrap();
-        t.on_message(Message::FileRequest(o.id));
+        t.on_message(P, Message::FileRequest(o.id));
         rig.wait_for(|| rig.replies().contains(&Message::FileCancel(o.id)).then_some(()));
         rig.wait_for(|| (!rig.notices().is_empty()).then_some(()));
         std::thread::sleep(Duration::from_millis(50));
@@ -924,7 +1097,7 @@ mod tests {
         let t = rig.new_t();
         t.offer(&[src.clone()]);
         let o = rig.wait_offer();
-        t.on_message(Message::FileRequest(o.id));
+        t.on_message(P, Message::FileRequest(o.id));
         rig.wait_for(|| (rig.bulk().iter().filter(|m| matches!(m, Message::FileChunk { .. })).count() >= 2).then_some(()));
         assert!(t.cancel_all());
         rig.sh.hold_chunk2.store(false, Ordering::SeqCst);
@@ -941,7 +1114,7 @@ mod tests {
         t.offer(&[src]);
         let o = rig.wait_offer();
         let start = Instant::now();
-        t.on_message(Message::FileRequest(o.id));
+        t.on_message(P, Message::FileRequest(o.id));
         rig.wait_end();
         start.elapsed()
     }
@@ -960,7 +1133,7 @@ mod tests {
     fn peer_speed_smaller_wins() {
         let rig = Rig::new();
         let t = rig.transfer(1 << 30, 0);
-        t.set_peer_speed_mbps(Some(1));
+        t.set_peer_speed_mbps(P, Some(1));
         let took = timed_send(&rig, &t, rig.source("peer.bin", 3 << 19));
         assert!(took >= Duration::from_millis(1000), "{took:?}");
     }
@@ -973,8 +1146,9 @@ mod tests {
         let t = rig.transfer(1 << 30, 1);
         t.offer(&[src.clone()]);
         let o = rig.wait_offer();
-        t.on_message(Message::FileRequest(o.id));
-        std::thread::sleep(Duration::from_millis(200));
+        t.on_message(P, Message::FileRequest(o.id));
+        // Cancel once bytes are moving (a fixed sleep raced the send thread's start under load).
+        rig.wait_for(|| t.progress().filter(|p| p.state == TransferState::Running && p.done > 0).map(|_| ()));
         assert!(t.cancel_all());
         let until = Instant::now() + Duration::from_millis(1000);
         while Instant::now() < until && t.progress().map(|p| p.state) != Some(TransferState::Cancelled) {
@@ -996,8 +1170,8 @@ mod tests {
     fn withdrawn_clears_pending() {
         let rig = Rig::new();
         let t = rig.new_t();
-        t.on_message(offer_msg(gid(1), 3, "a.txt"));
-        t.on_message(empty_offer());
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        t.on_message(P, empty_offer());
         assert!(t.pending().is_none());
     }
 
@@ -1005,7 +1179,7 @@ mod tests {
     fn request_over_limit_is_too_big() {
         let rig = Rig::new();
         let t = rig.transfer(5, 0);
-        t.on_message(offer_msg(gid(1), 10, "a.txt"));
+        t.on_message(P, offer_msg(gid(1), 10, "a.txt"));
         assert_eq!(t.request(&rig.folder("dest"), gid(1)), RequestResult::TooBig);
         assert!(rig.replies().is_empty());
     }
@@ -1035,19 +1209,78 @@ mod tests {
     }
 
     #[test]
-    fn second_request_while_receiving_is_refused() {
+    fn second_request_waits_then_starts() {
         let rig = Rig::new();
         let dest = rig.folder("dest");
         let (t, id) = requested(&rig, &dest, 6, 1 << 30);
-        t.on_message(Message::FileOfferStart { id, total_bytes: 6, count: 1 });
-        t.on_message(Message::FileEntry { id, relative_path: "a.txt".into(), is_directory: false, length: 6 });
-        t.on_message(Message::FileChunk { id, data: vec![0; 3] });
+        t.on_message(P, Message::FileOfferStart { id, total_bytes: 6, count: 1 });
+        t.on_message(P, Message::FileEntry { id, relative_path: "a.txt".into(), is_directory: false, length: 6 });
+        t.on_message(P, Message::FileChunk { id, data: vec![0; 3] });
         let second = gid(2);
-        t.on_message(offer_msg(second, 1, "b.txt"));
-        assert_eq!(t.request(&dest, second), RequestResult::Busy);
-        t.on_message(Message::FileChunk { id, data: vec![0; 3] });
-        t.on_message(Message::FileOfferEnd(id));
+        t.on_message(Q, offer_msg(second, 1, "b.txt")); // a third PC copied meanwhile
+        assert_eq!(t.request(&dest, second), RequestResult::Queued);
+        assert!(!rig.sent_to(Q, Message::FileRequest(second)), "waits for the first");
+        t.on_message(P, Message::FileChunk { id, data: vec![0; 3] });
+        t.on_message(P, Message::FileOfferEnd(id));
         assert!(dest.join("a.txt").exists()); // the first one still finished
+        assert!(rig.sent_to(Q, Message::FileRequest(second)), "then the waiting one starts");
+        t.on_message(Q, Message::FileOfferStart { id: second, total_bytes: 1, count: 1 });
+        t.on_message(Q, Message::FileEntry { id: second, relative_path: "b.txt".into(), is_directory: false, length: 1 });
+        t.on_message(Q, Message::FileChunk { id: second, data: vec![9] });
+        t.on_message(Q, Message::FileOfferEnd(second));
+        assert!(dest.join("b.txt").exists());
+    }
+
+    #[test]
+    fn failed_transfer_starts_next_waiting() {
+        let rig = Rig::new();
+        rig.sh.hold_chunk2.store(true, Ordering::SeqCst);
+        let t = rig.new_t();
+        t.offer(&[rig.source("big.bin", CHUNK_SIZE * 3)]);
+        let o = rig.wait_offer();
+        t.on_message(P, Message::FileRequest(o.id));
+        rig.wait_for(|| (rig.bulk().iter().filter(|m| matches!(m, Message::FileChunk { .. })).count() >= 2).then_some(()));
+        t.on_message(Q, Message::FileRequest(o.id)); // a third PC pastes while we send
+        assert!(rig.notices().iter().any(|n| n == "앞 전송이 끝나면 시작해요"));
+        assert!(rig.bulk_to(Q).is_empty(), "waits for the first");
+        t.on_message(P, Message::FileCancel(o.id)); // the first one fails
+        rig.sh.hold_chunk2.store(false, Ordering::SeqCst);
+        rig.wait_for(|| rig.bulk_to(Q).iter().any(|m| matches!(m, Message::FileOfferEnd(_))).then_some(()));
+        let sum: usize = rig.bulk_to(Q).iter().map(|m| if let Message::FileChunk { data, .. } = m { data.len() } else { 0 }).sum();
+        assert_eq!(sum, CHUNK_SIZE * 3);
+    }
+
+    #[test]
+    fn waiting_request_dropped_when_peer_drops() {
+        let rig = Rig::new();
+        let dest = rig.folder("dest");
+        let (t, id) = requested(&rig, &dest, 6, 1 << 30);
+        t.on_message(P, Message::FileOfferStart { id, total_bytes: 6, count: 1 });
+        t.on_message(P, Message::FileEntry { id, relative_path: "a.txt".into(), is_directory: false, length: 6 });
+        t.on_message(P, Message::FileChunk { id, data: vec![0; 3] });
+        let second = gid(2);
+        t.on_message(Q, offer_msg(second, 1, "b.txt"));
+        assert_eq!(t.request(&dest, second), RequestResult::Queued);
+        t.on_disconnected(Q); // the waiting request's PC went away
+        assert_eq!(t.progress().unwrap().state, TransferState::Running, "the transfer with the other PC goes on");
+        t.on_message(P, Message::FileChunk { id, data: vec![0; 3] });
+        t.on_message(P, Message::FileOfferEnd(id));
+        assert!(dest.join("a.txt").exists());
+        assert!(!rig.sent_to(Q, Message::FileRequest(second)), "nothing asked of a PC that left");
+    }
+
+    #[test]
+    fn replies_go_to_the_pc_that_asked() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        t.offer(&[rig.source("a.txt", 10)]);
+        let o = rig.wait_offer();
+        t.on_message(Q, Message::FileRequest(o.id));
+        rig.wait_for(|| rig.bulk_to(Q).iter().any(|m| matches!(m, Message::FileOfferEnd(_))).then_some(()));
+        assert!(rig.bulk_to(P).is_empty());
+        t.on_message(P, offer_msg(gid(4), 3, "x")); // a PC's offer replaces another's; a withdraw only clears its own
+        t.on_message(Q, empty_offer());
+        assert_eq!(t.pending().map(|(pc, o)| (pc, o.id)), Some((P.to_string(), gid(4))));
     }
 
     #[test]
@@ -1069,7 +1302,7 @@ mod tests {
         let dest = rig.folder("dest");
         let (t, id) = requested(&rig, &dest, 100, 1 << 30);
         stream(&t, id, "a.txt", &[0; 40], false);
-        t.on_message(Message::FileCancel(id));
+        t.on_message(P, Message::FileCancel(id));
         assert!(!dest.join(STAGING_FOLDER_NAME).exists());
         assert_eq!(t.progress().unwrap().state, TransferState::Cancelled);
     }
@@ -1079,7 +1312,7 @@ mod tests {
         let rig = Rig::new();
         let dest = rig.folder("dest");
         let t = rig.new_t();
-        t.on_message(Message::FileOfferStart { id: gid(5), total_bytes: 3, count: 1 });
+        t.on_message(P, Message::FileOfferStart { id: gid(5), total_bytes: 3, count: 1 });
         assert_eq!(rig.replies(), vec![Message::FileCancel(gid(5))]);
         assert!(!dest.join(STAGING_FOLDER_NAME).exists());
     }
@@ -1091,7 +1324,7 @@ mod tests {
         fs::write(&file, "x").unwrap();
         let (t, id) = requested(&rig, &file.join("sub"), 10, 1 << 30); // a folder cannot be made under a file
         rig.sh.replies.lock().unwrap().clear();
-        t.on_message(Message::FileOfferStart { id, total_bytes: 10, count: 1 });
+        t.on_message(P, Message::FileOfferStart { id, total_bytes: 10, count: 1 });
         assert_eq!(rig.replies(), vec![Message::FileCancel(id)]);
         assert!(rig.notices().iter().any(|n| n.contains("쓸 수 없어서")));
     }
@@ -1108,7 +1341,7 @@ mod tests {
         let staged = staged_dir.join("a.txt");
         {
             let _hold = fs::OpenOptions::new().read(true).share_mode(0).open(&staged).unwrap(); // a scanner holding it
-            t.on_message(Message::FileOfferEnd(id));
+            t.on_message(P, Message::FileOfferEnd(id));
         }
         assert!(staged.exists()); // nothing deleted
         assert!(rig.notices().iter().any(|n| n.contains(&staged_dir.display().to_string())));
@@ -1122,22 +1355,22 @@ mod tests {
     fn disconnect_keeps_pending_offer() {
         let rig = Rig::new();
         let t = rig.new_t();
-        t.on_message(offer_msg(gid(3), 3, "a.txt"));
-        t.on_disconnected(); // our timer may notice the drop after the peer re-announced
-        assert_eq!(t.pending().unwrap().id, gid(3));
+        t.on_message(P, offer_msg(gid(3), 3, "a.txt"));
+        t.on_disconnected(P); // our timer may notice the drop after the peer re-announced
+        assert_eq!(t.pending().unwrap().1.id, gid(3));
     }
 
     #[test]
     fn reannounce_sends_the_same_offer_or_an_empty_one() {
         let rig = Rig::new();
         let t = rig.new_t();
-        t.reannounce();
+        t.reannounce(P);
         assert_eq!(rig.replies(), vec![empty_offer()]);
         t.offer(&[rig.source("a.txt", 10)]);
         rig.wait_for(|| (rig.replies().len() >= 2).then_some(()));
         let offer = rig.replies()[1].clone();
         rig.sh.replies.lock().unwrap().clear();
-        t.reannounce();
+        t.reannounce(P);
         assert_eq!(rig.replies(), vec![offer]); // same id: a request already on its way still matches
     }
 
@@ -1145,8 +1378,8 @@ mod tests {
     fn request_stale_offer_is_refused() {
         let rig = Rig::new();
         let t = rig.new_t();
-        t.on_message(offer_msg(gid(1), 3, "a.txt"));
-        t.on_message(offer_msg(gid(2), 70, "big")); // copied again while the question was open
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        t.on_message(P, offer_msg(gid(2), 70, "big")); // copied again while the question was open
         assert_eq!(t.request(&rig.folder("dest"), gid(1)), RequestResult::Changed);
         assert!(rig.replies().is_empty());
     }
@@ -1182,7 +1415,7 @@ mod tests {
         let t = rig.new_t();
         t.offer(&[rig.source("a.txt", 10)]);
         let o = rig.wait_offer();
-        t.on_message(Message::FileRequest(o.id));
+        t.on_message(P, Message::FileRequest(o.id));
         rig.wait_for(|| rig.replies().contains(&Message::FileCancel(o.id)).then_some(())); // otherwise the receiver waits forever
     }
 
@@ -1195,7 +1428,7 @@ mod tests {
         let (t, id) = requested(&rig, &dest, 100, 1 << 30);
         stream(&t, id, "a.txt", &[0; 40], false);
         assert!(dest.join(STAGING_FOLDER_NAME).join(guid_n(&id)).exists());
-        t.on_disconnected();
+        t.on_disconnected(P);
         assert_eq!(t.progress().unwrap().state, TransferState::Failed);
         assert!(!dest.join(STAGING_FOLDER_NAME).exists()); // temp folder cleaned up
         assert!(rig.notices().iter().any(|n| n.contains("연결이 끊겨서")));
@@ -1208,8 +1441,8 @@ mod tests {
         let rig = Rig::new();
         let (t, id) = requested(&rig, &rig.folder("dest"), 100, 1 << 30);
         stream(&t, id, "a.txt", &[0; 40], false);
-        t.on_disconnected();
-        t.on_disconnected();
+        t.on_disconnected(P);
+        t.on_disconnected(P);
         assert_eq!(rig.notices().iter().filter(|n| n.contains("연결이 끊겨서")).count(), 1);
     }
 

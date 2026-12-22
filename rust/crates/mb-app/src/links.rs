@@ -1,8 +1,6 @@
 //! File-only links between receiving PCs (port 24851). They never touch the game PC link on the main port.
 //! The handshake follows the main port's rules (password, enhanced security mode and its lockout, 10 s limit); then
 //! each side sends `LinkHello` first. A link with no file message for 30 s closes.
-// shortcut: the clipboard/file side (ClipboardSync) is wired in the next task; drop this allow then.
-#![allow(dead_code)]
 
 use crate::receiver::BUILD;
 use mb_core::log;
@@ -58,6 +56,11 @@ impl FileLink {
 
     fn touch(&self) {
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// A transfer still runs or waits on this link: restart the idle clock.
+    pub fn keep_alive(&self) {
+        self.touch();
     }
 
     pub fn send(&self, m: Message) -> Result<(), SendError> {

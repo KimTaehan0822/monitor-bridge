@@ -1,7 +1,7 @@
 //! The game PC's links, one per receiving PC: which PC each is, how each is doing, and the PC list for new builds.
 //! `links` and `slots` are leaf locks: taken briefly, never together, never while calling out.
 
-use super::{lock, with_state, Shared};
+use super::{fire, lock, with_state, Shared};
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::peers::Peer;
@@ -163,15 +163,20 @@ impl Shared {
 
     /// The game PC, then every PC whose `pc_id` is known, in table order; to the links of new builds.
     pub(super) fn send_pc_list(&self) {
+        let port = u16::try_from(self.cfg.port).unwrap_or_default();
         let list: Vec<PcEntry> = {
             let slots = lock(&self.slots);
-            let me = PcEntry { pc_id: self.pc_id.clone(), name: "게임컴".into(), hotkey: String::new() };
-            let pcs = slots.iter().filter_map(|s| Some(PcEntry { pc_id: s.pc_id.clone()?, name: s.peer.name.clone(), hotkey: s.peer.hotkey.clone() }));
+            let me = PcEntry { pc_id: self.pc_id.clone(), name: "게임컴".into(), hotkey: String::new(), address: String::new() };
+            let pcs = slots.iter().filter_map(|s| {
+                let address = s.peer.endpoint(port).0;
+                Some(PcEntry { pc_id: s.pc_id.clone()?, name: s.peer.name.clone(), hotkey: s.peer.hotkey.clone(), address })
+            });
             std::iter::once(me).chain(pcs).take(8).collect() // the decoder refuses more than 8
         };
         let conns: Vec<_> = lock(&self.links).iter().filter(|l| l.new_build && l.pc_id.is_some()).map(|l| l.conn.clone()).collect();
         for c in conns {
             let _ = c.send(Message::PcList(list.clone()));
         }
+        fire(&self.on_pc_list, list);
     }
 }

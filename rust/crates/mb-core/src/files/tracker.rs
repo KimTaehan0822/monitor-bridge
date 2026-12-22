@@ -14,6 +14,8 @@ struct Slot {
     end: i64,
     state: Option<TransferState>,
     active: bool,
+    /// The other PC of this transfer; None = the tracker's `peer_name`.
+    peer: Option<String>,
 }
 
 impl Slot {
@@ -52,7 +54,15 @@ impl TransferTracker {
     /// Starts tracking; an older transfer in the same direction is replaced.
     pub fn begin(&mut self, sending: bool, id: Guid16, name: &str, total: i64) {
         let now = (self.now)();
-        *self.slot(sending) = Slot { id, name: name.into(), total, done: 0, start: now, end: 0, state: Some(TransferState::Running), active: true };
+        *self.slot(sending) = Slot { id, name: name.into(), total, done: 0, start: now, end: 0, state: Some(TransferState::Running), active: true, peer: None };
+    }
+
+    /// With several PCs: which one this transfer is with.
+    pub fn set_peer(&mut self, sending: bool, id: Guid16, peer: &str) {
+        let s = self.slot(sending);
+        if s.active && s.id == id {
+            s.peer = Some(peer.into());
+        }
     }
 
     pub fn set_name(&mut self, sending: bool, id: Guid16, name: &str) {
@@ -110,7 +120,7 @@ impl TransferTracker {
         let end = if s.running() { (self.now)() } else { s.end };
         Some(TransferProgress {
             sending: std::ptr::eq(s, &self.send),
-            peer_name: self.peer_name.clone(),
+            peer_name: s.peer.clone().unwrap_or_else(|| self.peer_name.clone()),
             name: s.name.clone(),
             total: s.total,
             done: s.done,

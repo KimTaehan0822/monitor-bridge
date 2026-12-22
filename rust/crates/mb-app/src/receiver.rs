@@ -134,11 +134,13 @@ struct Shared {
     stopped: AtomicBool,
     on_connected: Callback<bool>,
     on_bridge_state: Callback<BridgeState>,
-    on_peer_build: Callback<String>,
+    on_peer_build: Callback<(Arc<PeerConnection>, String)>,
     on_message: Callback<Message>,
     on_highlight: Callback<(i32, i32)>,
     on_pc_list: Callback<Vec<PcEntry>>,
     on_file_link: Callback<FileLink>,
+    /// Accepted file links (other receivers'), closed on `stop`.
+    file_links: Mutex<Vec<Arc<PeerConnection>>>,
 }
 
 impl Shared {
@@ -228,7 +230,11 @@ impl Shared {
                 fire(&self.on_pc_list, list);
             }
             Message::ActivePc { pc_id } => self.set_state(|s| s.active_pc_id = pc_id),
-            Message::Hello { build } => fire(&self.on_peer_build, build),
+            Message::Hello { build } => {
+                if let Some(c) = self.conn() {
+                    fire(&self.on_peer_build, (c, build));
+                }
+            }
             // The game PC already moved the cursor here with CursorEnter: ripple where it is.
             Message::Highlight => fire(&self.on_highlight, self.desktop.cursor_pos()),
             m => fire(&self.on_message, m),
@@ -436,6 +442,7 @@ impl ReceiverService {
             on_highlight: OnceLock::new(),
             on_pc_list: OnceLock::new(),
             on_file_link: OnceLock::new(),
+            file_links: Mutex::new(Vec::new()),
         };
         ReceiverService {
             sh: Arc::new(sh),
@@ -457,7 +464,7 @@ impl ReceiverService {
         let _ = self.sh.on_bridge_state.set(Box::new(cb));
     }
     /// The game PC's build (`Hello`).
-    pub fn on_peer_build(&self, cb: impl Fn(String) + Send + Sync + 'static) {
+    pub fn on_peer_build(&self, cb: impl Fn((Arc<PeerConnection>, String)) + Send + Sync + 'static) {
         let _ = self.sh.on_peer_build.set(Box::new(cb));
     }
     /// Every other message from the game PC (clipboard, files, ...).
@@ -469,12 +476,10 @@ impl ReceiverService {
         let _ = self.sh.on_highlight.set(Box::new(cb));
     }
     /// The game PC's PC list (the game PC first); only a new game PC sends it.
-    #[allow(dead_code)] // wired by the tray and file tasks
     pub fn on_pc_list(&self, cb: impl Fn(Vec<PcEntry>) + Send + Sync + 'static) {
         let _ = self.sh.on_pc_list.set(Box::new(cb));
     }
     /// Another receiving PC opened a file-only link; runs on that link's thread. Without a callback the link closes.
-    #[allow(dead_code)] // wired by the tray and file tasks
     pub fn on_file_link(&self, cb: impl Fn(FileLink) + Send + Sync + 'static) {
         let _ = self.sh.on_file_link.set(Box::new(cb));
     }
@@ -506,11 +511,16 @@ impl ReceiverService {
         let (file_port, find_port) = *lock(&self.side_ports);
         let sh = self.sh.clone();
         let on_link = move |link: FileLink| {
-            if sh.stopped.load(SeqCst) || sh.on_file_link.get().is_none() {
-                link.close();
-            } else {
-                fire(&sh.on_file_link, link);
+            {
+                // Checked under the same lock `stop` empties, so no link slips past it.
+                let mut owned = lock(&sh.file_links);
+                if sh.stopped.load(SeqCst) || sh.on_file_link.get().is_none() {
+                    return link.close();
+                }
+                owned.retain(|c| !c.is_closed());
+                owned.push(link.conn.clone());
             }
+            fire(&sh.on_file_link, link);
         };
         match links::listen(self.sh.bind, file_port, &self.sh.cfg.password, self.sh.cfg.enhanced_security, self.sh.limiter.clone(), on_link) {
             Ok(l) => {
@@ -585,6 +595,10 @@ impl ReceiverService {
             self.sh.set_offline();
         }
         self.stop_side_ports();
+        let owned: Vec<_> = lock(&self.sh.file_links).drain(..).collect();
+        for c in owned {
+            c.close();
+        }
         lock(&self.hooks).take();
         self.sh.input.release_all();
         self.sh.desktop.restore_cursor();
@@ -922,9 +936,9 @@ mod tests {
         assert!(!fx.key(0x70, true), "F1 is not a PC key yet");
         fx.key(0x70, false);
         let list = vec![
-            PcEntry { pc_id: "GAME".into(), name: "게임컴".into(), hotkey: "Ctrl+Alt+F1".into() },
-            PcEntry { pc_id: "RX1".into(), name: "송출컴".into(), hotkey: String::new() },
-            PcEntry { pc_id: "RX2".into(), name: "편집".into(), hotkey: "F2".into() },
+            PcEntry { pc_id: "GAME".into(), name: "게임컴".into(), hotkey: "Ctrl+Alt+F1".into(), address: String::new() },
+            PcEntry { pc_id: "RX1".into(), name: "송출컴".into(), hotkey: String::new(), address: "10.0.0.7".into() },
+            PcEntry { pc_id: "RX2".into(), name: "편집".into(), hotkey: "F2".into(), address: "10.0.0.8".into() },
         ];
         conn.send(Message::PcList(list.clone())).unwrap();
         conn.send(Message::ActivePc { pc_id: "RX2".into() }).unwrap();
@@ -967,6 +981,25 @@ mod tests {
         conn.send(Message::CursorMove { os_x: 31, os_y: 41 }).unwrap();
         wait_until("CursorMove after the file link", || fx.sink.lock().unwrap().contains(&"move 31,41".to_string()));
         fx.rx.stop();
+    }
+
+    #[test]
+    fn stop_closes_accepted_file_links() {
+        let fx = start("pw", false);
+        let (links_tx, links_rx) = mpsc::channel();
+        let links_tx = Mutex::new(links_tx);
+        // The app runs each link on the thread that hands it over, as ClipboardSync::on_file_link does.
+        fx.rx.on_file_link(move |l| {
+            let l = Arc::new(l);
+            drop(links_tx.lock().unwrap().send(l.clone()));
+            l.run(|_| {});
+        });
+        let mine = crate::links::open("127.0.0.1", fx.rx.side_ports().0, "pw", false).expect("file port answers");
+        let theirs = links_rx.recv_timeout(Duration::from_secs(10)).expect("handed to the app");
+        assert!(!theirs.conn.is_closed());
+        fx.rx.stop(); // a password change restarts the service: no file link may outlive it
+        assert!(theirs.conn.is_closed());
+        drop(mine);
     }
 
     #[test]

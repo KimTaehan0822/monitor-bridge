@@ -12,7 +12,7 @@ use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel};
 use mb_core::peers::{Peer, Peers};
-use mb_core::protocol::messages::{HotkeyConfig, Message, MouseButtonKind};
+use mb_core::protocol::messages::{HotkeyConfig, Message, MouseButtonKind, PcEntry};
 use mb_core::routing::input_router::{InputRouter, LocalAction, RouterResult};
 use mb_core::streamdeck::BridgeState;
 use mb_win::hooks::{Hooks, KeyEvent, MouseEvent, LOCK_HOTKEY_ID, QUICK_HOTKEY_ID};
@@ -167,8 +167,10 @@ struct Shared {
     stop_loops: Mutex<Vec<mpsc::Sender<()>>>,
     on_status: Callback<HostStatus>,
     on_bridge_state: Callback<BridgeState>,
-    on_peer_build: Callback<String>,
-    on_message: Callback<Message>,
+    on_peer_build: Callback<(Arc<PeerConnection>, String)>,
+    /// With the sending PC's pc_id.
+    on_message: Callback<(String, Message)>,
+    on_pc_list: Callback<Vec<PcEntry>>,
     on_ripple: Callback<(i32, i32)>,
     on_placements_changed: Callback<Vec<Placement>>,
 }
@@ -270,9 +272,10 @@ impl Shared {
             Message::SwitchRequest { pc_id } => self.invoke(move || with_state(|s| s.on_switch_request(pc_id))),
             Message::Hello { build } => {
                 self.on_hello(idx, conn, &build);
-                fire(&self.on_peer_build, build);
+                fire(&self.on_peer_build, (conn.clone(), build));
             }
-            m => fire(&self.on_message, m),
+            // Replies go back by pc_id; a link not named yet has none ("", so nothing can be sent back to it).
+            m => fire(&self.on_message, (self.link_pc_id(conn).unwrap_or_default(), m)),
         }
     }
 }
@@ -850,6 +853,7 @@ impl HostService {
             on_bridge_state: OnceLock::new(),
             on_peer_build: OnceLock::new(),
             on_message: OnceLock::new(),
+            on_pc_list: OnceLock::new(),
             on_ripple: OnceLock::new(),
             on_placements_changed: OnceLock::new(),
         };
@@ -864,13 +868,17 @@ impl HostService {
     pub fn on_bridge_state(&self, cb: impl Fn(BridgeState) + Send + Sync + 'static) {
         let _ = self.sh.on_bridge_state.set(Box::new(cb));
     }
-    /// A receiving PC's build (`Hello`).
-    pub fn on_peer_build(&self, cb: impl Fn(String) + Send + Sync + 'static) {
+    /// A receiving PC's build (`Hello`), with the link it came on.
+    pub fn on_peer_build(&self, cb: impl Fn((Arc<PeerConnection>, String)) + Send + Sync + 'static) {
         let _ = self.sh.on_peer_build.set(Box::new(cb));
     }
-    /// Every other message from a receiving PC (clipboard, files, ...).
-    pub fn on_message(&self, cb: impl Fn(Message) + Send + Sync + 'static) {
+    /// Every other message from a receiving PC (clipboard, files, ...), with that PC's pc_id.
+    pub fn on_message(&self, cb: impl Fn((String, Message)) + Send + Sync + 'static) {
         let _ = self.sh.on_message.set(Box::new(cb));
+    }
+    /// The PC list changed (what new-build receivers are told).
+    pub fn on_pc_list(&self, cb: impl Fn(Vec<PcEntry>) + Send + Sync + 'static) {
+        let _ = self.sh.on_pc_list.set(Box::new(cb));
     }
     /// Show a ripple at this host OS point (quick switch back here).
     pub fn on_ripple(&self, cb: impl Fn((i32, i32)) + Send + Sync + 'static) {
@@ -975,8 +983,14 @@ impl HostService {
     }
 
     /// Every live link, with the receiving PC's pc_id once known (`None`: not accepted yet), in the order they connected.
+    #[cfg(test)]
     pub fn connections(&self) -> Vec<(Option<String>, Arc<PeerConnection>)> {
         lock(&self.sh.links).iter().map(|l| (l.pc_id.clone(), l.conn.clone())).collect()
+    }
+
+    /// Accepted links (named): pc_id, link, and whether that PC knows the several-PC messages.
+    pub fn named_links(&self) -> Vec<(String, Arc<PeerConnection>, bool)> {
+        lock(&self.sh.links).iter().filter_map(|l| Some((l.pc_id.clone()?, l.conn.clone(), l.new_build))).collect()
     }
 
     /// Sends to that PC's link; false when it is not connected.
@@ -1208,9 +1222,9 @@ pub(crate) mod tests {
         let t = tx.clone();
         host.on_status(move |s| send(&t, Ev::Status(s)));
         let t = tx.clone();
-        host.on_message(move |m| send(&t, Ev::Msg(m)));
+        host.on_message(move |(_, m)| send(&t, Ev::Msg(m)));
         let t = tx.clone();
-        host.on_peer_build(move |b| send(&t, Ev::Build(b)));
+        host.on_peer_build(move |(_, b)| send(&t, Ev::Build(b)));
         let t = tx.clone();
         // Like the tray, the callback reads the layout back: it must not deadlock.
         let me: Arc<OnceLock<std::sync::Weak<HostService>>> = Arc::new(OnceLock::new());
@@ -1679,8 +1693,9 @@ pub(crate) mod tests {
         let fx = start_host_pcs(vec![pc("옛PC", old.port, ""), pc("새PC", new.port, "Ctrl+Alt+D2")], "pw", false);
         wait_all_in_layout(&fx, &["OLD", "NEW"]);
         let game = mb_win::monitors::computer_name();
-        let entry = |id: &str, name: &str, hotkey: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: hotkey.into() };
-        let full = vec![entry(&game, "게임컴", ""), entry("OLD", "옛PC", ""), entry("NEW", "새PC", "Ctrl+Alt+D2")];
+        // Each PC with the host part of the address the game PC dials (receivers link to each other there).
+        let entry = |id: &str, name: &str, hotkey: &str, address: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: hotkey.into(), address: address.into() };
+        let full = vec![entry(&game, "게임컴", "", ""), entry("OLD", "옛PC", "", "127.0.0.1"), entry("NEW", "새PC", "Ctrl+Alt+D2", "127.0.0.1")];
         new.wait("the full PC list", |m| *m == Message::PcList(full.clone()));
         thread::sleep(Duration::from_millis(300));
         assert!(!old.has(|m| matches!(m, Message::PcList(_))));

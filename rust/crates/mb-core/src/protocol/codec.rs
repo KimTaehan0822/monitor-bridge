@@ -48,7 +48,7 @@ pub fn encode(m: &Message) -> Vec<u8> {
         PcList(list) => {
             w.u8(26);
             w.i32(list.len() as i32);
-            for p in list { w.string(&p.pc_id); w.string(&p.name); w.string(&p.hotkey); }
+            for p in list { w.string(&p.pc_id); w.string(&p.name); w.string(&p.hotkey); w.string(&p.address); }
         }
         SwitchRequest { pc_id } => { w.u8(27); w.string(pc_id); }
         ActivePc { pc_id } => { w.u8(28); w.string(pc_id); }
@@ -128,7 +128,7 @@ fn read_pcs(r: &mut Reader) -> Result<Vec<PcEntry>, DecodeError> {
     let n = r.i32()?;
     // The game PC and up to 3 receivers today; 8 leaves room.
     if !(0..=8).contains(&n) { return Err(DecodeError::Invalid("Bad PC count")); }
-    (0..n).map(|_| Ok(PcEntry { pc_id: r.string()?, name: r.string()?, hotkey: r.string()? })).collect()
+    (0..n).map(|_| Ok(PcEntry { pc_id: r.string()?, name: r.string()?, hotkey: r.string()?, address: r.string()? })).collect()
 }
 
 #[cfg(test)]
@@ -184,12 +184,12 @@ mod tests {
         ]
     }
 
-    fn entry(pc: &str, hotkey: &str) -> PcEntry { PcEntry { pc_id: pc.into(), name: "방송 PC".into(), hotkey: hotkey.into() } }
+    fn entry(pc: &str, hotkey: &str) -> PcEntry { PcEntry { pc_id: pc.into(), name: "방송 PC".into(), hotkey: hotkey.into(), address: "192.168.0.5".into() } }
 
     #[test]
     fn new_type_numbers_and_field_order() {
-        let e = PcEntry { pc_id: "a".into(), name: "b".into(), hotkey: "c".into() };
-        assert_eq!(encode(&Message::PcList(vec![e])), [26, 1, 0, 0, 0, 1, b'a', 1, b'b', 1, b'c']);
+        let e = PcEntry { pc_id: "a".into(), name: "b".into(), hotkey: "c".into(), address: "d".into() };
+        assert_eq!(encode(&Message::PcList(vec![e])), [26, 1, 0, 0, 0, 1, b'a', 1, b'b', 1, b'c', 1, b'd']);
         let s = || "a".to_string();
         assert_eq!(encode(&Message::SwitchRequest { pc_id: s() }), [27, 1, b'a']);
         assert_eq!(encode(&Message::ActivePc { pc_id: s() }), [28, 1, b'a']);

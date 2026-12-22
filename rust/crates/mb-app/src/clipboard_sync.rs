@@ -1,22 +1,26 @@
-//! Two-way clipboard sync: text, image and files (C# `Shared/ClipboardSync.cs`, plus the paste notices of
+//! Clipboard sync between PCs: text, image and files (C# `Shared/ClipboardSync.cs`, plus the paste notices of
 //! `UI/TrayContext.OnPaste`). Clipboard work runs on one worker thread (C# used the UI thread), file messages on
 //! their own queue thread so disk work never holds up the network read loop that also carries cursor moves.
+//! Several PCs: the game PC passes text and images on to the other receivers and tells new-build receivers what
+//! another receiver copied (`RelayedOffer`); a receiver fetches those files over a file-only link straight to that PC.
 
 use crate::host::BUILD;
+use crate::links::{FileLink, LinkError};
 use mb_core::clipboard_echo::ClipboardEcho;
 use mb_core::files::progress::TransferProgress;
-use mb_core::files::transfer::{FileListOffer, FileTransfer, RequestResult};
+use mb_core::files::transfer::{FileListOffer, FileTransfer, RequestResult, EVERY_PC, WAITING_NOTICE};
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
-use mb_core::protocol::messages::Message;
+use mb_core::protocol::messages::{Message, PcEntry};
 use mb_win::clipboard::{self, ClipContent};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 const NOTHING_OFFERED: &str = "상대 PC에서 복사한 파일이 없어요. 상대 PC에서 파일을 먼저 복사(Ctrl+C)해 주세요.";
+pub const UNREACHABLE: &str = "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.";
 
 /// The clipboard as `ClipboardSync` uses it; tests use a fake so the real clipboard is never touched.
 pub trait ClipboardPort: Send + Sync {
@@ -45,37 +49,204 @@ impl ClipboardPort for WinClipboard {
     }
 }
 
+/// A link to another PC: its pc_id ("" = the game PC, seen from a receiver), the link, and whether it runs a build
+/// that knows the several-PC messages (only those get them).
+pub type Link = (String, Arc<PeerConnection>, bool);
 /// Every link to another PC (the game PC has one per receiving PC).
-type ConnFn = dyn Fn() -> Vec<Arc<PeerConnection>> + Send + Sync;
+type ConnFn = dyn Fn() -> Vec<Link> + Send + Sync;
+/// Opens a file-only link to another receiving PC at that address (`links::open`); receivers only.
+pub type Opener = dyn Fn(&str) -> Result<FileLink, LinkError> + Send + Sync;
 type Callback<T> = OnceLock<Box<dyn Fn(T) + Send + Sync>>;
 
 enum Job {
     Changed,
-    Text(String),
-    Png(Vec<u8>),
+    /// From that PC: put on our clipboard and pass on to the other PCs.
+    Text(String, String),
+    Png(String, Vec<u8>),
     Saved(Vec<PathBuf>, PathBuf),
     Stop,
 }
 
-fn live(conn: &ConnFn) -> Vec<Arc<PeerConnection>> {
-    conn().into_iter().filter(|c| !c.is_closed()).collect()
+/// For the file queue thread, in order.
+enum FileJob {
+    Msg(String, Message),
+    /// The link to that PC ended.
+    Dropped(String),
+    /// A direct link to that PC could not be made.
+    Unreachable(String),
+    Stop,
 }
 
-// shortcut: files talk to the first link only, so with several receiving PCs only the first can copy files; Task 6 gives transfers a peer.
-fn first(conn: &ConnFn) -> Option<Arc<PeerConnection>> {
-    live(conn).into_iter().next()
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_file_message(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::FileRequest(_)
+            | Message::FileOfferStart { .. }
+            | Message::FileEntry { .. }
+            | Message::FileChunk { .. }
+            | Message::FileOfferEnd(_)
+            | Message::FileCancel(_)
+            | Message::PeerSettings { .. }
+            | Message::PeerSpeed { .. }
+    )
+}
+
+/// Where a message for a PC goes: its direct file link, else its link to this PC, else (a receiver asking another
+/// receiver for files) a direct link opened for it.
+struct Routes {
+    conn: Arc<ConnFn>,
+    direct: Mutex<Vec<(String, Arc<FileLink>)>>,
+    opener: Option<Box<Opener>>,
+    /// The game PC's PC list (names; addresses for direct links).
+    pcs: Mutex<Vec<PcEntry>>,
+    limit_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
+    speed_mbps: Arc<dyn Fn() -> i32 + Send + Sync>,
+    file_q: Sender<FileJob>,
+}
+
+impl Routes {
+    fn links(&self) -> Vec<Link> {
+        (self.conn)().into_iter().filter(|(_, c, _)| !c.is_closed()).collect()
+    }
+
+    fn main(&self, pc: &str) -> Option<Arc<PeerConnection>> {
+        self.links().into_iter().find(|(id, _, _)| id == pc).map(|(_, c, _)| c)
+    }
+
+    fn direct(&self, pc: &str) -> Option<Arc<FileLink>> {
+        lock(&self.direct).iter().find(|(id, l)| id == pc && !l.conn.is_closed()).map(|(_, l)| l.clone())
+    }
+
+    fn address(&self, pc: &str) -> Option<String> {
+        lock(&self.pcs).iter().find(|p| p.pc_id == pc).map(|p| p.address.clone()).filter(|a| !a.is_empty())
+    }
+
+    /// That PC's name when there are three PCs or more.
+    fn pc_name(&self, pc: &str) -> Option<String> {
+        let pcs = lock(&self.pcs);
+        if pcs.len() < 3 {
+            return None;
+        }
+        pcs.iter().find(|p| p.pc_id == pc).map(|p| p.name.clone())
+    }
+
+    fn reachable(&self, pc: &str) -> bool {
+        self.direct(pc).is_some() || self.main(pc).is_some() || (self.opener.is_some() && self.address(pc).is_some())
+    }
+
+    fn send(self: &Arc<Self>, to: &str, m: Message) {
+        if to == EVERY_PC {
+            for (_, c, _) in self.links() {
+                let _ = c.send(m.clone());
+            }
+        } else if let Some(l) = self.direct(to) {
+            let _ = l.send(m);
+        } else if let Some(c) = self.main(to) {
+            let _ = c.send(m);
+        } else if matches!(m, Message::FileRequest(_)) && self.opener.is_some() {
+            self.open_and_send(to, m);
+        }
+        // else the link is gone: the transfer ends through its disconnect
+    }
+
+    fn send_bulk(&self, to: &str, m: Message) -> io::Result<()> {
+        match (self.direct(to), self.main(to)) {
+            (Some(l), _) => l.send_bulk(m).map_err(io::Error::other),
+            (None, Some(c)) => c.send_bulk(m).map_err(io::Error::other),
+            (None, None) => Err(io::Error::other("연결이 끊겼어요")),
+        }
+    }
+
+    /// Opens a file link to `to` off the caller's thread (FileTransfer holds its lock), then sends `first` on it.
+    fn open_and_send(self: &Arc<Self>, to: &str, first: Message) {
+        let (me, to) = (self.clone(), to.to_string());
+        let r = thread::Builder::new().name("MonitorBridge file link".into()).spawn(move || {
+            let link = match me.address(&to) {
+                Some(a) => (me.opener.as_ref().expect("checked"))(&a).map_err(|e| format!("{a}: {e:?}")),
+                None => Err("no address".to_string()),
+            };
+            match link {
+                Ok(l) => me.run_link(to, Arc::new(l), Some(first)),
+                Err(e) => {
+                    log::info(&format!("file link to {to}: {e}"));
+                    let _ = me.file_q.send(FileJob::Unreachable(to));
+                }
+            }
+        });
+        if let Err(e) = r {
+            log::error(&format!("file link thread: {e}"));
+        }
+    }
+
+    /// Runs a direct file link to `pc` until it ends (blocks). Each side first tells its copy and speed limits.
+    fn run_link(&self, pc: String, link: Arc<FileLink>, first: Option<Message>) {
+        {
+            let mut d = lock(&self.direct);
+            d.retain(|(id, l)| id != &pc || !l.conn.is_closed());
+            d.push((pc.clone(), link.clone()));
+        }
+        let _ = link.send(Message::PeerSettings { file_limit_mb: ((self.limit_bytes)() >> 20) as i32 });
+        let _ = link.send(Message::PeerSpeed { mbps: (self.speed_mbps)() });
+        if let Some(m) = first {
+            let _ = link.send(m);
+        }
+        let q = self.file_q.clone();
+        link.run(|m| {
+            // Only file traffic belongs on a file link.
+            if is_file_message(&m) {
+                let _ = q.send(FileJob::Msg(pc.clone(), m));
+            }
+        });
+        let last = {
+            let mut d = lock(&self.direct);
+            d.retain(|(_, l)| !Arc::ptr_eq(l, &link));
+            !d.iter().any(|(id, _)| id == &pc)
+        };
+        if last {
+            let _ = self.file_q.send(FileJob::Dropped(pc));
+        }
+    }
+
+    /// The idle timer must not close a link a transfer still runs or waits on.
+    fn keep_open(&self, pcs: &[String]) {
+        for (id, l) in lock(&self.direct).iter() {
+            if pcs.contains(id) {
+                l.keep_alive();
+            }
+        }
+    }
+
+    fn close_all(&self) {
+        for (_, l) in lock(&self.direct).drain(..) {
+            l.close();
+        }
+    }
 }
 
 /// What the clipboard worker thread needs.
 struct Inner {
     port: Arc<dyn ClipboardPort>,
-    conn: Arc<ConnFn>,
+    routes: Arc<Routes>,
     echo: ClipboardEcho,
     files: FileTransfer,
     on_saved: Callback<(Vec<PathBuf>, PathBuf)>,
 }
 
 impl Inner {
+    /// To every link but the one it came from (`from`: None = our own copy). A receiver's only link is the game
+    /// PC's, so it never passes on what the game PC sent.
+    fn pass_on(&self, from: Option<&str>, m: Message) {
+        for (id, c, _) in self.routes.links().into_iter().filter(|(id, _, _)| Some(id.as_str()) != from) {
+            if let Err(e) = c.send_bulk(m.clone()) {
+                log::error(&format!("clipboard to {id}: {e}"));
+            }
+        }
+    }
+
     fn on_local_change(&self) {
         let content = match self.port.read() {
             Ok(Some(c)) => c,
@@ -94,38 +265,32 @@ impl Inner {
         }
         // Anything else now on the clipboard means the copied files are no longer what is on offer.
         self.files.withdraw();
-        let conns = live(&*self.conn);
-        if conns.is_empty() {
-            return;
-        }
         let (echo, m) = match content {
             ClipContent::Png(png) => (self.echo.is_echo(&png), Message::ClipboardImage(png)),
             ClipContent::Text(text) => (self.echo.is_echo(text.as_bytes()), Message::ClipboardText(text)),
             ClipContent::Files(_) => return,
         };
-        if echo {
-            return;
-        }
-        for c in conns {
-            if let Err(e) = c.send_bulk(m.clone()) {
-                log::error(&format!("clipboard: {e}"));
-            }
+        if !echo {
+            self.pass_on(None, m);
         }
     }
 
-    // Marked before writing: our own write comes back as a change on this same thread right after.
-    fn set_text(&self, text: &str) {
+    // Marked before writing: our own write comes back as a change on this same thread right after. What came from
+    // one PC was already passed on to the others, so that change is never sent anywhere.
+    fn set_text(&self, from: &str, text: String) {
         self.echo.mark_received(text.as_bytes());
-        if let Err(e) = self.port.write_text(text) {
+        if let Err(e) = self.port.write_text(&text) {
             log::error(&format!("clipboard: {e}"));
         }
+        self.pass_on(Some(from), Message::ClipboardText(text));
     }
 
-    fn set_image(&self, png: &[u8]) {
-        self.echo.mark_received(png);
-        if let Err(e) = self.port.write_png(png) {
+    fn set_image(&self, from: &str, png: Vec<u8>) {
+        self.echo.mark_received(&png);
+        if let Err(e) = self.port.write_png(&png) {
             log::error(&format!("clipboard: {e}")); // not a valid image, or the clipboard stayed busy
         }
+        self.pass_on(Some(from), Message::ClipboardImage(png));
     }
 }
 
@@ -137,10 +302,10 @@ pub fn startup_cleanup() {
         String::new(),
         Box::new(|_| {}),
         Box::new(|_, _| {}),
-        Box::new(|_| {}),
-        Box::new(|_| Ok(())),
+        Box::new(|_, _| {}),
+        Box::new(|_, _| Ok(())),
         Box::new(|| 0),
-        Box::new(|| false),
+        Box::new(|_| false),
     )
     .startup_cleanup(&mb_core::files::transfer::temp_root());
 }
@@ -148,28 +313,30 @@ pub fn startup_cleanup() {
 pub struct ClipboardSync {
     inner: Arc<Inner>,
     jobs: Sender<Job>,
-    file_q: Sender<Message>,
-    limit_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
-    speed_mbps: Arc<dyn Fn() -> i32 + Send + Sync>,
-    peer_name: String,
+    file_q: Sender<FileJob>,
+    /// The links seen by the last `check_links`.
+    known: Mutex<Vec<(String, Arc<PeerConnection>)>>,
     notify: Arc<dyn Fn(&str) + Send + Sync>,
     _watch: Option<Box<dyn Send + Sync>>,
 }
 
 impl ClipboardSync {
-    /// `peer_name`: "게임컴" or "송출컴", the other PC as people call it in notices.
+    /// `peer_name`: "게임컴" or "송출컴", the other PC as people call it in notices (with two PCs).
     /// `limit_bytes` and `speed_mbps` are read when used, so a saved setting applies at once.
+    /// `opener`: on a receiver, opens file links to other receivers; None on the game PC.
     pub fn new(
         conn: Box<ConnFn>,
         limit_bytes: Box<dyn Fn() -> u64 + Send + Sync>,
         speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
         peer_name: &str,
         notify: Box<dyn Fn(&str) + Send + Sync>,
+        opener: Option<Box<Opener>>,
     ) -> ClipboardSync {
-        Self::build(Arc::new(WinClipboard), conn, limit_bytes, speed_mbps, peer_name, notify, None)
+        Self::build(Arc::new(WinClipboard), conn, limit_bytes, speed_mbps, peer_name, notify, opener, None)
     }
 
     /// `staging_record`: where FileTransfer notes receiving folders (None = the real `%AppData%` one).
+    #[allow(clippy::too_many_arguments)]
     fn build(
         port: Arc<dyn ClipboardPort>,
         conn: Box<ConnFn>,
@@ -177,15 +344,28 @@ impl ClipboardSync {
         speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
         peer_name: &str,
         notify: Box<dyn Fn(&str) + Send + Sync>,
+        opener: Option<Box<Opener>>,
         staging_record: Option<PathBuf>,
     ) -> ClipboardSync {
-        let conn: Arc<ConnFn> = Arc::from(conn);
         let limit_bytes: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::from(limit_bytes);
         let speed_mbps: Arc<dyn Fn() -> i32 + Send + Sync> = Arc::from(speed_mbps);
         let notify: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(notify);
         let (jobs, jobs_rx) = mpsc::channel();
-        // FileTransfer runs these under its lock: none of them calls back into it.
-        let (l, n, j, c1, c2, s, c3) = (limit_bytes.clone(), notify.clone(), jobs.clone(), conn.clone(), conn.clone(), speed_mbps.clone(), conn.clone());
+        // shortcut: unbounded, relies on disk being faster than the LAN (as C#); bound it if slow disks show memory growth.
+        let (file_q, file_rx) = mpsc::channel::<FileJob>();
+        let routes = Arc::new(Routes {
+            conn: Arc::from(conn),
+            direct: Mutex::new(Vec::new()),
+            opener,
+            pcs: Mutex::new(Vec::new()),
+            limit_bytes: limit_bytes.clone(),
+            speed_mbps: speed_mbps.clone(),
+            file_q: file_q.clone(),
+        });
+        // FileTransfer runs these under its lock: none of them calls back into it, none waits on the network
+        // except `send_bulk` on its own sender thread.
+        let (l, n, j, s) = (limit_bytes.clone(), notify.clone(), jobs.clone(), speed_mbps.clone());
+        let (r1, r2, r3, r4) = (routes.clone(), routes.clone(), routes.clone(), routes.clone());
         let mut files = FileTransfer::new(
             Box::new(move || l()),
             peer_name.to_string(),
@@ -193,22 +373,16 @@ impl ClipboardSync {
             Box::new(move |paths, dest| {
                 let _ = j.send(Job::Saved(paths, dest));
             }),
-            Box::new(move |m| {
-                if let Some(c) = first(&*c1) {
-                    let _ = c.send(m);
-                }
-            }),
-            Box::new(move |m| match first(&*c2) {
-                Some(c) => c.send_bulk(m).map_err(io::Error::other),
-                None => Err(io::Error::other("연결이 끊겼어요")),
-            }),
+            Box::new(move |to, m| r1.send(to, m)),
+            Box::new(move |to, m| r2.send_bulk(to, m)),
             Box::new(move || s()),
-            Box::new(move || first(&*c3).is_some()),
-        );
+            Box::new(move |pc| r3.reachable(pc)),
+        )
+        .with_pc_names(Box::new(move |pc| r4.pc_name(pc)));
         if let Some(p) = staging_record {
             files = files.with_staging_record(p);
         }
-        let inner = Arc::new(Inner { port, conn, echo: ClipboardEcho::new(), files, on_saved: OnceLock::new() });
+        let inner = Arc::new(Inner { port, routes, echo: ClipboardEcho::new(), files, on_saved: OnceLock::new() });
 
         let w = inner.clone();
         thread::spawn(move || {
@@ -216,8 +390,8 @@ impl ClipboardSync {
                 match job {
                     Job::Stop => break,
                     Job::Changed => w.on_local_change(),
-                    Job::Text(t) => w.set_text(&t),
-                    Job::Png(p) => w.set_image(&p),
+                    Job::Text(from, t) => w.set_text(&from, t),
+                    Job::Png(from, p) => w.set_image(&from, p),
                     Job::Saved(paths, dest) => {
                         if let Some(cb) = w.on_saved.get() {
                             cb((paths, dest));
@@ -226,12 +400,21 @@ impl ClipboardSync {
                 }
             }
         });
-        // shortcut: unbounded, relies on disk being faster than the LAN (as C#); bound it if slow disks show memory growth.
-        let (file_q, file_rx) = mpsc::channel::<Message>();
-        let f = inner.files.clone();
+        let (f, n) = (inner.files.clone(), notify.clone());
         thread::spawn(move || {
-            for m in file_rx {
-                f.on_message(m);
+            for job in file_rx {
+                match job {
+                    FileJob::Stop => break,
+                    FileJob::Msg(from, Message::PeerSettings { file_limit_mb }) => f.set_peer_limit_mb(&from, Some(file_limit_mb)),
+                    FileJob::Msg(from, Message::PeerSpeed { mbps }) => f.set_peer_speed_mbps(&from, Some(mbps)),
+                    FileJob::Msg(from, m) => f.on_message(&from, m),
+                    FileJob::Dropped(pc) => f.on_disconnected(&pc),
+                    // After the request is cleared, so a paste right after the notice is not "busy".
+                    FileJob::Unreachable(pc) => {
+                        f.on_disconnected(&pc);
+                        n(UNREACHABLE);
+                    }
+                }
             }
         });
         let j = jobs.clone();
@@ -244,68 +427,107 @@ impl ClipboardSync {
                 None
             }
         };
-        ClipboardSync { inner, jobs, file_q, limit_bytes, speed_mbps, peer_name: peer_name.to_string(), notify, _watch: watch }
+        ClipboardSync { inner, jobs, file_q, known: Mutex::new(Vec::new()), notify, _watch: watch }
     }
 
-    /// Messages from the peer, on the network thread.
-    pub fn on_message(&self, m: Message) {
+    /// Messages from the PC `from` (its link's pc_id), on that link's network thread.
+    pub fn on_message(&self, from: &str, m: Message) {
         match m {
             Message::ClipboardText(t) => {
-                let _ = self.jobs.send(Job::Text(t));
+                let _ = self.jobs.send(Job::Text(from.into(), t));
             }
             Message::ClipboardImage(p) => {
-                let _ = self.jobs.send(Job::Png(p));
+                let _ = self.jobs.send(Job::Png(from.into(), p));
             }
-            Message::FileListOffer { .. }
-            | Message::FileRequest(_)
-            | Message::FileOfferStart { .. }
-            | Message::FileEntry { .. }
-            | Message::FileChunk { .. }
-            | Message::FileOfferEnd(_)
-            | Message::FileCancel(_) => {
-                let _ = self.file_q.send(m);
+            Message::FileListOffer { id, count, total_bytes, ref first_name } => {
+                // The game PC tells the other new-build receivers what this one copied (a receiver has no others).
+                let relayed = Message::RelayedOffer { from_pc_id: from.into(), id, count, total_bytes, first_name: first_name.clone() };
+                for (_, c, _) in self.inner.routes.links().into_iter().filter(|(id, _, new)| *new && id != from) {
+                    let _ = c.send(relayed.clone());
+                }
+                let _ = self.file_q.send(FileJob::Msg(from.into(), m));
             }
-            Message::PeerSettings { file_limit_mb } => self.inner.files.set_peer_limit_mb(Some(file_limit_mb)),
-            Message::PeerSpeed { mbps } => self.inner.files.set_peer_speed_mbps(Some(mbps)),
+            Message::RelayedOffer { from_pc_id, id, count, total_bytes, first_name } => {
+                let offer = Message::FileListOffer { id, count, total_bytes, first_name };
+                let _ = self.file_q.send(FileJob::Msg(from_pc_id, offer));
+            }
+            m if is_file_message(&m) => {
+                let _ = self.file_q.send(FileJob::Msg(from.into(), m));
+            }
             _ => {}
         }
     }
 
-    /// Tells the peer our build, copy limit and speed limit (C# `SendSettings`, same order); call on every new
-    /// connection and whenever the settings change. Also re-sends our file offer, which the peer forgot when the link dropped.
-    pub fn send_settings(&self) {
-        let conns = live(&*self.inner.conn);
-        if conns.is_empty() {
-            return;
-        }
-        for c in conns {
-            let _ = c.send(Message::Hello { build: BUILD.into() });
-            let _ = c.send(Message::PeerSettings { file_limit_mb: ((self.limit_bytes)() >> 20) as i32 });
-            let _ = c.send(Message::PeerSpeed { mbps: (self.speed_mbps)() });
-        }
-        self.inner.files.reannounce();
+    /// The game PC's PC list (from `PcList` on a receiver; what it sends, on the game PC).
+    pub fn set_pcs(&self, pcs: Vec<PcEntry>) {
+        *lock(&self.inner.routes.pcs) = pcs;
     }
 
-    /// The link dropped: transfers in flight fail with a notice.
-    pub fn on_disconnected(&self) {
-        self.inner.files.on_disconnected();
+    /// A file link another receiver opened to this PC; runs it here until it ends (call on the link's own thread).
+    pub fn on_file_link(&self, link: FileLink) {
+        let pc = link.pc_id.clone();
+        self.inner.routes.run_link(pc, Arc::new(link), None);
+    }
+
+    fn settings_to(&self, c: &PeerConnection) {
+        let _ = c.send(Message::Hello { build: BUILD.into() });
+        let _ = c.send(Message::PeerSettings { file_limit_mb: ((self.inner.routes.limit_bytes)() >> 20) as i32 });
+        let _ = c.send(Message::PeerSpeed { mbps: (self.inner.routes.speed_mbps)() });
+    }
+
+    /// Tells every PC our build, copy limit and speed limit (C# `SendSettings`, same order) and re-sends our file
+    /// offer; call when the settings change. New links get the same from `check_links`.
+    pub fn send_settings(&self) {
+        let links = self.inner.routes.links();
+        if links.is_empty() {
+            return;
+        }
+        for (_, c, _) in &links {
+            self.settings_to(c);
+        }
+        self.inner.files.reannounce(EVERY_PC);
+    }
+
+    /// Call every second: a link that went away ends that PC's transfers (with a notice); a new one gets our
+    /// settings and file offer, which the other PC forgot when its link dropped. True when the links changed.
+    pub fn check_links(&self) -> bool {
+        let now = self.inner.routes.links();
+        let (gone, new) = {
+            let mut known = lock(&self.known);
+            let gone: Vec<String> = known.iter().filter(|(_, c)| !now.iter().any(|(_, n, _)| Arc::ptr_eq(c, n))).map(|(id, _)| id.clone()).collect();
+            let new: Vec<Link> = now.iter().filter(|(_, n, _)| !known.iter().any(|(_, c)| Arc::ptr_eq(c, n))).cloned().collect();
+            *known = now.iter().map(|(id, c, _)| (id.clone(), c.clone())).collect();
+            (gone, new)
+        };
+        for pc in &gone {
+            let _ = self.file_q.send(FileJob::Dropped(pc.clone()));
+        }
+        for (pc, c, _) in &new {
+            self.settings_to(c);
+            self.inner.files.reannounce(pc);
+        }
+        self.inner.routes.keep_open(&self.inner.files.busy_with());
+        !gone.is_empty() || !new.is_empty()
     }
 
     /// Right-click "붙여넣기" landed here with the folder it was used on (C# `TrayContext.OnPaste`).
-    /// `confirm` asks the person (the paste confirmation window); false stops quietly.
-    pub fn paste_into(&self, folder: &Path, confirm: impl FnOnce(&FileListOffer) -> bool) {
+    /// `confirm` asks the person (the paste confirmation window) with the name of the PC the files are on; false
+    /// stops quietly.
+    pub fn paste_into(&self, folder: &Path, confirm: impl FnOnce(&str, &FileListOffer) -> bool) {
         if !folder.is_dir() {
             // Quick access, libraries and similar views pass a virtual location, not a folder.
             return (self.notify)("이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.");
         }
-        let Some(offer) = self.inner.files.pending() else { return (self.notify)(NOTHING_OFFERED) };
-        if !confirm(&offer) {
+        let Some((from, offer)) = self.inner.files.pending() else { return (self.notify)(NOTHING_OFFERED) };
+        let peer = self.inner.files.peer_label(&from);
+        if !confirm(&peer, &offer) {
             return;
         }
         let notice = match self.inner.files.request(folder, offer.id) {
             RequestResult::Started => return,
+            RequestResult::Queued => WAITING_NOTICE.to_string(),
             RequestResult::Changed => "그 사이에 상대 PC에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요.".to_string(),
-            RequestResult::NotConnected => format!("{}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요.", self.peer_name),
+            RequestResult::NotConnected => format!("{peer}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
             RequestResult::Busy => "이미 파일을 주고받는 중이에요. 끝나거나 취소한 뒤에 다시 가져와 주세요.".to_string(),
             RequestResult::TooBig => "파일이 복사 한도보다 커서 가져올 수 없어요. 두 PC 설정의 파일 복사 한도를 확인해 주세요.".to_string(),
             RequestResult::NothingOffered => NOTHING_OFFERED.to_string(),
@@ -317,17 +539,22 @@ impl ClipboardSync {
         self.inner.files.progress()
     }
     #[cfg(test)]
-    pub fn pending(&self) -> Option<FileListOffer> {
+    pub fn pending(&self) -> Option<(String, FileListOffer)> {
         self.inner.files.pending()
     }
     pub fn cancel_all(&self) -> bool {
         self.inner.files.cancel_all()
     }
+
+    // shortcut: the tray menu shows the first link's limits only; per-PC values belong in the PC table (task 8).
+    fn first_pc(&self) -> Option<String> {
+        self.inner.routes.links().into_iter().next().map(|(id, _, _)| id)
+    }
     pub fn peer_limit_mb(&self) -> Option<i32> {
-        self.inner.files.peer_limit_mb()
+        self.inner.files.peer_limit_mb(&self.first_pc()?)
     }
     pub fn peer_speed_mbps(&self) -> Option<i32> {
-        self.inner.files.peer_speed_mbps()
+        self.inner.files.peer_speed_mbps(&self.first_pc()?)
     }
 
     /// Files fetched from the peer were saved: final paths and their folder. Runs on the clipboard worker thread.
@@ -339,6 +566,8 @@ impl ClipboardSync {
 impl Drop for ClipboardSync {
     fn drop(&mut self) {
         let _ = self.jobs.send(Job::Stop);
+        let _ = self.file_q.send(FileJob::Stop); // the routes keep a sender, so the queue would never end by itself
+        self.inner.routes.close_all();
     }
 }
 
@@ -346,9 +575,11 @@ impl Drop for ClipboardSync {
 mod tests {
     use super::*;
     use crate::host::tests::{peer_dll, quiet_log};
+    use crate::links::{self, LinkError};
+    use mb_core::net::auth_limiter::AuthLimiter;
     use mb_core::net::secure_channel::SecureChannel;
     use std::io::{BufRead, BufReader};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
     use std::sync::Mutex;
@@ -413,12 +644,14 @@ mod tests {
         p
     }
 
-    /// One PC: a ClipboardSync on a fake clipboard, a temp folder, and what it told the person.
+    /// One PC: a ClipboardSync on a fake clipboard, its links, a temp folder, and what it was told and shown.
     struct Side {
         sync: Arc<ClipboardSync>,
         clip: Arc<FakeClip>,
-        slot: Arc<Mutex<Option<Arc<PeerConnection>>>>,
+        slot: Arc<Mutex<Vec<Link>>>,
         notices: Arc<Mutex<Vec<String>>>,
+        /// Every message that came in on its links.
+        got: Arc<Mutex<Vec<Message>>>,
         saved: mpsc::Receiver<(Vec<PathBuf>, PathBuf)>,
         speed: Arc<AtomicI32>,
         dir: PathBuf,
@@ -426,53 +659,69 @@ mod tests {
 
     impl Drop for Side {
         fn drop(&mut self) {
-            if let Some(c) = self.slot.lock().unwrap().take() {
+            for (_, c, _) in self.slot.lock().unwrap().drain(..) {
                 c.close();
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    fn side(peer_name: &str) -> Side {
+    fn side_with(peer_name: &str, opener: Option<Box<Opener>>) -> Side {
         quiet_log();
-        let (clip, slot, notices, speed, dir) = (Arc::new(FakeClip::default()), Arc::new(Mutex::new(None::<Arc<PeerConnection>>)), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicI32::new(0)), temp_dir("side"));
+        let (clip, slot, notices, speed, dir) = (Arc::new(FakeClip::default()), Arc::new(Mutex::new(Vec::<Link>::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicI32::new(0)), temp_dir("side"));
         let (s, n, sp) = (slot.clone(), notices.clone(), speed.clone());
         let sync = ClipboardSync::build(
             clip.clone(),
-            Box::new(move || s.lock().unwrap().clone().into_iter().collect()),
+            Box::new(move || s.lock().unwrap().clone()),
             Box::new(|| 1 << 30),
             Box::new(move || sp.load(SeqCst)),
             peer_name,
             Box::new(move |t| n.lock().unwrap().push(t.to_string())),
+            opener,
             Some(dir.join("receiving.txt")),
         );
         let (tx, saved) = mpsc::channel();
         sync.on_saved(move |s| {
             let _ = tx.send(s);
         });
-        Side { sync: Arc::new(sync), clip, slot, notices, saved, speed, dir }
+        Side { sync: Arc::new(sync), clip, slot, notices, got: Arc::default(), saved, speed, dir }
     }
 
-    /// Runs `conn` for `side`, handing every message to its ClipboardSync.
-    fn attach(side: &Side, conn: Arc<PeerConnection>) {
-        *side.slot.lock().unwrap() = Some(conn.clone());
-        let s = side.sync.clone();
-        thread::spawn(move || conn.run(|m| s.on_message(m)));
+    fn side(peer_name: &str) -> Side {
+        side_with(peer_name, None)
     }
 
-    /// Connects two sides over loopback, then each sends its settings as the tray does on a new connection.
-    fn link(a: &Side, b: &Side) {
+    /// Runs `conn` for `side` as its link to `pc_id`, handing every message to its ClipboardSync.
+    fn attach(side: &Side, pc_id: &str, conn: Arc<PeerConnection>, new_build: bool) {
+        side.slot.lock().unwrap().push((pc_id.into(), conn.clone(), new_build));
+        let (s, got, id) = (side.sync.clone(), side.got.clone(), pc_id.to_string());
+        thread::spawn(move || {
+            conn.run(|m| {
+                got.lock().unwrap().push(m.clone());
+                s.on_message(&id, m)
+            })
+        });
+    }
+
+    /// Links the game PC `game` (which calls the receiver `rx_id`) and the receiver `rx` over loopback, then each
+    /// notices the new link as the tray's tick does (settings and file offer go over).
+    fn connect(game: &Side, rx_id: &str, rx: &Side, new_build: bool) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let server = thread::spawn(move || SecureChannel::accept(l.accept().unwrap().0, "pw", false).unwrap());
         let ca = SecureChannel::connect(TcpStream::connect(addr).unwrap(), "pw", false).unwrap();
         let cb = server.join().unwrap();
-        attach(a, PeerConnection::new(ca, PING, TIMEOUT));
-        attach(b, PeerConnection::new(cb, PING, TIMEOUT));
-        a.sync.send_settings();
-        b.sync.send_settings();
+        attach(game, rx_id, PeerConnection::new(ca, PING, TIMEOUT), new_build);
+        attach(rx, "", PeerConnection::new(cb, PING, TIMEOUT), false);
+        game.sync.check_links();
+        rx.sync.check_links();
     }
 
+    fn link(a: &Side, b: &Side) {
+        connect(a, "RX", b, false);
+    }
+
+    /// The game PC `a` and one receiving PC `b`, as with two PCs today.
     fn pair() -> (Side, Side) {
         let (a, b) = (side("송출컴"), side("게임컴"));
         link(&a, &b);
@@ -488,6 +737,10 @@ mod tests {
             assert!(Instant::now() < until, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn offer_of(s: &Side) -> Option<FileListOffer> {
+        s.sync.pending().map(|(_, o)| o)
     }
 
     #[test]
@@ -524,16 +777,16 @@ mod tests {
         let src = a.dir.join("편집용 영상.mp4");
         std::fs::write(&src, b"video bytes").unwrap();
         a.clip.copy(ClipContent::Files(vec![src]));
-        let offer = wait_for("offer", || b.sync.pending());
+        let offer = wait_for("offer", || offer_of(&b));
         assert_eq!((offer.count, offer.total_bytes, offer.first_name.as_str()), (1, 11, "편집용 영상.mp4"));
         let dest = b.dir.join("받은 곳");
         std::fs::create_dir_all(&dest).unwrap();
         let mut asked = None;
-        b.sync.paste_into(&dest, |o| {
-            asked = Some(o.first_name.clone());
+        b.sync.paste_into(&dest, |peer, o| {
+            asked = Some((peer.to_string(), o.first_name.clone()));
             true
         });
-        assert_eq!(asked.as_deref(), Some("편집용 영상.mp4"));
+        assert_eq!(asked, Some(("게임컴".to_string(), "편집용 영상.mp4".to_string())));
         let (paths, folder) = b.saved.recv_timeout(Duration::from_secs(10)).expect("saved");
         assert_eq!((paths, folder), (vec![dest.join("편집용 영상.mp4")], dest.clone()));
         assert_eq!(std::fs::read(dest.join("편집용 영상.mp4")).unwrap(), b"video bytes");
@@ -545,7 +798,7 @@ mod tests {
         let src = a.dir.join("a.txt");
         std::fs::write(&src, b"x").unwrap();
         a.clip.copy(ClipContent::Files(vec![src]));
-        wait_for("offer", || b.sync.pending());
+        wait_for("offer", || offer_of(&b));
         a.clip.clear();
         wait_for("withdrawn", || b.sync.pending().is_none().then_some(()));
     }
@@ -553,8 +806,8 @@ mod tests {
     #[test]
     fn paste_notices_match_csharp() {
         let (_a, b) = pair();
-        b.sync.paste_into(&b.dir.join("없는 폴더"), |_| panic!("not asked"));
-        b.sync.paste_into(&b.dir, |_| panic!("not asked"));
+        b.sync.paste_into(&b.dir.join("없는 폴더"), |_, _| panic!("not asked"));
+        b.sync.paste_into(&b.dir, |_, _| panic!("not asked"));
         assert_eq!(*b.notices.lock().unwrap(), ["이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.", NOTHING_OFFERED]);
     }
 
@@ -566,28 +819,151 @@ mod tests {
         let data: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
         std::fs::write(&src, &data).unwrap();
         a.clip.copy(ClipContent::Files(vec![src]));
-        let offer = wait_for("offer", || b.sync.pending());
+        let offer = wait_for("offer", || offer_of(&b));
         let dest = b.dir.join("dest");
         std::fs::create_dir_all(&dest).unwrap();
-        b.sync.paste_into(&dest, |_| true);
+        b.sync.paste_into(&dest, |_, _| true);
         wait_for("some bytes", || b.sync.progress().filter(|p| p.done > 0).map(|_| ()));
 
-        let old = a.slot.lock().unwrap().take().unwrap();
+        let (_, old, _) = a.slot.lock().unwrap().pop().unwrap();
         old.close();
-        b.slot.lock().unwrap().take();
-        a.sync.on_disconnected();
-        b.sync.on_disconnected();
-        assert!(b.notices.lock().unwrap().iter().any(|n| n == DISCONNECTED));
+        b.slot.lock().unwrap().clear();
+        assert!(a.sync.check_links());
+        assert!(b.sync.check_links());
+        wait_for("disconnect notice", || b.notices.lock().unwrap().iter().any(|n| n == DISCONNECTED).then_some(()));
         assert!(!dest.join("big.bin").exists());
 
         a.speed.store(0, SeqCst);
         link(&a, &b); // a re-announces its offer
-        let again = wait_for("offer again", || b.sync.pending().filter(|o| o.id == offer.id));
-        b.sync.paste_into(&dest, |_| true);
+        let again = wait_for("offer again", || offer_of(&b).filter(|o| o.id == offer.id));
+        b.sync.paste_into(&dest, |_, _| true);
         let (paths, _) = b.saved.recv_timeout(Duration::from_secs(20)).expect("saved");
         assert_eq!(paths, [dest.join("big.bin")]);
         assert_eq!(std::fs::read(dest.join("big.bin")).unwrap(), data);
         assert_eq!(again.total_bytes, data.len() as i64);
+    }
+
+    #[test]
+    fn two_pc_transfer_unchanged() {
+        let (a, b) = pair();
+        // Game PC → receiver, then receiver → game PC, as with two PCs today.
+        let src = a.dir.join("a.txt");
+        std::fs::write(&src, b"from the game PC").unwrap();
+        a.clip.copy(ClipContent::Files(vec![src]));
+        wait_for("offer", || offer_of(&b));
+        let dest = b.dir.join("in");
+        std::fs::create_dir_all(&dest).unwrap();
+        b.sync.paste_into(&dest, |_, _| true);
+        b.saved.recv_timeout(Duration::from_secs(10)).expect("saved on the receiver");
+        let src = b.dir.join("b.txt");
+        std::fs::write(&src, b"from the stream PC").unwrap();
+        b.clip.copy(ClipContent::Files(vec![src]));
+        wait_for("offer", || offer_of(&a).filter(|o| o.first_name == "b.txt"));
+        let dest = a.dir.join("in");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut asked = None;
+        a.sync.paste_into(&dest, |peer, _| {
+            asked = Some(peer.to_string());
+            true
+        });
+        assert_eq!(asked.as_deref(), Some("송출컴"));
+        a.saved.recv_timeout(Duration::from_secs(10)).expect("saved on the game PC");
+        assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"from the stream PC");
+        // Only messages older builds know went over (types below 26).
+        for m in a.got.lock().unwrap().iter().chain(b.got.lock().unwrap().iter()) {
+            assert!(mb_core::protocol::codec::encode(m)[0] < 26, "{m:?}");
+        }
+    }
+
+    // ---- several PCs ----
+
+    #[test]
+    fn text_from_receiver_reaches_other_receivers_not_back() {
+        let (game, rx1, rx2) = (side("송출컴"), side("게임컴"), side("게임컴"));
+        connect(&game, "RX1", &rx1, true);
+        connect(&game, "RX2", &rx2, true);
+        let text = ClipContent::Text("편집 PC에서 복사".into());
+        rx1.clip.copy(text.clone());
+        wait_for("game PC", || (game.clip.writes() == [text.clone()]).then_some(()));
+        wait_for("other receiver", || (rx2.clip.writes() == [text.clone()]).then_some(()));
+        thread::sleep(Duration::from_millis(300));
+        assert!(rx1.clip.writes().is_empty(), "not sent back to where it came from");
+        assert_eq!(rx2.clip.writes().len(), 1, "once");
+    }
+
+    fn pcs() -> Vec<PcEntry> {
+        let e = |id: &str, name: &str, address: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: String::new(), address: address.into() };
+        vec![e("GAME", "게임컴", ""), e("RX1", "편집 PC", "10.0.0.7"), e("RX2", "채팅 PC", "10.0.0.8")]
+    }
+
+    /// Game PC with two receivers; RX1 copies a file and RX2 has its relayed offer.
+    fn three(rx2_opener: Box<Opener>) -> (Side, Side, Side, FileListOffer) {
+        let (game, rx1, rx2) = (side("송출컴"), side("게임컴"), side_with("게임컴", Some(rx2_opener)));
+        connect(&game, "RX1", &rx1, true);
+        connect(&game, "RX2", &rx2, true);
+        rx2.sync.set_pcs(pcs()); // the game PC's PcList
+        let src = rx1.dir.join("편집본.mp4");
+        std::fs::write(&src, b"edited video").unwrap();
+        rx1.clip.copy(ClipContent::Files(vec![src]));
+        let offer = wait_for("relayed offer", || rx2.sync.pending().filter(|(pc, _)| pc == "RX1").map(|(_, o)| o));
+        (game, rx1, rx2, offer)
+    }
+
+    #[test]
+    fn relayed_offer_paste_uses_direct_link() {
+        quiet_log();
+        // RX1's file port, handing each link to its ClipboardSync (as the receiver service does).
+        let rx1_sync: Arc<Mutex<Option<Arc<ClipboardSync>>>> = Arc::default();
+        let s = rx1_sync.clone();
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let port = links::listen(lo, 0, "pw", false, Arc::new(AuthLimiter::new(5, Duration::from_secs(180))), move |l| {
+            if let Some(s) = s.lock().unwrap().clone() {
+                s.on_file_link(l);
+            }
+        })
+        .unwrap();
+        let p = port.port();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let a = asked.clone();
+        let (game, rx1, rx2, offer) = three(Box::new(move |address| {
+            a.lock().unwrap().push(address.to_string());
+            links::open("127.0.0.1", p, "pw", false)
+        }));
+        *rx1_sync.lock().unwrap() = Some(rx1.sync.clone());
+        assert_eq!(offer.first_name, "편집본.mp4");
+        let dest = rx2.dir.join("받은 곳");
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut asked_peer = None;
+        rx2.sync.paste_into(&dest, |peer, _| {
+            asked_peer = Some(peer.to_string());
+            true
+        });
+        assert_eq!(asked_peer.as_deref(), Some("편집 PC"), "three PCs: the PC's name");
+        let (paths, _) = rx2.saved.recv_timeout(Duration::from_secs(10)).expect("saved");
+        assert_eq!(paths, [dest.join("편집본.mp4")]);
+        assert_eq!(std::fs::read(dest.join("편집본.mp4")).unwrap(), b"edited video");
+        assert_eq!(*asked.lock().unwrap(), ["10.0.0.7"], "opened RX1's address from the PC list");
+        assert!(!game.got.lock().unwrap().iter().any(|m| matches!(m, Message::FileChunk { .. } | Message::FileRequest(_))), "the game PC relays nothing");
+        drop(port);
+    }
+
+    #[test]
+    fn relayed_offer_unreachable_notifies() {
+        let opened = Arc::new(AtomicI32::new(0));
+        let o = opened.clone();
+        let (_game, _rx1, rx2, _) = three(Box::new(move |_| {
+            o.fetch_add(1, SeqCst);
+            Err(LinkError::Unreachable)
+        }));
+        let dest = rx2.dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let unreachable = || rx2.notices.lock().unwrap().iter().filter(|n| *n == UNREACHABLE).count();
+        rx2.sync.paste_into(&dest, |_, _| true);
+        wait_for("notice", || (unreachable() == 1).then_some(()));
+        rx2.sync.paste_into(&dest, |_, _| true); // not stuck "busy": it tries again
+        wait_for("second notice", || (unreachable() == 2).then_some(()));
+        assert_eq!(opened.load(SeqCst), 2);
+        assert_eq!(UNREACHABLE, "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.");
     }
 
     /// Kills the C# peer when the test ends, even by a failed assert.
@@ -611,7 +987,7 @@ mod tests {
         let port: u16 = line.trim().strip_prefix("READY ").expect("READY line").parse().unwrap();
         let a = side("게임컴");
         let ch = SecureChannel::connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), "pw", false).unwrap();
-        attach(&a, PeerConnection::new(ch, PING, TIMEOUT));
+        attach(&a, "", PeerConnection::new(ch, PING, TIMEOUT), false);
         let text = "방송 제목 🎮 C# 확인";
         a.clip.copy(ClipContent::Text(text.into()));
         wait_for("echo from C#", || (a.clip.writes() == [ClipContent::Text(text.into())]).then_some(()));
