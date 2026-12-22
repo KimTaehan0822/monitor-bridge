@@ -49,7 +49,7 @@
 9. `gh release create vx.y.z <zip> --title vx.y.z --notes-file <노트>`. 노트는 한국어로 "새 기능 / 고친 점 / 주의 / 압축 파일 내용" 형식이고, 맨 아래에 "Made with Slint - https://slint.dev"를 꼭 넣어요(Slint 무료 라이선스 조건).
 10. 게임컴용 exe를 넘길 준비(경로는 `CLAUDE.local.md`).
 
-C# 판을 아직 배포한다면 7번 대신 `dotnet publish src/MonitorBridge -c Release -o <임시 폴더>`를 쓰고, 압축 파일에는 루트의 `THIRD-PARTY-NOTICES.txt`를 넣어요.
+C# 판을 아직 배포한다면 6번 대신 `dotnet publish src/MonitorBridge -c Release -o <임시 폴더>`를 쓰고, 압축 파일에는 루트의 `THIRD-PARTY-NOTICES.txt`를 넣어요.
 
 ## 알려진 문제
 - 테스트가 실제 기록 파일 `%AppData%\MonitorBridge\log.txt`에 글을 남겨요. 기록을 볼 때 테스트 줄(예: `MonitorBridge.Core.Tests` 스택)은 무시해요.
