@@ -134,6 +134,7 @@ impl Steps for Real {
             Command::RenderRipple(path) => done(render::render_ripple(&path)),
             Command::RenderTrayMenu(dir) => done(render::render_tray_menu(&dir)),
             Command::PreviewSettings(path) => done(preview_settings(&path)),
+            Command::PreviewMenu(path) => done(preview_menu(&path)),
             Command::Paste(_) | Command::Run { .. } => unreachable!("handled by run"),
         }
     }
@@ -200,6 +201,35 @@ fn preview_settings(path: &Path) -> std::io::Result<std::path::PathBuf> {
         next.save(&copy, &vault)?;
     }
     Ok(copy)
+}
+
+/// `--preview-menu`: the tray menu as the tray opens it, at the bottom-right corner of the primary screen (where the
+/// tray is), for 3 s. No services. Writes one line per 100 ms: size, position, and whether it has the foreground.
+fn preview_menu(log_path: &Path) -> std::io::Result<()> {
+    use std::fmt::Write;
+    use slint::ComponentHandle;
+    use std::{cell::RefCell, rc::Rc};
+    tray_app::select_backend().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let ui = ui::TrayMenu::new().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let info = tray_app::info_lines(host::BUILD, None, 500, None, 0, None);
+    tray_app::fill_menu(&ui, true, Role::Host, host::HostStatus::Connected, mb_win::admin::is_elevated(), info, None);
+    let (_, _, r, b) = mb_win::tray::work_area_at(0, 0);
+    let hwnd = tray_app::show_menu(&ui, r - 60, b + 20).unwrap_or(0);
+    let out = Rc::new(RefCell::new(String::new()));
+    let (o, w, start) = (out.clone(), ui.as_weak(), std::time::Instant::now());
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
+        let Some(ui) = w.upgrade() else { return };
+        let (s, p) = (ui.window().size(), ui.window().position());
+        let fg = mb_win::tray::foreground();
+        let _ = writeln!(o.borrow_mut(), "{:>4}ms size {}x{} at {},{} natural {} foreground ours {}", start.elapsed().as_millis(), s.width, s.height, p.x, p.y, ui.get_natural_height(), fg == hwnd);
+        if start.elapsed() >= std::time::Duration::from_secs(3) {
+            let _ = slint::quit_event_loop();
+        }
+    });
+    slint::run_event_loop_until_quit().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let text = out.borrow().clone();
+    std::fs::write(log_path, text)
 }
 
 /// Hardware checks that unit tests cannot do (C# `SelfTest`). Writes %TEMP%\MonitorBridge-selftest.txt.

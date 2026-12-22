@@ -90,6 +90,7 @@ export component SettingsWindow inherits Window {
     callback save();
     callback cancel();
     callback restart-admin();
+    callback quit-app(); // "종료": ends Monitor Bridge, nothing saved
     callback open-update();
     callback hotkey-key(int, string, bool, bool, bool) -> bool; // 0 lock, 1 quick
     callback hotkey-clear(int);
@@ -425,6 +426,7 @@ export component SettingsWindow inherits Window {
                 padding-top: 12px;
                 padding-bottom: 12px;
                 spacing: 8px;
+                SecondaryButton { text: "종료"; clicked => { keys.focus(); root.quit-app(); } }
                 VerticalLayout {
                     horizontal-stretch: 1;
                     alignment: center;

@@ -13,7 +13,7 @@ mb-win = { path = "../mb-win" }
 png = { version = "0.18", default-features = false }
 raw-window-handle = "0.6"
 # raw-window-handle-06: the window handle for the dark title bar (mb_win::dark_title).
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }
 
 [build-dependencies]
 slint-build = "1.19"

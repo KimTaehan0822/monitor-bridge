@@ -243,11 +243,11 @@ pub(crate) fn theme_name(t: ThemeChoice) -> &'static str {
 }
 
 /// Fills the tray menu (C# `ContextMenuStrip.Opening`); returns what each item does.
-/// The tray menu closes once another app's window has the foreground (a click into it, Alt+Tab). The menu, our
-/// tray window, the taskbar (it takes the foreground back around the icon click) and "nobody" never close it, and
-/// nothing closes it in the first 300 ms while Windows settles the activation.
-pub(crate) fn menu_close_due(fg_is_ours_or_shell: bool, since_open: Duration) -> bool {
-    !fg_is_ours_or_shell && since_open >= Duration::from_millis(300)
+/// The tray menu closes on a mouse click outside it, or when another app's window takes the foreground (Alt+Tab).
+/// Windows may refuse the menu the foreground, so "the menu is not in front" alone never closes it: only a change
+/// away from what was in front when it opened. Nothing closes it in the first 300 ms (the click that opened it).
+pub(crate) fn menu_close_due(foreground_moved: bool, clicked_outside: bool, since_open: Duration) -> bool {
+    (foreground_moved || clicked_outside) && since_open >= Duration::from_millis(300)
 }
 
 pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
@@ -796,20 +796,9 @@ impl App {
                 }
             }
         });
-        ui.window().set_position(PhysicalPosition::new(x, y));
-        // Size it from its content before it is shown; otherwise it opens as a thin unpainted strip.
-        ui.window().set_size(slint::LogicalSize::new(300.0, ui.get_natural_height()));
-        if let Err(e) = ui.show() {
-            return log::error(&format!("tray menu: {e}"));
-        }
-        let work = mb_win::tray::work_area_at(x, y);
-        windows_view::place(ui.window(), |w, h| menu_position((x, y), (w, h), work));
-        let menu_hwnd = windows_view::hwnd(ui.window());
-        if let Some(h) = menu_hwnd {
-            mb_win::tray::as_tool_window(h); // no taskbar button, and keys go to it
-        }
+        let Some(menu_hwnd) = show_menu(&ui, x, y) else { return };
         self.menu = Some((ui, actions));
-        self.watch_menu(id, menu_hwnd.unwrap_or(0));
+        self.watch_menu(id, menu_hwnd);
     }
 
     /// Closes the menu once something else takes the foreground (a click outside, Alt+Tab). Slint's focus-lost is
@@ -818,6 +807,8 @@ impl App {
     fn watch_menu(&mut self, id: u64, menu_hwnd: isize) {
         let tray_hwnd = self.tray.hwnd();
         let opened = Instant::now();
+        let at_open = mb_win::tray::foreground();
+        mb_win::tray::mouse_pressed(); // forget the click that opened it
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
             post(move |app| {
@@ -826,8 +817,11 @@ impl App {
                     return;
                 }
                 let fg = mb_win::tray::foreground();
-                let ours_or_shell = fg == 0 || fg == menu_hwnd || fg == tray_hwnd || mb_win::tray::is_shell_tray(fg);
-                if menu_close_due(ours_or_shell, opened.elapsed()) {
+                let moved = fg != 0 && fg != at_open && fg != menu_hwnd && fg != tray_hwnd && !mb_win::tray::is_shell_tray(fg);
+                let (l, t, r, b) = mb_win::tray::window_rect(menu_hwnd);
+                let (cx, cy) = mb_win::tray::cursor_pos();
+                let outside = mb_win::tray::mouse_pressed() && !(cx >= l && cx < r && cy >= t && cy < b);
+                if menu_close_due(moved, outside, opened.elapsed()) {
                     app.close_menu();
                 }
             })
@@ -867,11 +861,6 @@ impl App {
             return;
         }
         let host = self.host();
-        if host.is_some() {
-            // shortcut: temporary diagnostics for "keys stop reaching the stream PC while settings is open"; remove once found.
-            log::info("settings opened: logging the next 80 key events");
-            mb_win::hooks::diag_keys(80);
-        }
         let receiver_running = matches!(live(&self.live).map(|l| l.service), Some(Service::Receiver(_)));
         let pc_id = mb_win::monitors::computer_name();
         let layout = host.as_ref().and_then(|h| h.layout()).or_else(|| {
@@ -918,6 +907,7 @@ impl App {
         match o {
             Outcome::Cancelled => {}
             Outcome::RestartAsAdmin => self.restart_elevated(), // nothing saved
+            Outcome::Exit => self.exit(),
             Outcome::Saved(s) => self.apply_saved(s),
         }
     }
@@ -1062,6 +1052,41 @@ fn check_update() {
     }
 }
 
+/// Turns off winit's raw-input registration. While a window of ours had the focus, it stopped Windows from calling
+/// our own low-level keyboard and mouse hooks (keys typed with the settings window selected never reached the
+/// stream PC). We use no device events.
+struct NoDeviceEvents;
+
+impl slint::winit_030::CustomApplicationHandler for NoDeviceEvents {
+    fn new_events(&mut self, el: &slint::winit_030::winit::event_loop::ActiveEventLoop, cause: slint::winit_030::winit::event::StartCause) -> slint::winit_030::EventResult {
+        if cause == slint::winit_030::winit::event::StartCause::Init {
+            el.listen_device_events(slint::winit_030::winit::event_loop::DeviceEvents::Never);
+        }
+        slint::winit_030::EventResult::Propagate
+    }
+}
+
+/// Shows the menu next to the tray click at (x, y) and brings it to the front. Returns its window handle.
+pub(crate) fn show_menu(ui: &TrayMenu, x: i32, y: i32) -> Option<isize> {
+    ui.window().set_position(PhysicalPosition::new(x, y));
+    // Size it from its content before it is shown; otherwise it opens as a thin unpainted strip.
+    ui.window().set_size(slint::LogicalSize::new(300.0, ui.get_natural_height()));
+    if let Err(e) = ui.show() {
+        log::error(&format!("tray menu: {e}"));
+        return None;
+    }
+    let work = mb_win::tray::work_area_at(x, y);
+    windows_view::place(ui.window(), |w, h| menu_position((x, y), (w, h), work));
+    let menu_hwnd = windows_view::hwnd(ui.window())?;
+    mb_win::tray::as_tool_window(menu_hwnd); // no taskbar button, and keys go to it
+    Some(menu_hwnd)
+}
+
+/// Picks the winit backend with device events off (see `NoDeviceEvents`). Every run that shows windows uses it.
+pub(crate) fn select_backend() -> Result<(), slint::PlatformError> {
+    slint::BackendSelector::new().with_winit_custom_application_handler(NoDeviceEvents).select()
+}
+
 /// The tray app (C# `TrayContext`).
 pub struct TrayApp;
 
@@ -1069,7 +1094,7 @@ impl TrayApp {
     /// Runs the app on this thread until 종료 (C# `Application.Run(new TrayContext(cfg))`), then ends the process.
     pub fn run(cfg: AppConfig, res: Resources) -> ! {
         // The event loop must exist before anything posts to it.
-        if let Err(e) = slint::BackendSelector::new().select() {
+        if let Err(e) = select_backend() {
             log::error(&format!("UI: {e}"));
             std::process::exit(1);
         }
@@ -1097,10 +1122,10 @@ mod tests {
     #[test]
     fn menu_stays_open_until_another_window_takes_the_foreground() {
         let ms = Duration::from_millis;
-        assert!(!menu_close_due(true, ms(1000))); // menu, tray window, taskbar or nobody: stays
-        assert!(!menu_close_due(false, ms(100))); // activation still settling right after it opened
-        assert!(menu_close_due(false, ms(300))); // another app took the foreground
-        assert!(menu_close_due(false, ms(5000)));
+        assert!(!menu_close_due(false, false, ms(5000))); // nothing happened, even if Windows kept the menu behind
+        assert!(!menu_close_due(true, true, ms(100))); // the opening click is still settling
+        assert!(menu_close_due(true, false, ms(300))); // another app took the foreground
+        assert!(menu_close_due(false, true, ms(300))); // clicked outside the menu
     }
 
     use super::*;

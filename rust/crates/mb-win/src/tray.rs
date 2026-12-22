@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::io::{Error, Result};
 use std::rc::Rc;
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::UI::Shell::{
@@ -264,6 +264,20 @@ pub fn as_tool_window(hwnd: isize) {
         }
         let _ = SetForegroundWindow(h);
     }
+}
+
+/// A window's rectangle on screen (left, top, right, bottom).
+pub fn window_rect(hwnd: isize) -> (i32, i32, i32, i32) {
+    let mut r = RECT::default();
+    // SAFETY: writes one RECT; a stale handle leaves it empty.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(hwnd as *mut _), &mut r) };
+    (r.left, r.top, r.right, r.bottom)
+}
+
+/// A mouse button is down now, or went down since the last call. Read-only.
+pub fn mouse_pressed() -> bool {
+    // SAFETY: reads key state only (left, right, middle button).
+    [0x01, 0x02, 0x04].iter().any(|&v| unsafe { crate::sys::GetAsyncKeyState(v) } as u16 & 0x8001 != 0)
 }
 
 /// The window that has the keyboard and the user's attention now.

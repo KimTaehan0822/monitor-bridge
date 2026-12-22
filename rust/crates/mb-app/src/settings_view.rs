@@ -99,6 +99,8 @@ pub enum Outcome {
     Cancelled,
     /// Closed with "관리자 권한으로 다시 켜기": nothing is saved, the caller restarts the app.
     RestartAsAdmin,
+    /// Closed with "종료": nothing is saved, the caller ends the app.
+    Exit,
 }
 
 /// The editable values as the window holds them (numbers as typed).
@@ -734,6 +736,12 @@ impl View {
         let (o, d) = (outcome.clone(), done.clone());
         ui.on_restart_admin(move || {
             *o.borrow_mut() = Some(Outcome::RestartAsAdmin);
+            finish(&w.unwrap(), &o, &d);
+        });
+        let w = ui.as_weak();
+        let (o, d) = (outcome.clone(), done.clone());
+        ui.on_quit_app(move || {
+            *o.borrow_mut() = Some(Outcome::Exit);
             finish(&w.unwrap(), &o, &d);
         });
         // The window's X is 취소.

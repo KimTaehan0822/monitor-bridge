@@ -23,6 +23,9 @@ pub enum Command {
     RenderTrayMenu(PathBuf),
     /// `--preview-settings <config.json>`: only the settings window, on a copy of that file.
     PreviewSettings(PathBuf),
+    /// `--preview-menu <log file>`: only the tray menu, opened at the bottom-right corner for 3 s; logs its size,
+    /// position and whether it kept the foreground.
+    PreviewMenu(PathBuf),
     /// The tray app. `--wait-for <pid>`: restarted as admin, take the mutex over from that process.
     Run { wait_for: Option<u32> },
 }
@@ -46,13 +49,14 @@ pub fn parse(args: &[String]) -> Command {
     if let Some(p) = path("--render-settings") {
         return Command::RenderSettings(p, RenderOpts { same_limit: has("--same-limit"), speed_guide: has("--speed-guide"), enhanced: has("--enhanced") });
     }
-    let single: [(&str, fn(PathBuf) -> Command); 6] = [
+    let single: [(&str, fn(PathBuf) -> Command); 7] = [
         ("--render-confirm", Command::RenderConfirm),
         ("--render-transfer", Command::RenderTransfer),
         ("--render-icon", Command::RenderIcon),
         ("--render-ripple", Command::RenderRipple),
         ("--render-tray-menu", Command::RenderTrayMenu),
         ("--preview-settings", Command::PreviewSettings),
+        ("--preview-menu", Command::PreviewMenu),
     ];
     for (name, make) in single {
         if let Some(p) = path(name) {

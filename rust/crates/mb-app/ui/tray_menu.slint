@@ -13,6 +13,8 @@ export component TrayMenu inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 300px;
+    // Without this the window keeps a 51 px height and shows only the status strip.
+    height: natural-height;
     background: Theme.border;
     default-font-family: "Pretendard";
     default-font-size: 13px;
