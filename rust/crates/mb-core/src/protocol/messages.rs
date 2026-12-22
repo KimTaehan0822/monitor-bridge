@@ -1,6 +1,54 @@
-//! Only the messages the config module needs so far; the protocol task adds the rest.
+//! Every message on the link (C# `Messages.cs`). Type numbers are in `codec`.
 
-/// Game PC tells the stream PC which keys lock and quick-switch (empty = not used).
+use crate::layout::monitor_info::MonitorInfo;
+
+/// A C# `Guid.ToByteArray()` as it goes on the wire; never interpreted.
+pub type Guid16 = [u8; 16];
+
+/// C# `MouseButtonKind`: the byte value is the wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButtonKind {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    X1 = 3,
+    X2 = 4,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    MonitorList(Vec<MonitorInfo>),
+    CursorEnter { os_x: i32, os_y: i32 },
+    CursorMove { os_x: i32, os_y: i32 },
+    CursorLeave,
+    MouseButton { button: MouseButtonKind, down: bool },
+    MouseWheel { horizontal: bool, delta: i32 },
+    /// `vk` is for keys a scan code cannot express (한/영, 한자, Pause); 0 = use the scan code.
+    Key { scan_code: u16, extended: bool, down: bool, vk: u16 },
+    ReleaseAll,
+    ClipboardText(String),
+    ClipboardImage(Vec<u8>),
+    FileOfferStart { id: Guid16, total_bytes: i64, count: i32 },
+    FileEntry { id: Guid16, relative_path: String, is_directory: bool, length: i64 },
+    FileChunk { id: Guid16, data: Vec<u8> },
+    FileOfferEnd(Guid16),
+    FileCancel(Guid16),
+    Ping,
+    Highlight,
+    PeerSettings { file_limit_mb: i32 },
+    FileListOffer { id: Guid16, count: i32, total_bytes: i64, first_name: String },
+    FileRequest(Guid16),
+    Hello { build: String },
+    PeerSpeed { mbps: i32 },
+    /// Game PC tells the stream PC which keys lock and quick-switch (empty = not used).
+    HotkeyConfig(HotkeyConfig),
+    HotkeyRequest(HotkeyRequest),
+    PeerState { locked: bool, remote: bool },
+    /// A type number from a newer build; decoded and ignored so the link stays up.
+    Unknown(u8),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub lock: String,

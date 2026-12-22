@@ -1,1 +1,3 @@
 target/
+compat/**/bin/
+compat/**/obj/
