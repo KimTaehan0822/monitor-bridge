@@ -86,18 +86,23 @@ impl AppConfig {
 
     /// Missing file gives defaults; a corrupt file is moved to .bak and defaults are returned.
     pub fn load(path: &Path, vault: &dyn Vault) -> AppConfig {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return AppConfig::default();
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return AppConfig::default(),
+            Err(e) => {
+                note(&format!("설정 파일을 읽지 못했어요: {e}"));
+                set_aside(path);
+                return AppConfig::default();
+            }
         };
-        let text = text.trim_start_matches('\u{feff}');
-        let parsed = serde_json::from_str::<Value>(text).and_then(|v| {
-            let cfg = if v.is_null() { AppConfig::default() } else { serde_json::from_value::<AppConfig>(v.clone())? };
-            Ok((cfg, v))
+        let parsed = String::from_utf8(bytes).ok().and_then(|text| {
+            let v = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()?;
+            let cfg = if v.is_null() { AppConfig::default() } else { serde_json::from_value::<AppConfig>(v.clone()).ok()? };
+            Some((cfg, v))
         });
-        let Ok((mut cfg, v)) = parsed else {
-            let mut bak = path.as_os_str().to_owned();
-            bak.push(".bak");
-            let _ = std::fs::rename(path, bak);
+        let Some((mut cfg, v)) = parsed else {
+            note("설정 파일이 깨져서 .bak으로 옮겼어요");
+            set_aside(path);
             return AppConfig::default();
         };
         if let Value::Object(map) = v {
@@ -131,6 +136,22 @@ impl AppConfig {
         tmp.push(".tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(map))?)?;
         std::fs::rename(tmp, path)
+    }
+}
+
+/// Tests must not write to the real log.
+fn note(msg: &str) {
+    if !cfg!(test) {
+        crate::log::error(msg);
+    }
+}
+
+/// Keep the unusable file as `.bak` so a later save can never destroy the only copy.
+fn set_aside(path: &Path) {
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(".bak");
+    if let Err(e) = std::fs::rename(path, &bak).or_else(|_| std::fs::copy(path, &bak).map(|_| ())) {
+        note(&format!("설정 파일을 .bak으로 옮기지 못했어요: {e}"));
     }
 }
 
@@ -279,5 +300,24 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("ProtectedPassword"));
         assert!(text.contains("\"Password\": \"new\""));
+    }
+
+    #[test]
+    fn invalid_utf8_file_is_kept_as_bak() {
+        let p = dir("utf8").join("config.json");
+        let bytes = [b'{', 0xFF, 0xFE, b'}'];
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).port, 24850);
+        assert_eq!(std::fs::read(p.with_extension("json.bak")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn failed_bak_move_keeps_the_original() {
+        let d = dir("nobak");
+        let p = d.join("config.json");
+        std::fs::write(&p, "{ not json").unwrap();
+        std::fs::create_dir(d.join("config.json.bak")).unwrap(); // makes the move fail
+        assert_eq!(AppConfig::load(&p, &Fake).port, 24850);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ not json");
     }
 }
