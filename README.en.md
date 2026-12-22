@@ -11,6 +11,8 @@ Example: if your desk has `Stream 1 | Game | Stream 2`, the cursor crosses in th
 - Lock key: keep the cursor on the PC it is on (for gaming)
 - Quick-switch key: jump to the other PC with one key. A ripple at the landing spot helps you find the cursor
 - While connected and the cursor is on the gaming PC, the streaming PC's cursor is hidden (no arrow left on the broadcast). Moving the streaming PC's own mouse shows it right away, and hiding can be turned off in the settings
+- New settings window from 0.8.0: choose a dark or light theme, and settings are grouped into 연결 (connection), 단축키 (hotkeys), 파일 (files), 이 PC (this PC) and 모니터 배치 (monitor layout)
+- Rebuilt in Rust from 0.8.0: the download zip is about 9MB (0.7.0 was about 68MB)
 
 The program's screens are in Korean. Korean labels are shown below as they appear, with their meaning.
 
@@ -28,11 +30,11 @@ Get `Monitor-Bridge-v<version>.zip` from the [latest release](https://github.com
 
 ## Requirements
 
-- Two 64-bit PCs with Windows 10 or later (one gaming PC, one streaming PC)
+- Two 64-bit PCs with Windows 10 (22H2) or Windows 11 (one gaming PC, one streaming PC)
 - Both PCs on the same router (LAN)
 - A keyboard and mouse for the streaming PC, only during first setup
 
-You don't need to install .NET; it is inside the exe.
+Nothing else needs to be installed.
 
 ## Quick start
 
@@ -51,21 +53,21 @@ Put the exe in any folder and run it. The settings window opens the first time.
 **On the streaming PC:**
 1. In **이 PC는** (This PC is), choose **송출컴** (streaming PC).
 2. Enter a **비밀번호** (password). The gaming PC needs the same one.
-3. Note the **이 PC의 IP** (this PC's IP) at the bottom of the window (e.g. `192.168.0.10`).
-4. Turn on **윈도우 로그인 시 관리자 권한으로 자동 실행** (start as administrator at Windows sign-in) and save. Click **Yes** on the admin prompt.
+3. Note the **이 PC의 IP** (this PC's IP) in the **연결** (connection) section (e.g. `192.168.0.10`).
+4. In the **이 PC** (this PC) section, turn on **윈도우 로그인 시 관리자 권한으로 자동 실행** (start as administrator at Windows sign-in) and save. Click **Yes** on the admin prompt.
 5. When the firewall's **Allow access** window appears, tick **Private networks** and allow.
 
 **On the gaming PC:**
 1. In **이 PC는**, choose **게임컴** (gaming PC).
 2. Enter the streaming PC's IP in **송출컴 IP**.
 3. Enter the same **비밀번호** as the streaming PC.
-4. Save to connect. When the icon at the right of the taskbar turns **teal**, you're connected.
+4. Save to connect. When the icon at the right of the taskbar turns **teal**, you're connected. The picture at the top of the settings window also shows a line between the two PCs.
 
 ### 4. Arrange the monitors like your desk
 
-Double-click the gaming PC's tray icon to open settings. In **모니터 배치** (monitor layout) at the bottom, drag the monitor boxes into the order on your desk and save.
+Double-click the gaming PC's tray icon to open settings. In **모니터 배치** (monitor layout) in the list on the left, drag the monitor boxes into the order on your desk and save.
 
-- Teal boxes are gaming PC monitors; navy boxes are streaming PC monitors.
+- Grey boxes are gaming PC monitors; blue boxes are streaming PC monitors.
 - A box snaps to its neighbor when dragged close.
 - A red border means monitors overlap. Move one aside.
 
@@ -161,9 +163,10 @@ You can also use hotkeys instead of the plugin. Pressing the lock or quick-switc
 | Install Stream Deck plugin | Off | Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment |
 | Auto start | | Starts at Windows sign-in. Streaming PC as administrator |
 | 사용자 계정 컨트롤 창도 게임컴에서 조작 (control UAC prompts from the gaming PC) | Off | Streaming PC only. Lets the gaming PC's mouse and keyboard click admin prompts (UAC) on the streaming PC. See **Controlling UAC prompts** below |
+| 테마 (theme) | 어둡게 (dark) | Colors of the settings window and the small windows: 어둡게 (dark), 밝게 (light), 윈도우 따라 (follow Windows' app mode) |
 | 모니터 배치 (monitor layout) | | Gaming PC only. Match your desk |
 
-The connection uses TCP port `24850`.
+The connection uses TCP port `24850`. The **종료** (exit) button at the bottom left of the settings window closes Monitor Bridge without saving.
 
 ### Controlling UAC prompts
 
@@ -181,11 +184,13 @@ Windows protects the admin prompt, so even a program running as administrator ca
 | Teal | Connected |
 | Grey | Not connected |
 | Orange with a padlock | Lock on |
-| `버전:` line at the top of the menu | This PC's Monitor Bridge version |
-| Limit line | Both PCs' file copy limits |
-| Speed line | This PC's transfer speed; if the PCs differ, both values and the one in use |
-| 파일 전송 보기 / 파일 전송 취소 | Open the progress window / stop the transfer |
+| Status line at the top of the menu | Connected, waiting for a connection, or cursor locked. The dot has the icon's color |
+| `버전 · 한도 · 속도` line | This PC's Monitor Bridge version, file copy limit and transfer speed. When the two PCs differ, it splits into lines with both values |
 | 권한: 관리자 아님 (not admin) line / 관리자 권한으로 다시 켜기 (restart as admin) | Shown only without admin rights. Click it, choose "Yes" in the Windows prompt, and Monitor Bridge restarts as admin |
+| 파일 전송 보기 / 파일 전송 취소 | Open the progress window / stop the transfer |
+| 설정 / 종료 | Open settings / exit Monitor Bridge |
+
+The menu closes when you click outside it or switch to another window. Double-clicking the tray icon opens settings directly.
 
 ## Troubleshooting
 
@@ -225,22 +230,25 @@ If something goes wrong, check `%AppData%\MonitorBridge\log.txt`. Settings are s
 2. Overwrite `MonitorBridge.exe` on both PCs with the new file, in the same place, so the firewall rule and auto start stay. If you unzip it to another folder instead, from 0.6.1 the new exe moves auto start to itself when it starts (without admin rights a notice appears; press save in settings).
 3. Start it again, streaming PC first, then gaming PC.
 
+Updating from 0.7.0 to 0.8.0 keeps your settings (password, monitor layout, hotkeys), auto start, the right-click menu and the Stream Deck plugin. Mixing 0.7.0 and 0.8.0 still gives you keyboard and mouse, copy and paste, and file moving.
+
 Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.
 
 ## Building
 
-Needs the .NET 8 SDK.
+Needs Rust (stable) and the .NET SDK (used to build the UAC helper).
 
 ```bash
-dotnet test
-dotnet publish src/MonitorBridge -c Release -o publish   # publish/MonitorBridge.exe
-node docs/manual/make-pdf.mjs                 # manual PDFs (needs Edge, Noto Sans KR/JP)
+cd rust
+cargo test --workspace
+cargo build --release                         # rust/target/release/MonitorBridge.exe
+node ../docs/manual/make-pdf.mjs              # manual PDFs (needs Edge, Noto Sans KR/JP)
 ```
 
-If you changed the Stream Deck plugin (`streamdeck/` folder), first run `cd streamdeck; npm install; npm test; npm run pack` with Node.js 20 or later. The packed plugin is copied to `src/MonitorBridge/StreamDeck/` and built into the exe.
+If you changed the Stream Deck plugin (`streamdeck/` folder), first run `cd streamdeck; npm install; npm test; npm run pack` with Node.js 20 or later. The packed plugin is copied to `rust/crates/mb-app/res/` and built into the exe.
 
 ## Notices
 
-This program is released under the MIT license (see `LICENSE`). Notices for the .NET runtime and the Stream Deck plugin libraries bundled in the exe are in `THIRD-PARTY-NOTICES.txt`. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.
+This program is released under the MIT license (see `LICENSE`). Notices for the Rust libraries, the Slint UI toolkit, the Pretendard font and the Stream Deck plugin libraries bundled in the exe are in `THIRD-PARTY-NOTICES.txt`. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.
 
 <a href="https://slint.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg" alt="Made with Slint" height="48"></picture></a>

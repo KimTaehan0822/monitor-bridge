@@ -7,7 +7,7 @@
 </head>
 <body>
 <h1>Monitor Bridge Manual (English)</h1>
-<p><time datetime="2026-12-22">2026-12-22 (v0.7.0)</time></p>
+<p><time datetime="2026-12-23">2026-12-23 (v0.8.0)</time></p>
 <p>A Windows program that lets one keyboard and mouse on your gaming PC also control your streaming PC. It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
 <p>Example: if your desk has <code>Stream 1 | Game | Stream 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
 <ul>
@@ -16,16 +16,18 @@
 <li><p>Lock key: keep the cursor on the PC it is on (for gaming)</p></li>
 <li><p>Quick-switch key: jump to the other PC with one key. A ripple at the landing spot helps you find the cursor</p></li>
 <li><p>While connected and the cursor is on the gaming PC, the streaming PC's cursor is hidden (no arrow left on the broadcast). Moving the streaming PC's own mouse shows it right away, and hiding can be turned off in the settings</p></li>
+<li><p>New settings window from 0.8.0: choose a dark or light theme, and settings are grouped into 연결 (connection), 단축키 (hotkeys), 파일 (files), 이 PC (this PC) and 모니터 배치 (monitor layout)</p></li>
+<li><p>Rebuilt in Rust from 0.8.0: the download zip is about 9MB (0.7.0 was about 68MB)</p></li>
 </ul>
 <p>The program's screens are in Korean. Korean labels are shown below as they appear, with their meaning.</p>
 <p>Made by: <strong>김탄2</strong></p>
 <section><h2>Requirements</h2>
 <ul>
-<li><p>Two 64-bit PCs with Windows 10 or later (one gaming PC, one streaming PC)</p></li>
+<li><p>Two 64-bit PCs with Windows 10 (22H2) or Windows 11 (one gaming PC, one streaming PC)</p></li>
 <li><p>Both PCs on the same router (LAN)</p></li>
 <li><p>A keyboard and mouse for the streaming PC, only during first setup</p></li>
 </ul>
-<p>You don't need to install .NET; it is inside the exe.</p>
+<p>Nothing else needs to be installed.</p>
 </section>
 <section><h2>Quick start</h2>
 <h3>1. Plug a keyboard and mouse into the streaming PC for now</h3>
@@ -38,8 +40,8 @@
 <ol>
 <li><p>In <strong>이 PC는</strong> (This PC is), choose <strong>송출컴</strong> (streaming PC).</p></li>
 <li><p>Enter a <strong>비밀번호</strong> (password). The gaming PC needs the same one.</p></li>
-<li><p>Note the <strong>이 PC의 IP</strong> (this PC's IP) at the bottom of the window (e.g. <code>192.168.0.10</code>).</p></li>
-<li><p>Turn on <strong>윈도우 로그인 시 관리자 권한으로 자동 실행</strong> (start as administrator at Windows sign-in) and save. Click <strong>Yes</strong> on the admin prompt.</p></li>
+<li><p>Note the <strong>이 PC의 IP</strong> (this PC's IP) in the <strong>연결</strong> (connection) section (e.g. <code>192.168.0.10</code>).</p></li>
+<li><p>In the <strong>이 PC</strong> (this PC) section, turn on <strong>윈도우 로그인 시 관리자 권한으로 자동 실행</strong> (start as administrator at Windows sign-in) and save. Click <strong>Yes</strong> on the admin prompt.</p></li>
 <li><p>When the firewall's <strong>Allow access</strong> window appears, tick <strong>Private networks</strong> and allow.</p></li>
 </ol>
 <p><strong>On the gaming PC:</strong></p>
@@ -47,12 +49,12 @@
 <li><p>In <strong>이 PC는</strong>, choose <strong>게임컴</strong> (gaming PC).</p></li>
 <li><p>Enter the streaming PC's IP in <strong>송출컴 IP</strong>.</p></li>
 <li><p>Enter the same <strong>비밀번호</strong> as the streaming PC.</p></li>
-<li><p>Save to connect. When the icon at the right of the taskbar turns <strong>teal</strong>, you're connected.</p></li>
+<li><p>Save to connect. When the icon at the right of the taskbar turns <strong>teal</strong>, you're connected. The picture at the top of the settings window also shows a line between the two PCs.</p></li>
 </ol>
 <h3>4. Arrange the monitors like your desk</h3>
-<p>Double-click the gaming PC's tray icon to open settings. In <strong>모니터 배치</strong> (monitor layout) at the bottom, drag the monitor boxes into the order on your desk and save.</p>
+<p>Double-click the gaming PC's tray icon to open settings. In <strong>모니터 배치</strong> (monitor layout) in the list on the left, drag the monitor boxes into the order on your desk and save.</p>
 <ul>
-<li><p>Teal boxes are gaming PC monitors; navy boxes are streaming PC monitors.</p></li>
+<li><p>Grey boxes are gaming PC monitors; blue boxes are streaming PC monitors.</p></li>
 <li><p>A box snaps to its neighbor when dragged close.</p></li>
 <li><p>A red border means monitors overlap. Move one aside.</p></li>
 </ul>
@@ -139,9 +141,10 @@
 <tr><td>Install Stream Deck plugin</td><td>Off</td><td>Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment</td></tr>
 <tr><td>Auto start</td><td></td><td>Starts at Windows sign-in. Streaming PC as administrator</td></tr>
 <tr><td>사용자 계정 컨트롤 창도 게임컴에서 조작 (control UAC prompts from the gaming PC)</td><td>Off</td><td>Streaming PC only. Lets the gaming PC's mouse and keyboard click admin prompts (UAC) on the streaming PC. See <strong>Controlling UAC prompts</strong> below</td></tr>
+<tr><td>테마 (theme)</td><td>어둡게 (dark)</td><td>Colors of the settings window and the small windows: 어둡게 (dark), 밝게 (light), 윈도우 따라 (follow Windows' app mode)</td></tr>
 <tr><td>모니터 배치 (monitor layout)</td><td></td><td>Gaming PC only. Match your desk</td></tr>
 </tbody></table>
-<p>The connection uses TCP port <code>24850</code>.</p>
+<p>The connection uses TCP port <code>24850</code>. The <strong>종료</strong> (exit) button at the bottom left of the settings window closes Monitor Bridge without saving.</p>
 <h3>Controlling UAC prompts</h3>
 <p>Windows protects the admin prompt, so even a program running as administrator cannot send input to it. With this setting on, a small helper running as SYSTEM types the input instead, only while a prompt is open.</p>
 <ul>
@@ -156,12 +159,13 @@
 <tr><td>Teal</td><td>Connected</td></tr>
 <tr><td>Grey</td><td>Not connected</td></tr>
 <tr><td>Orange with a padlock</td><td>Lock on</td></tr>
-<tr><td><code>버전:</code> line at the top of the menu</td><td>This PC's Monitor Bridge version</td></tr>
-<tr><td>Limit line</td><td>Both PCs' file copy limits</td></tr>
-<tr><td>Speed line</td><td>This PC's transfer speed; if the PCs differ, both values and the one in use</td></tr>
-<tr><td>파일 전송 보기 / 파일 전송 취소</td><td>Open the progress window / stop the transfer</td></tr>
+<tr><td>Status line at the top of the menu</td><td>Connected, waiting for a connection, or cursor locked. The dot has the icon's color</td></tr>
+<tr><td><code>버전 · 한도 · 속도</code> line</td><td>This PC's Monitor Bridge version, file copy limit and transfer speed. When the two PCs differ, it splits into lines with both values</td></tr>
 <tr><td>권한: 관리자 아님 (not admin) line / 관리자 권한으로 다시 켜기 (restart as admin)</td><td>Shown only without admin rights. Click it, choose "Yes" in the Windows prompt, and Monitor Bridge restarts as admin</td></tr>
+<tr><td>파일 전송 보기 / 파일 전송 취소</td><td>Open the progress window / stop the transfer</td></tr>
+<tr><td>설정 / 종료</td><td>Open settings / exit Monitor Bridge</td></tr>
 </tbody></table>
+<p>The menu closes when you click outside it or switch to another window. Double-clicking the tray icon opens settings directly.</p>
 </section>
 <section><h2>Troubleshooting</h2>
 <table><thead><tr><th>Symptom</th><th>Cause</th><th>What to do</th></tr></thead><tbody>
@@ -200,10 +204,11 @@
 <li><p>Overwrite <code>MonitorBridge.exe</code> on both PCs with the new file, in the same place, so the firewall rule and auto start stay. If you unzip it to another folder instead, from 0.6.1 the new exe moves auto start to itself when it starts (without admin rights a notice appears; press save in settings).</p></li>
 <li><p>Start it again, streaming PC first, then gaming PC.</p></li>
 </ol>
+<p>Updating from 0.7.0 to 0.8.0 keeps your settings (password, monitor layout, hotkeys), auto start, the right-click menu and the Stream Deck plugin. Mixing 0.7.0 and 0.8.0 still gives you keyboard and mouse, copy and paste, and file moving.</p>
 <p>Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.</p>
 </section>
 <section><h2>Notices</h2>
-<p>This program is released under the MIT license (see <code>LICENSE</code>). Notices for the .NET runtime and the Stream Deck plugin libraries bundled in the exe are in <code>THIRD-PARTY-NOTICES.txt</code>. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.</p>
+<p>This program is released under the MIT license (see <code>LICENSE</code>). Notices for the Rust libraries, the Slint UI toolkit, the Pretendard font and the Stream Deck plugin libraries bundled in the exe are in <code>THIRD-PARTY-NOTICES.txt</code>. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.</p>
 </section>
 <section><h2>Contact</h2>
 <p>If you have a problem or a question, contact the author (Kimtan2).</p>

@@ -16,7 +16,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyTitle>Monitor Bridge</AssemblyTitle>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>0.7.0</Version>
+    <Version>0.8.0</Version>
     <!-- Every build gets its own stamp, so two PCs can tell whether they run the same build. -->
     <InformationalVersion>$(Version)+$([System.DateTime]::Now.ToString("yyyyMMdd.HHmm"))</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
