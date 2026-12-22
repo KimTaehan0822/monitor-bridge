@@ -13,6 +13,10 @@ mod clipboard_sync;
 mod settings_view;
 #[allow(dead_code)] // wired to --render-* by Task 15
 mod render;
+#[allow(dead_code)] // run by main (Task 15)
+mod tray_app;
+#[allow(dead_code)] // opened by the tray app
+mod windows_view;
 
 mod ui {
     slint::include_modules!();

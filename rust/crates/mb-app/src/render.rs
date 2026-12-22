@@ -1,7 +1,12 @@
 //! Window pictures for checking the look without opening a window (C# `--render-*`). Drawn by Slint's software
-//! renderer into memory and written as PNG. Task 15 wires these to the command line.
+//! renderer into memory and written as PNG. Task 15 wires these to the command line (ruling R4).
 
+use crate::host::HostStatus;
 use crate::settings_view::{SettingsLive, ThemeChoice, View};
+use crate::tray_app;
+use crate::ui::{PasteConfirmWindow, Theme, TransferWindow, TrayMenu};
+use crate::windows_view;
+use mb_core::files::transfer::FileListOffer;
 use mb_core::config::{AppConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
 use mb_core::layout::monitor_info::{MonitorInfo, Placement};
@@ -57,7 +62,10 @@ fn write_png(path: &Path, w: u32, h: u32, px: &[Rgb8Pixel]) -> io::Result<()> {
 }
 
 fn draw(window: &MinimalSoftwareWindow, path: &Path) -> io::Result<()> {
-    let (w, h) = SIZE;
+    draw_sized(window, path, SIZE.0, SIZE.1)
+}
+
+fn draw_sized(window: &MinimalSoftwareWindow, path: &Path, w: u32, h: u32) -> io::Result<()> {
     let mut px = vec![Rgb8Pixel::default(); (w * h) as usize];
     slint::platform::update_timers_and_animations();
     window.request_redraw();
@@ -133,9 +141,172 @@ pub fn render_settings(dir: &Path, opts: RenderOpts) -> io::Result<Vec<PathBuf>>
     Ok(out)
 }
 
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+/// Shows `ui` offscreen at `width` × its natural height (logical = physical here) and writes it to `path`.
+fn snap<C: ComponentHandle>(ui: &C, width: u32, natural_height: impl Fn(&C) -> f32, path: &Path) -> io::Result<()> {
+    let window = offscreen()?;
+    window.set_size(PhysicalSize::new(width, 100));
+    ui.show().map_err(err)?;
+    let h = natural_height(ui).ceil() as u32;
+    window.set_size(PhysicalSize::new(width, h));
+    let r = draw_sized(&window, path, width, h);
+    ui.hide().map_err(err)?;
+    r
+}
+
+const THEMES: [(bool, &str); 2] = [(true, "dark"), (false, "light")];
+
+/// The mockup's sample: three files going from the game PC to the stream PC, 62% done.
+fn sample_transfer() -> TransferProgress {
+    let total = 1_288_490_189; // 1.2GB
+    TransferProgress {
+        sending: true,
+        peer_name: "송출컴".into(),
+        name: "방송_오프닝_2026.mp4 외 2개".into(),
+        total,
+        done: total * 62 / 100,
+        elapsed_ms: 28_000,
+        state: TransferState::Running,
+    }
+}
+
+/// `transfer-<dark|light>.png` (a running transfer), `transfer-idle-dark.png` and `transfer-failed-light.png`.
+pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    offscreen()?;
+    let mut failed = sample_transfer();
+    failed.state = TransferState::Failed;
+    let cases = [(true, "dark", Some(sample_transfer())), (false, "light", Some(sample_transfer())), (true, "idle-dark", None), (false, "failed-light", Some(failed))];
+    let mut out = Vec::new();
+    for (dark, name, p) in cases {
+        let ui = TransferWindow::new().map_err(err)?;
+        ui.global::<Theme>().set_dark(dark);
+        windows_view::fill_transfer(&ui, p.as_ref());
+        let path = dir.join(format!("transfer-{name}.png"));
+        snap(&ui, 400, |u| u.get_natural_height(), &path)?;
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// `confirm-<dark|light>.png` with the C# sample (three files from the stream PC into a recording folder).
+pub fn render_confirm(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    offscreen()?;
+    let offer = FileListOffer { id: Default::default(), count: 3, total_bytes: 74_732_929_434, first_name: "2026-11-08 23-00-51.mkv".into() };
+    let mut out = Vec::new();
+    for (dark, name) in THEMES {
+        let ui = PasteConfirmWindow::new().map_err(err)?;
+        ui.global::<Theme>().set_dark(dark);
+        windows_view::fill_paste(&ui, "송출컴", &offer, Path::new(r"D:\녹화폴더\편집용"));
+        let path = dir.join(format!("confirm-{name}.png"));
+        snap(&ui, 420, |u| u.get_natural_height(), &path)?;
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// `tray-menu-<dark|light>.png` (connected, same settings, admin) and `tray-menu-problems-dark.png` (no admin
+/// rights, the PCs differ, a transfer running).
+pub fn render_tray_menu(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    offscreen()?;
+    let same = || tray_app::info_lines("0.8.0", Some("0.8.0"), 500, Some(500), 30, Some(30));
+    let cases = [
+        (true, "dark", Role::Host, HostStatus::Connected, true, same(), None),
+        (false, "light", Role::Host, HostStatus::Connected, true, same(), None),
+        (true, "problems-dark", Role::Receiver, HostStatus::Locked, false, tray_app::info_lines("0.8.0", Some("0.7.0"), 500, Some(80_000), 30, Some(10)), Some(sample_transfer())),
+        (false, "waiting-light", Role::Receiver, HostStatus::Disconnected, true, tray_app::info_lines("0.8.0", None, 500, None, 30, None), None),
+    ];
+    let mut out = Vec::new();
+    for (dark, name, role, status, admin, info, p) in cases {
+        let ui = TrayMenu::new().map_err(err)?;
+        tray_app::fill_menu(&ui, dark, role, status, admin, info, p.as_ref());
+        ui.set_current(if admin { 0 } else { 1 }); // the first item under the mouse, as it looks when pointed at
+        let path = dir.join(format!("tray-menu-{name}.png"));
+        snap(&ui, 300, |u| u.get_natural_height(), &path)?;
+        out.push(path);
+    }
+    Ok(out)
+}
+
+/// `app.ico` (the exe icon) and `preview.png` (tray states at 16/32/64 on light and dark), like C# `--render-icon`.
+pub fn render_icon(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    use mb_win::tray::icons;
+    std::fs::create_dir_all(dir)?;
+    let ico = dir.join("app.ico");
+    std::fs::write(&ico, icons::ico(icons::TEAL))?;
+    let states = [(icons::TEAL, false), (icons::AMBER, true), (icons::GRAY, false)];
+    let (w, h) = (3 * 140u32, 2 * 90u32);
+    let mut px = vec![Rgb8Pixel::default(); (w * h) as usize];
+    for row in 0..2u32 {
+        let bg = if row == 0 { 243u8 } else { 32 };
+        for y in 0..90 {
+            for x in 0..w {
+                px[((row * 90 + y) * w + x) as usize] = Rgb8Pixel { r: bg, g: bg, b: bg };
+            }
+        }
+        for (i, (color, locked)) in states.iter().enumerate() {
+            let mut x0 = i as u32 * 140 + 8;
+            for s in [16u32, 32, 64] {
+                let icon = icons::render(s, color, *locked);
+                let y0 = row * 90 + (90 - s) / 2;
+                for y in 0..s {
+                    for x in 0..s {
+                        let p = &icon[((y * s + x) * 4) as usize..][..4];
+                        let a = p[3] as f32 / 255.0;
+                        let blend = |c: u8| (c as f32 * a + bg as f32 * (1.0 - a)).round() as u8;
+                        px[((y0 + y) * w + x0 + x) as usize] = Rgb8Pixel { r: blend(p[0]), g: blend(p[1]), b: blend(p[2]) };
+                    }
+                }
+                x0 += s + 8;
+            }
+        }
+    }
+    let preview = dir.join("preview.png");
+    write_png(&preview, w, h, &px)?;
+    Ok(vec![ico, preview])
+}
+
+/// The ripple at 0/33/66/90% on dark and light (C# `--render-ripple`).
+pub fn render_ripple(path: &Path) -> io::Result<()> {
+    let (w, h, rgb) = mb_win::ripple::preview();
+    let px: Vec<Rgb8Pixel> = rgb.chunks(3).map(|c| Rgb8Pixel { r: c[0], g: c[1], b: c[2] }).collect();
+    write_png(path, w, h, &px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn png_size(f: &Path) -> (u32, u32) {
+        let d = png::Decoder::new(io::BufReader::new(std::fs::File::open(f).unwrap()));
+        let r = d.read_info().unwrap();
+        (r.info().width, r.info().height)
+    }
+
+    #[test]
+    fn renders_small_windows_menu_icon_and_ripple() {
+        let keep = std::env::var_os("MB_RENDER_DIR");
+        let dir = keep.clone().map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("mb-render-small-{}", std::process::id())));
+        let t = render_transfer(&dir).unwrap();
+        assert_eq!(t.len(), 4);
+        assert!(t.iter().all(|f| png_size(f).0 == 400 && png_size(f).1 > 100));
+        let c = render_confirm(&dir).unwrap();
+        assert!(c.iter().all(|f| png_size(f).0 == 420 && png_size(f).1 > 100));
+        let m = render_tray_menu(&dir).unwrap();
+        assert!(m.iter().all(|f| png_size(f).0 == 300 && png_size(f).1 > 150));
+        let i = render_icon(&dir).unwrap();
+        assert_eq!(png_size(&i[1]), (420, 180));
+        render_ripple(&dir.join("ripple.png")).unwrap();
+        assert_eq!(png_size(&dir.join("ripple.png")), (640, 320));
+        if keep.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn renders_every_menu_theme_and_role() {

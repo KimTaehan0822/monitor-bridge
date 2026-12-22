@@ -9,10 +9,13 @@ pub mod injector;
 pub mod monitors;
 pub mod mouse_keys;
 pub mod net;
+mod paint;
 pub mod pipes;
+pub mod ripple;
 pub mod shell_menu;
 mod sys;
 pub mod streamdeck_install;
+pub mod tray;
 #[cfg(test)]
 mod testutil;
 pub mod uac_setup;

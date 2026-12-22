@@ -143,7 +143,7 @@ fn num(s: &str, min: i32, max: i32, before: &str) -> i32 {
 }
 
 /// .NET "N0": thousands separated by commas.
-fn n0(v: i32) -> String {
+pub(crate) fn n0(v: i32) -> String {
     let digits = v.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -509,6 +509,24 @@ pub(crate) struct View {
     outcome: Rc<RefCell<Option<Outcome>>>,
     live: Rc<SettingsLive>,
     state: Rc<RefCell<Settings>>,
+    done: Done,
+}
+
+/// What `open`'s caller hears once the window has closed.
+type Done = Rc<RefCell<Option<Box<dyn FnOnce(Outcome)>>>>;
+
+/// Tells `open`'s caller how the window ended (once). Without a caller the outcome stays for `View::outcome`.
+fn report(o: &Rc<RefCell<Option<Outcome>>>, done: &Done) {
+    let d = done.borrow_mut().take();
+    if let Some(d) = d {
+        let outcome = o.borrow_mut().take().unwrap_or(Outcome::Cancelled);
+        d(outcome);
+    }
+}
+
+fn finish(ui: &SettingsWindow, o: &Rc<RefCell<Option<Outcome>>>, done: &Done) {
+    let _ = ui.hide();
+    report(o, done);
 }
 
 /// Reads the edited values back from the window.
@@ -595,6 +613,7 @@ impl View {
         let state = Rc::new(RefCell::new(Settings::new(cfg, &live)));
         let live = Rc::new(live);
         let outcome = Rc::new(RefCell::new(None));
+        let done: Done = Rc::new(RefCell::new(None));
         {
             let st = state.borrow();
             write_form(&ui, &st.form);
@@ -696,7 +715,7 @@ impl View {
         });
 
         let w = ui.as_weak();
-        let (s, o) = (state.clone(), outcome.clone());
+        let (s, o, d) = (state.clone(), outcome.clone(), done.clone());
         ui.on_save(move || {
             let ui = w.unwrap();
             let mut st = s.borrow_mut();
@@ -704,20 +723,26 @@ impl View {
             st.normalize_numbers();
             if let Some(saved) = st.save() {
                 *o.borrow_mut() = Some(Outcome::Saved(saved));
-                let _ = ui.hide();
+                drop(st);
+                finish(&ui, &o, &d);
             }
         });
         let w = ui.as_weak();
-        ui.on_cancel(move || {
-            let _ = w.unwrap().hide();
-        });
+        let (o, d) = (outcome.clone(), done.clone());
+        ui.on_cancel(move || finish(&w.unwrap(), &o, &d));
         let w = ui.as_weak();
-        let o = outcome.clone();
+        let (o, d) = (outcome.clone(), done.clone());
         ui.on_restart_admin(move || {
             *o.borrow_mut() = Some(Outcome::RestartAsAdmin);
-            let _ = w.unwrap().hide();
+            finish(&w.unwrap(), &o, &d);
         });
-        Ok(View { ui, outcome, live, state })
+        // The window's X is 취소.
+        let (o, d) = (outcome.clone(), done.clone());
+        ui.window().on_close_requested(move || {
+            report(&o, &d);
+            slint::CloseRequestResponse::HideWindow
+        });
+        Ok(View { ui, outcome, live, state, done })
     }
 
     /// What closing ended with; closing without 저장 (취소, Esc, the window's X) is `Cancelled`.
@@ -755,17 +780,9 @@ fn set_key(s: &Rc<RefCell<Settings>>, which: i32, key: String) -> bool {
     true
 }
 
-/// Opens the settings window and waits until it closes. Closing with the window's X is 취소.
-pub fn show(cfg: &AppConfig, live: SettingsLive) -> Outcome {
-    let view = match View::new(cfg, live) {
-        Ok(v) => v,
-        Err(e) => {
-            mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
-            return Outcome::Cancelled;
-        }
-    };
+/// Live values once a second and the Windows theme when following it; the title bar once the window exists.
+fn start_live(view: &View) -> slint::Timer {
     let ui = &view.ui;
-    // Live values once a second, and the Windows theme when following it.
     let timer = slint::Timer::default();
     let (w, s, l) = (ui.as_weak(), view.state.clone(), view.live.clone());
     timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
@@ -777,20 +794,71 @@ pub fn show(cfg: &AppConfig, live: SettingsLive) -> Outcome {
             }
         }
     });
-    // The title bar exists once the event loop has created the window.
     let (w, s) = (ui.as_weak(), view.state.clone());
     slint::Timer::single_shot(Duration::ZERO, move || {
         if let Some(ui) = w.upgrade() {
             apply_theme(&ui, s.borrow().form.theme.is_dark());
         }
     });
+    timer
+}
+
+/// Opens the settings window and waits until it closes. Closing with the window's X is 취소.
+pub fn show(cfg: &AppConfig, live: SettingsLive) -> Outcome {
+    let view = match View::new(cfg, live) {
+        Ok(v) => v,
+        Err(e) => {
+            mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
+            return Outcome::Cancelled;
+        }
+    };
+    let _timer = start_live(&view);
     view.check_update();
-    if let Err(e) = ui.run() {
+    if let Err(e) = view.ui.run() {
         mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
     }
     // However the window closed, a hotkey capture is over: hotkeys must not stay paused.
     (view.live.capturing)(false);
     view.outcome()
+}
+
+/// An open settings window inside a running event loop (the tray's). Keep it until `done` ran, then drop it.
+pub struct Opened {
+    view: View,
+    _timer: slint::Timer,
+}
+
+impl Opened {
+    /// Brings the open window forward (C# `Activate`).
+    pub fn focus(&self) {
+        if let Some(h) = hwnd(&self.view.ui) {
+            mb_win::tray::bring_to_front(h);
+        }
+    }
+}
+
+/// Shows the settings window without waiting; `done` runs once when it closes (저장, 취소, X, restart).
+pub fn open(cfg: &AppConfig, live: SettingsLive, done: impl FnOnce(Outcome) + 'static) -> Option<Opened> {
+    let view = match View::new(cfg, live) {
+        Ok(v) => v,
+        Err(e) => {
+            mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
+            return None;
+        }
+    };
+    let l = view.live.clone();
+    *view.done.borrow_mut() = Some(Box::new(move |o| {
+        // However the window closed, a hotkey capture is over: hotkeys must not stay paused.
+        (l.capturing)(false);
+        done(o);
+    }));
+    let timer = start_live(&view);
+    if let Err(e) = view.ui.show() {
+        mb_core::log::error(&format!("설정 창을 열지 못했어요: {e}"));
+        return None;
+    }
+    view.check_update();
+    Some(Opened { view, _timer: timer })
 }
 
 #[cfg(test)]

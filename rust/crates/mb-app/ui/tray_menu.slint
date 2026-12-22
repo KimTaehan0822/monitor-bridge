@@ -1,0 +1,116 @@
+// The tray icon's right-click menu (UI design doc "트레이 메뉴", mockup ui-small-windows.html "새 모양 메뉴"):
+// connection status on top, the info as one line, then the items. Made on every right-click and thrown away when
+// closed. Up/Down/Enter/Esc work; leaving it (a click outside) closes it.
+import { Theme } from "theme.slint";
+
+export struct MenuItem {
+    text: string,
+    enabled: bool,
+    line-before: bool,
+}
+
+export component TrayMenu inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    width: 300px;
+    background: Theme.border;
+    default-font-family: "Pretendard";
+    default-font-size: 13px;
+    forward-focus: keys;
+    // The height the content wants (for the PNG renderer, which has no window manager to ask).
+    out property <length> natural-height: body.preferred-height + 2px;
+
+    in property <color> dot;
+    in property <string> status;
+    in property <[string]> info; // the first line is the short one; more lines say what differs between the PCs
+    in property <string> admin-line;
+    in property <[MenuItem]> items;
+    in-out property <int> current: -1;
+    callback activate(int);
+    callback step(int); // -1 up, +1 down
+    callback dismiss();
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.UpArrow) { root.step(-1); return accept; }
+            if (e.text == Key.DownArrow) { root.step(1); return accept; }
+            if (e.text == Key.Return || e.text == " ") { if (current >= 0) { root.activate(current); } return accept; }
+            if (e.text == Key.Escape) { root.dismiss(); return accept; }
+            reject
+        }
+        focus-lost(r) => {
+            if (r == FocusReason.window-activation) { root.dismiss(); }
+        }
+    }
+    // A 1px frame in the border colour around everything.
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        background: Theme.bg;
+        body := VerticalLayout {
+            Rectangle {
+                background: Theme.strip;
+                VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 3px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: dot; }
+                        }
+                        Text { text: status; font-size: 13px; font-weight: 700; color: Theme.text; }
+                    }
+                    for line in info: Text { text: line; font-size: 11.5px; color: Theme.muted; wrap: word-wrap; }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.border; }
+            VerticalLayout {
+                padding: 4px;
+                if admin-line != "": HorizontalLayout {
+                    // Same inset as the items' text.
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    Text { text: admin-line; font-size: 12px; color: Theme.problem; wrap: word-wrap; }
+                }
+                for item[i] in items: VerticalLayout {
+                    if item.line-before: Rectangle {
+                        height: 9px;
+                        Rectangle { y: 4px; height: 1px; background: Theme.border; }
+                    }
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 4px;
+                        background: item.enabled && i == root.current ? Theme.selected : transparent;
+                        accessible-role: button;
+                        accessible-label: item.text;
+                        accessible-enabled: item.enabled;
+                        accessible-action-default => { if (item.enabled) { root.activate(i); } }
+                        Text {
+                            x: 12px;
+                            text: item.text;
+                            color: Theme.text;
+                            opacity: item.enabled ? 1 : 0.45;
+                            vertical-alignment: center;
+                            height: parent.height;
+                        }
+                        ta := TouchArea {
+                            enabled: item.enabled;
+                            mouse-cursor: item.enabled ? pointer : default;
+                            moved => { root.current = i; }
+                            changed has-hover => { if (self.has-hover) { root.current = i; } }
+                            clicked => { root.activate(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -16,6 +16,14 @@ const LOCK_RETRY: Duration = Duration::from_millis(200);
 /// Runs sc.exe with these arguments and returns its exit code.
 pub type ScFn = Box<dyn Fn(&[&str]) -> i32 + Send + Sync>;
 
+/// This process's Windows session (where the helper must watch for prompts).
+pub fn current_session() -> u32 {
+    let mut id = 0u32;
+    // SAFETY: writes one u32; on failure the console session 0 is wrong but harmless (the helper then waits).
+    let _ = unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut id) };
+    id
+}
+
 pub struct UacHelperSetup {
     dir: PathBuf,
     embedded: Vec<u8>,

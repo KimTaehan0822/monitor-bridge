@@ -1,0 +1,61 @@
+// "Bring these files here?" (C# PasteConfirm in the new look, mockup ui-small-windows.html). Next to the cursor,
+// on top, no taskbar button. Enter is 가져오기, Esc is 취소.
+import { Theme } from "theme.slint";
+import { PrimaryButton, SecondaryButton } from "widgets.slint";
+
+export component PasteConfirmWindow inherits Window {
+    title: "Monitor Bridge";
+    width: 420px;
+    always-on-top: true;
+    background: Theme.bg;
+    default-font-family: "Pretendard";
+    default-font-size: 13px;
+    forward-focus: keys;
+    // The height the content wants (for the PNG renderer, which has no window manager to ask).
+    out property <length> natural-height: body.preferred-height;
+
+    in property <string> question;
+    in property <string> what;
+    in property <string> size;
+    in property <string> folder;
+    callback answer(bool);
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return) { root.answer(true); return accept; }
+            if (e.text == Key.Escape) { root.answer(false); return accept; }
+            reject
+        }
+    }
+    body := VerticalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        spacing: 10px;
+        Text { text: question; font-size: 15px; font-weight: 700; color: Theme.text; wrap: word-wrap; }
+        Rectangle {
+            border-radius: 7px;
+            background: Theme.row;
+            border-width: 1px;
+            border-color: Theme.row-border;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 8px;
+                Text { text: what; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                Text { text: size; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 0; }
+            }
+        }
+        Text { text: "가져올 곳: " + folder; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            padding-top: 4px;
+            SecondaryButton { text: "취소"; clicked => { root.answer(false); } }
+            PrimaryButton { text: "가져오기"; clicked => { root.answer(true); } }
+        }
+    }
+}

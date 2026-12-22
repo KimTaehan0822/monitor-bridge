@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub start_locked: bool,
     /// Password sealed on disk, 8+ characters, lockout after wrong tries. Both PCs must match.
     pub enhanced_security: bool,
+    /// Window theme: "Dark", "Light" or "System" (ruling R13; C# builds ignore the key).
+    pub theme: String,
     #[serde(skip)]
     password_unreadable: bool,
     /// The file as read, so keys this build does not know survive a save (a C# build can still read them).
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             stream_deck_plugin: false,
             start_locked: false,
             enhanced_security: false,
+            theme: "Dark".into(),
             password_unreadable: false,
             raw: Map::new(),
         }
@@ -171,6 +174,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn theme_defaults_dark_and_round_trips() {
+        let p = dir("theme").join("config.json");
+        assert_eq!(AppConfig::default().theme, "Dark");
+        AppConfig { theme: "Light".into(), ..Default::default() }.save(&p, &Fake).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("\"Theme\": \"Light\""));
+        assert_eq!(AppConfig::load(&p, &Fake).theme, "Light");
     }
 
     #[test]

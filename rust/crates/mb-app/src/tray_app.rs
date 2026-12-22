@@ -1,0 +1,1147 @@
+//! The running app (C# `TrayContext`): the tray icon and its menu, the game PC or stream PC service, clipboard and
+//! file sync, the Stream Deck and paste pipes, notices, and applying saved settings. The single owner of the
+//! config (ruling R10): services get a copy and report changes back.
+//!
+//! Threads: everything in `App` lives on the UI thread (the Slint event loop). Service, pipe and clipboard callbacks
+//! arrive on their own threads and `post` their work to it. Slint callbacks also `post`, so the app is never borrowed
+//! twice.
+
+use crate::clipboard_sync::ClipboardSync;
+use crate::host::{HostService, HostStatus, BUILD};
+use crate::receiver::ReceiverService;
+use crate::settings_view::{self, n0, Outcome, Saved, SettingsLive, ThemeChoice, MAX_FILE_LIMIT_MB};
+use crate::uac_link::UacLink;
+use crate::ui::{MenuItem, Theme, TrayMenu};
+use crate::windows_view;
+use mb_core::config::{AppConfig, Role};
+use mb_core::files::progress::{TransferProgress, TransferState};
+use mb_core::layout::virtual_layout::VirtualLayout;
+use mb_core::log;
+use mb_core::net::peer_connection::PeerConnection;
+use mb_core::streamdeck::BridgeState;
+use mb_win::injector::{InputRoute, InputSink, SendInputSink};
+use mb_win::pipes::paste::PasteChannel;
+use mb_win::pipes::streamdeck::StreamDeckPipe;
+use mb_win::streamdeck_install::{self, StreamDeckInstaller};
+use mb_win::tray::{icons, Icon, Tray};
+use mb_win::uac_setup::UacHelperSetup;
+use slint::{ComponentHandle, Model, ModelRc, PhysicalPosition, VecModel};
+use std::cell::RefCell;
+use std::net::ToSocketAddrs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TITLE: &str = "Monitor Bridge";
+const NOTHING_OFFERED: &str = "상대 PC에서 복사한 파일이 없어요. 상대 PC에서 파일을 먼저 복사(Ctrl+C)해 주세요.";
+const FINISHED_SHOWN: Duration = Duration::from_secs(60);
+
+/// Files packed into the exe (Task 15 embeds them).
+pub struct Resources {
+    /// The .streamDeckPlugin package.
+    pub plugin: &'static [u8],
+    /// MonitorBridge.UacHelper.exe.
+    pub uac_helper: &'static [u8],
+}
+
+// ---- pure rules (tested) ----
+
+fn role_name(role: Role) -> &'static str {
+    if role == Role::Host {
+        "게임컴"
+    } else {
+        "송출컴"
+    }
+}
+
+/// The other PC as people call it (C# `PeerName`).
+fn peer_name(role: Role) -> &'static str {
+    if role == Role::Host {
+        "송출컴"
+    } else {
+        "게임컴"
+    }
+}
+
+/// Tray tooltip status (C# `SetStatus`).
+pub fn status_text(role: Role, s: HostStatus) -> String {
+    let role = role_name(role);
+    match s {
+        HostStatus::Connected => format!("Monitor Bridge ({role}) - 연결됨"),
+        HostStatus::Locked => format!("Monitor Bridge ({role}) - 커서 가둠"),
+        HostStatus::Disconnected => format!("Monitor Bridge ({role}) - 연결 기다리는 중"),
+    }
+}
+
+/// The menu's top line (UI design doc "트레이 메뉴").
+pub fn menu_status(role: Role, s: HostStatus) -> String {
+    match s {
+        HostStatus::Connected => format!("{}과 연결됨", peer_name(role)),
+        HostStatus::Locked => "커서 가둠".into(),
+        HostStatus::Disconnected => "연결 기다리는 중".into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    RestartAsAdmin,
+    ShowTransfer,
+    CancelTransfer,
+    Settings,
+    Exit,
+}
+
+/// (text, enabled, line before, action) for each item, in order (C# menu items; cancel only while running).
+pub fn menu_items(admin: bool, progress: Option<&TransferProgress>) -> Vec<(String, bool, bool, Action)> {
+    let running = progress.is_some_and(|p| p.state == TransferState::Running);
+    let mut v = Vec::new();
+    if !admin {
+        v.push((mb_win::admin::RESTART_TEXT.to_string(), true, false, Action::RestartAsAdmin));
+    }
+    v.push(("파일 전송 보기".into(), true, !admin, Action::ShowTransfer));
+    v.push(("파일 전송 취소".into(), running, false, Action::CancelTransfer));
+    v.push(("설정".into(), true, true, Action::Settings));
+    v.push(("종료".into(), true, false, Action::Exit));
+    v
+}
+
+/// The info under the status: one short line, then the C# lines for whatever differs between the PCs.
+pub fn info_lines(build: &str, peer_build: Option<&str>, limit_mb: i32, peer_limit_mb: Option<i32>, speed: i32, peer_speed: Option<i32>) -> Vec<String> {
+    let st = TransferProgress::speed_text;
+    let mut v = vec![format!("버전 {build} · 한도 {}MB · 속도 {}", n0(limit_mb), st(speed))];
+    if let Some(p) = peer_build.filter(|p| *p != build) {
+        v.push(format!("버전: 이 PC {build} · 상대 PC {p} (서로 달라요)"));
+    }
+    if let Some(p) = peer_limit_mb.filter(|p| *p != limit_mb) {
+        v.push(format!("파일 복사 한도: 이 PC {}MB · 상대 PC {}MB (최대 {}MB)", n0(limit_mb), n0(p), n0(MAX_FILE_LIMIT_MB)));
+    }
+    if let Some(p) = peer_speed.filter(|p| *p != speed) {
+        v.push(format!("파일 전송 속도: 이 PC {} · 상대 PC {} → {}", st(speed), st(p), st(TransferProgress::effective_speed(speed, Some(p)))));
+    }
+    v
+}
+
+/// Nothing the link depends on changed (C# `SameConnection`): the services keep running. The stream PC's service
+/// reads the cursor setting from its own copy of the config, so on that PC a change there restarts it.
+pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
+    a.role == b.role
+        && a.receiver_address == b.receiver_address
+        && a.port == b.port
+        && a.password == b.password
+        && a.enhanced_security == b.enhanced_security
+        && a.lock_hotkey == b.lock_hotkey
+        && a.quick_switch_hotkey == b.quick_switch_hotkey
+        && (a.role == Role::Host || a.hide_receiver_cursor == b.hide_receiver_cursor)
+}
+
+/// The fields a save applies without restarting (C# `ShowSettings` in-place branch, plus the theme).
+pub fn apply_in_place(cfg: &mut AppConfig, next: &AppConfig) {
+    cfg.file_size_limit_mb = next.file_size_limit_mb;
+    cfg.file_speed_limit_mbps = next.file_speed_limit_mbps;
+    cfg.auto_start = next.auto_start;
+    cfg.hide_receiver_cursor = next.hide_receiver_cursor;
+    cfg.stream_deck_plugin = next.stream_deck_plugin;
+    cfg.start_locked = next.start_locked;
+    cfg.placements = next.placements.clone();
+    cfg.theme = next.theme.clone();
+}
+
+/// The running transfer, or a finished one for a minute so people can see how it ended (C# `VisibleProgress`).
+#[derive(Default)]
+pub struct VisibleProgress {
+    finished_at: Option<Instant>,
+}
+
+impl VisibleProgress {
+    pub fn pick(&mut self, p: Option<TransferProgress>, now: Instant) -> Option<TransferProgress> {
+        match p {
+            Some(p) if p.state != TransferState::Running => {
+                let at = *self.finished_at.get_or_insert(now);
+                (now.duration_since(at) < FINISHED_SHOWN).then_some(p)
+            }
+            p => {
+                self.finished_at = None;
+                p
+            }
+        }
+    }
+}
+
+/// True the first time a release is seen; remembers it in `path` (C# update-seen.txt).
+pub fn update_seen(path: &Path, tag: &str) -> bool {
+    if std::fs::read_to_string(path).is_ok_and(|s| s.trim() == tag) {
+        return false;
+    }
+    if let Err(e) = std::fs::write(path, tag) {
+        log::error(&format!("update-seen: {e}"));
+    }
+    true
+}
+
+/// A context menu's place: right and below the cursor, flipped left or up where it would leave the work area.
+pub fn menu_position(at: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (l, t, r, b) = work;
+    let x = if at.0 + size.0 > r { at.0 - size.0 } else { at.0 };
+    let y = if at.1 + size.1 > b { at.1 - size.1 } else { at.1 };
+    (x.min(r - size.0).max(l), y.min(b - size.1).max(t))
+}
+
+fn theme_choice(name: &str) -> ThemeChoice {
+    match name {
+        "Light" => ThemeChoice::Light,
+        "System" => ThemeChoice::System,
+        _ => ThemeChoice::Dark,
+    }
+}
+
+fn theme_name(t: ThemeChoice) -> &'static str {
+    match t {
+        ThemeChoice::Dark => "Dark",
+        ThemeChoice::Light => "Light",
+        ThemeChoice::System => "System",
+    }
+}
+
+/// Fills the tray menu (C# `ContextMenuStrip.Opening`); returns what each item does.
+pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
+    let theme = ui.global::<Theme>();
+    theme.set_dark(dark);
+    ui.set_dot(match status {
+        HostStatus::Connected => theme.get_ok(),
+        HostStatus::Locked => slint::Color::from_rgb_u8(0xC9, 0x8A, 0x00),
+        HostStatus::Disconnected => theme.get_muted(),
+    });
+    ui.set_status(menu_status(role, status).into());
+    ui.set_info(ModelRc::new(VecModel::from(info.into_iter().map(Into::into).collect::<Vec<slint::SharedString>>())));
+    ui.set_admin_line(if admin { "" } else { mb_win::admin::TRAY_LINE }.into());
+    let items = menu_items(admin, progress);
+    let actions = items.iter().map(|i| i.3).collect();
+    let model: Vec<MenuItem> = items.into_iter().map(|(t, e, l, _)| MenuItem { text: t.into(), enabled: e, line_before: l }).collect();
+    ui.set_items(ModelRc::new(VecModel::from(model)));
+    actions
+}
+
+// ---- the app ----
+
+/// The running service, behind one lock that is only ever held to clone it out.
+#[derive(Clone)]
+enum Service {
+    Host(Arc<HostService>),
+    Receiver(Arc<ReceiverService>),
+}
+
+impl Service {
+    fn connection(&self) -> Option<Arc<PeerConnection>> {
+        match self {
+            Service::Host(h) => h.connection(),
+            Service::Receiver(r) => r.connection(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Live {
+    service: Service,
+    clip: Arc<ClipboardSync>,
+    peer: &'static str,
+}
+
+type LiveSlot = Arc<Mutex<Option<Live>>>;
+
+fn live(slot: &LiveSlot) -> Option<Live> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_live(slot: &LiveSlot, l: Option<Live>) -> Option<Live> {
+    std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), l)
+}
+
+/// What clicking the current notice does.
+enum Click {
+    Nothing,
+    Folder(PathBuf),
+    Restart,
+    Url(String),
+}
+
+struct App {
+    cfg: AppConfig,
+    res: Resources,
+    tray: Tray,
+    connected_icon: Icon,
+    locked_icon: Icon,
+    disconnected_icon: Icon,
+    status: HostStatus,
+    status_text: String,
+    /// The service and clipboard sync; read by pipe and clipboard threads.
+    live: LiveSlot,
+    /// Copy limits for the clipboard sync's threads (the config itself stays on this thread).
+    limit_mb: Arc<AtomicI32>,
+    speed_mbps: Arc<AtomicI32>,
+    pipe: Arc<StreamDeckPipe>,
+    stream_deck_work: mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    uac: Option<UacLink>,
+    uac_setup: Option<Arc<UacHelperSetup>>,
+    click: Click,
+    admin_notified: bool,
+    started: bool,
+    last_conn: Option<Arc<PeerConnection>>,
+    peer_build: Option<String>,
+    build_warned: bool,
+    visible: Rc<RefCell<VisibleProgress>>,
+    settings: Option<settings_view::Opened>,
+    menu: Option<(TrayMenu, Vec<Action>)>,
+    /// Counts menus, so a late "closed" from an old one never closes a newer one.
+    menu_id: u64,
+    theme: ThemeChoice,
+    paste: Option<PasteChannel>,
+    asking: Arc<AtomicBool>,
+    tick: slint::Timer,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the app on the UI thread; if the app is busy (never expected), tries again from the event loop.
+fn with_app(f: impl FnOnce(&mut App) + Send + 'static) {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut a) => {
+            if let Some(a) = a.as_mut() {
+                f(a);
+            }
+        }
+        Err(_) => post(f),
+    });
+}
+
+/// From any thread: run `f` with the app on the UI thread.
+fn post(f: impl FnOnce(&mut App) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_app(f));
+}
+
+fn notify_box() -> Box<dyn Fn(&str) + Send + Sync> {
+    Box::new(|t: &str| {
+        let t = t.to_string();
+        post(move |app| app.notify(&t));
+    })
+}
+
+/// "이 PC의 IP: …" addresses (C# `LocalAddresses`).
+fn local_addresses() -> String {
+    let name = mb_win::monitors::computer_name();
+    match (name.as_str(), 0).to_socket_addrs() {
+        Ok(a) => a.filter(|a| a.is_ipv4() && !a.ip().is_loopback()).map(|a| a.ip().to_string()).collect::<Vec<_>>().join(", "),
+        Err(_) => "알 수 없음".into(),
+    }
+}
+
+fn save(cfg: &AppConfig) -> std::io::Result<()> {
+    cfg.save(&AppConfig::default_path(), &mb_win::dpapi::Dpapi)
+}
+
+impl App {
+    fn new(cfg: AppConfig, res: Resources) -> std::io::Result<App> {
+        let disconnected_icon = icons::disconnected();
+        let tray = Tray::new(&disconnected_icon)?;
+        // Plugin installs, updates and removals run one at a time (a quick on-off-on in settings queues up).
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new().name("MonitorBridge Stream Deck".into()).spawn(move || rx.into_iter().for_each(|job| job()))?;
+        let theme = theme_choice(&cfg.theme);
+        Ok(App {
+            limit_mb: Arc::new(AtomicI32::new(cfg.file_size_limit_mb)),
+            speed_mbps: Arc::new(AtomicI32::new(cfg.file_speed_limit_mbps)),
+            cfg,
+            res,
+            tray,
+            connected_icon: icons::connected(),
+            locked_icon: icons::locked(),
+            disconnected_icon,
+            status: HostStatus::Disconnected,
+            status_text: TITLE.into(),
+            live: Arc::new(Mutex::new(None)),
+            // One for the app's lifetime, so the Stream Deck plugin stays connected when settings restart the services.
+            pipe: Arc::new(StreamDeckPipe::new(mb_win::pipes::streamdeck::DEFAULT_NAME)),
+            stream_deck_work: tx,
+            uac: None,
+            uac_setup: None,
+            click: Click::Nothing,
+            admin_notified: false,
+            started: false,
+            last_conn: None,
+            peer_build: None,
+            build_warned: false,
+            visible: Rc::new(RefCell::new(VisibleProgress::default())),
+            settings: None,
+            menu: None,
+            menu_id: 0,
+            theme,
+            paste: None,
+            asking: Arc::new(AtomicBool::new(false)),
+            tick: slint::Timer::default(),
+        })
+    }
+
+    /// C# `TrayContext` constructor, after the fields.
+    fn start(&mut self) {
+        let slot = self.live.clone();
+        self.pipe.on_press(move |quick| match live(&slot).map(|l| l.service) {
+            Some(Service::Host(h)) => h.press_from_stream_deck(quick),
+            Some(Service::Receiver(r)) => r.request_hotkey(quick),
+            None => {}
+        });
+        self.pipe.start();
+        if self.cfg.stream_deck_plugin {
+            self.update_stream_deck(); // a new Monitor Bridge brings a new plugin
+        }
+        windows_view::set_dark(self.theme.is_dark());
+
+        self.tray.on_left_click(|| post(|app| app.on_left_click()));
+        self.tray.on_double_click(|| post(|app| app.show_settings()));
+        self.tray.on_right_click(|x, y| post(move |app| app.open_menu(x, y)));
+        self.tray.on_balloon_click(|| post(|app| app.on_balloon_click()));
+        self.tray.on_display_changed(|| {
+            post(|app| match live(&app.live).map(|l| l.service) {
+                Some(Service::Host(h)) => h.on_display_changed(),
+                Some(Service::Receiver(r)) => r.on_display_changed(),
+                None => {}
+            })
+        });
+        self.tray.on_session_switch(|| {
+            post(|app| {
+                if let Some(Service::Host(h)) = live(&app.live).map(|l| l.service) {
+                    h.on_session_switch();
+                }
+            })
+        });
+        // Logoff or shutdown: the process ends without the event loop returning; leave the cursor visible.
+        self.tray.on_end_session(mb_win::cursor_hider::restore);
+
+        if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.to_str().map(String::from)) {
+            if let Err(e) = mb_win::shell_menu::register(&exe) {
+                log::error(&format!("shell menu: {e}")); // the right-click item is a convenience; never block startup
+            }
+        }
+        let (slot, asking) = (self.live.clone(), self.asking.clone());
+        match PasteChannel::start(&PasteChannel::default_dir(), move |folder| on_paste(&slot, &asking, folder)) {
+            Ok(p) => self.paste = Some(p),
+            Err(e) => log::error(&format!("paste channel: {e}")),
+        }
+        self.tick.start(slint::TimerMode::Repeated, Duration::from_secs(1), || post(|app| app.on_tick()));
+        if self.cfg.password_unreadable() {
+            self.notify("저장된 비밀번호를 이 PC에서 열 수 없어요(다른 PC나 다른 윈도우 계정에서 옮겨 온 설정). 비밀번호를 다시 입력해 주세요.");
+        }
+        self.fix_auto_start_path();
+        check_update();
+        let pw = &self.cfg.password;
+        if pw.is_empty() || (self.cfg.enhanced_security && pw.chars().count() < AppConfig::ENHANCED_MIN_PASSWORD) {
+            post(|app| app.show_settings());
+        } else {
+            self.start_services();
+        }
+    }
+
+    /// A new version unzipped into another folder: point Windows' logon start at this exe, not the old one.
+    fn fix_auto_start_path(&mut self) {
+        use mb_win::autostart;
+        if !autostart::is_enabled() || autostart::points_here() {
+            return;
+        }
+        if mb_win::admin::is_elevated() && autostart::apply_elevated(true) {
+            log::info("autostart now runs this exe");
+            return;
+        }
+        self.notify("윈도우가 켜질 때 예전 폴더의 Monitor Bridge가 실행돼요. 설정 창에서 저장을 누르면 지금 이 프로그램으로 바꿔요.");
+    }
+
+    /// Restart as admin; this instance exits once the new one is starting.
+    fn restart_elevated(&mut self) {
+        if mb_win::admin::restart_elevated("") {
+            self.exit();
+        } else {
+            self.notify("관리자 권한으로 다시 켜지 않았어요.");
+        }
+    }
+
+    fn uac_setup(&mut self) -> Arc<UacHelperSetup> {
+        let helper = self.res.uac_helper;
+        self.uac_setup.get_or_insert_with(|| Arc::new(UacHelperSetup::for_this_pc(helper.to_vec()))).clone()
+    }
+
+    fn start_services(&mut self) {
+        let role = self.cfg.role;
+        let peer = peer_name(role);
+        let slot = self.live.clone();
+        // Called under the file transfer's lock: only clones out of a short lock.
+        let conn = Box::new(move || live(&slot).and_then(|l| l.service.connection()));
+        let (l, s) = (self.limit_mb.clone(), self.speed_mbps.clone());
+        let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box()));
+        clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
+        let cfg = Arc::new(self.cfg.clone());
+        let service = if role == Role::Host {
+            self.close_uac_link(); // turned into the game PC: its prompts take its own mouse
+            let h = Arc::new(HostService::new(cfg, notify_box()));
+            h.on_status(|s| post(move |app| app.set_status(s)));
+            let p = self.pipe.clone();
+            h.on_bridge_state(move |s| p.publish(&s));
+            h.on_peer_build(|b| post(move |app| app.on_peer_build(b)));
+            let c = clip.clone();
+            h.on_message(move |m| c.on_message(m));
+            h.on_ripple(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
+            h.on_placements_changed(|p| post(move |app| app.on_placements(p)));
+            Service::Host(h)
+        } else {
+            self.sync_uac_link();
+            let sink: Box<dyn InputSink> = match &self.uac {
+                Some(u) => Box::new(InputRoute::new(Box::new(SendInputSink::real()), Box::new(u.clone()), u.prompt_active())),
+                None => Box::new(SendInputSink::real()),
+            };
+            let r = Arc::new(ReceiverService::new(cfg, notify_box(), sink));
+            r.on_connected(|c| post(move |app| app.set_status(if c { HostStatus::Connected } else { HostStatus::Disconnected })));
+            let p = self.pipe.clone();
+            r.on_bridge_state(move |s| p.publish(&s));
+            r.on_peer_build(|b| post(move |app| app.on_peer_build(b)));
+            let c = clip.clone();
+            r.on_message(move |m| c.on_message(m));
+            // The game PC already moved the cursor here.
+            r.on_highlight(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
+            Service::Receiver(r)
+        };
+        set_live(&self.live, Some(Live { service: service.clone(), clip, peer }));
+        match &service {
+            Service::Host(h) => h.start(self.cfg.start_locked && !self.started),
+            Service::Receiver(r) => {
+                if let Err(e) = r.start() {
+                    self.notify(&e);
+                }
+                self.set_status(HostStatus::Disconnected);
+            }
+        }
+        self.started = true;
+        if !mb_win::admin::is_elevated() && !self.admin_notified {
+            self.admin_notified = true;
+            log::info("not elevated: admin windows (games, installers) will not see our input");
+            self.click = Click::Restart;
+            self.tray.balloon_warning(TITLE, &mb_win::admin::balloon(role));
+        }
+    }
+
+    /// The UAC helper link exists only on an elevated stream PC with the setting on.
+    fn sync_uac_link(&mut self) {
+        let want = self.cfg.role == Role::Receiver && mb_win::admin::is_elevated() && self.uac_setup().is_installed();
+        if want && self.uac.is_none() {
+            let setup = self.uac_setup();
+            let session = mb_win::uac_setup::current_session();
+            let link = UacLink::new(
+                mb_win::pipes::uac::DEFAULT_NAME,
+                Box::new(move || setup.update_and_start(session)),
+                mb_win::pipes::uac::SYSTEM_SID,
+                notify_box(),
+                Duration::from_secs(5),
+            );
+            link.start();
+            self.uac = Some(link);
+        } else if !want {
+            self.close_uac_link();
+        }
+    }
+
+    fn close_uac_link(&mut self) {
+        if let Some(u) = self.uac.take() {
+            u.stop();
+        }
+    }
+
+    fn stop_services(&mut self) {
+        // Clearing the slot also breaks the service → clipboard → slot cycle.
+        match set_live(&self.live, None).map(|l| l.service) {
+            Some(Service::Host(h)) => h.stop(),
+            Some(Service::Receiver(r)) => r.stop(),
+            None => {}
+        }
+        self.pipe.publish(&BridgeState::OFFLINE);
+    }
+
+    fn clip(&self) -> Option<Arc<ClipboardSync>> {
+        live(&self.live).map(|l| l.clip)
+    }
+
+    fn host(&self) -> Option<Arc<HostService>> {
+        match live(&self.live)?.service {
+            Service::Host(h) => Some(h),
+            Service::Receiver(_) => None,
+        }
+    }
+
+    fn visible_progress(&self) -> Option<TransferProgress> {
+        let p = self.clip().and_then(|c| c.progress());
+        self.visible.borrow_mut().pick(p, Instant::now())
+    }
+
+    fn refresh_tooltip(&self) {
+        let p = self.visible_progress().map(|p| p.describe());
+        self.tray.set_tooltip(&TransferProgress::tooltip(&self.status_text, p.as_deref()));
+    }
+
+    fn set_status(&mut self, s: HostStatus) {
+        self.status = s;
+        self.status_text = status_text(self.cfg.role, s);
+        let icon = match s {
+            HostStatus::Connected => &self.connected_icon,
+            HostStatus::Locked => &self.locked_icon,
+            HostStatus::Disconnected => &self.disconnected_icon,
+        };
+        self.tray.set_icon(icon);
+        self.refresh_tooltip();
+    }
+
+    /// Every second: notice connection changes and refresh the transfer line in the tray tooltip.
+    fn on_tick(&mut self) {
+        let conn = live(&self.live).and_then(|l| l.service.connection()).filter(|c| !c.is_closed());
+        // Compare the connection object, not a flag: a drop and reconnect inside one second is still a new link.
+        let same = match (&conn, &self.last_conn) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let clip = self.clip();
+            if self.last_conn.is_some() {
+                if let Some(c) = &clip {
+                    c.on_disconnected();
+                }
+            }
+            self.peer_build = None;
+            self.build_warned = false;
+            self.last_conn = conn.clone();
+            if let (Some(_), Some(c)) = (conn, clip) {
+                c.send_settings();
+            }
+        }
+        self.refresh_tooltip();
+        if self.theme == ThemeChoice::System {
+            windows_view::set_dark(self.theme.is_dark());
+        }
+    }
+
+    /// Different builds keep working for mouse and keyboard (unknown messages are skipped); say so once.
+    fn on_peer_build(&mut self, build: String) {
+        if build != BUILD {
+            log::info(&format!("peer runs {build}, this PC runs {BUILD}"));
+        }
+        let differs = build != BUILD;
+        self.peer_build = Some(build.clone());
+        if !differs || self.build_warned {
+            return;
+        }
+        self.build_warned = true;
+        self.notify(&format!(
+            "두 PC의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 상대 PC: {build}. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 두 PC를 같은 버전으로 맞춰 주세요."
+        ));
+    }
+
+    /// The game PC's service saw monitors change: keep its arrangement (ruling R10, the tray saves).
+    fn on_placements(&mut self, p: Vec<mb_core::layout::monitor_info::Placement>) {
+        if self.cfg.placements == p {
+            return;
+        }
+        self.cfg.placements = p;
+        if let Err(e) = save(&self.cfg) {
+            log::error(&format!("config save: {e}"));
+        }
+    }
+
+    fn on_saved(&mut self, paths: &[PathBuf], dest: &Path) {
+        let Some(first) = paths.first() else { return };
+        let mut name = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if paths.len() > 1 {
+            name += &format!(" 외 {}개", paths.len() - 1);
+        }
+        self.click = Click::Folder(first.clone());
+        self.tray.balloon(TITLE, &format!("다 받았어요: {name} → {}. 누르면 폴더를 열어요.", dest.display()));
+    }
+
+    fn notify(&mut self, text: &str) {
+        self.click = Click::Nothing;
+        self.tray.balloon(TITLE, text);
+    }
+
+    fn on_left_click(&mut self) {
+        // One click shows the transfer window, but only while there is a transfer to look at.
+        if self.visible_progress().is_some() {
+            self.show_transfer();
+        }
+    }
+
+    fn on_balloon_click(&mut self) {
+        match std::mem::replace(&mut self.click, Click::Nothing) {
+            Click::Restart => self.restart_elevated(),
+            Click::Folder(p) => {
+                self.click = Click::Folder(p.clone());
+                if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn() {
+                    log::error(&format!("explorer: {e}"));
+                }
+            }
+            Click::Url(u) => {
+                // explorer gives the browser the user's normal rights even when this app runs as admin.
+                if let Err(e) = std::process::Command::new("explorer.exe").arg(&u).spawn() {
+                    log::error(&format!("explorer: {e}"));
+                }
+            }
+            Click::Nothing => {
+                if self.visible_progress().is_some() {
+                    self.show_transfer();
+                }
+            }
+        }
+    }
+
+    fn show_transfer(&mut self) {
+        let (vis, slot) = (self.visible.clone(), self.live.clone());
+        let cancel_slot = self.live.clone();
+        windows_view::show_transfer(
+            move || {
+                let p = live(&slot).and_then(|l| l.clip.progress());
+                vis.borrow_mut().pick(p, Instant::now())
+            },
+            move || live(&cancel_slot).is_some_and(|l| l.clip.cancel_all()),
+        );
+    }
+
+    // ---- menu ----
+
+    fn open_menu(&mut self, x: i32, y: i32) {
+        self.close_menu();
+        let ui = match TrayMenu::new() {
+            Ok(ui) => ui,
+            Err(e) => return log::error(&format!("tray menu: {e}")),
+        };
+        let admin = mb_win::admin::is_elevated();
+        let clip = self.clip();
+        let info = info_lines(
+            BUILD,
+            self.peer_build.as_deref(),
+            self.cfg.file_size_limit_mb,
+            clip.as_ref().and_then(|c| c.peer_limit_mb()),
+            self.cfg.file_speed_limit_mbps,
+            clip.as_ref().and_then(|c| c.peer_speed_mbps()),
+        );
+        let progress = clip.and_then(|c| c.progress());
+        let actions = fill_menu(&ui, self.theme.is_dark(), self.cfg.role, self.status, admin, info, progress.as_ref());
+        ui.on_activate(|i| post(move |app| app.menu_action(i as usize)));
+        self.menu_id += 1;
+        let id = self.menu_id;
+        ui.on_dismiss(move || {
+            post(move |app| {
+                if app.menu_id == id {
+                    app.close_menu();
+                }
+            })
+        });
+        let w = ui.as_weak();
+        ui.on_step(move |d| {
+            let Some(ui) = w.upgrade() else { return };
+            let items = ui.get_items();
+            let n = items.row_count() as i32;
+            let mut i = ui.get_current();
+            for _ in 0..n {
+                i = if i < 0 && d < 0 { n - 1 } else { (i + d).rem_euclid(n) };
+                if items.row_data(i as usize).is_some_and(|it| it.enabled) {
+                    ui.set_current(i);
+                    return;
+                }
+            }
+        });
+        ui.window().set_position(PhysicalPosition::new(x, y));
+        if let Err(e) = ui.show() {
+            return log::error(&format!("tray menu: {e}"));
+        }
+        let work = mb_win::tray::work_area_at(x, y);
+        windows_view::place(ui.window(), |w, h| menu_position((x, y), (w, h), work));
+        if let Some(h) = windows_view::hwnd(ui.window()) {
+            mb_win::tray::as_tool_window(h); // no taskbar button, and keys go to it
+        }
+        self.menu = Some((ui, actions));
+    }
+
+    fn close_menu(&mut self) {
+        if let Some((ui, _)) = self.menu.take() {
+            let _ = ui.hide();
+        }
+    }
+
+    fn menu_action(&mut self, i: usize) {
+        let action = self.menu.as_ref().and_then(|(_, a)| a.get(i).copied());
+        self.close_menu();
+        match action {
+            Some(Action::RestartAsAdmin) => self.restart_elevated(),
+            Some(Action::ShowTransfer) => self.show_transfer(),
+            Some(Action::CancelTransfer) => {
+                if let Some(c) = self.clip() {
+                    c.cancel_all();
+                }
+            }
+            Some(Action::Settings) => self.show_settings(),
+            Some(Action::Exit) => self.exit(),
+            None => {}
+        }
+    }
+
+    // ---- settings ----
+
+    fn show_settings(&mut self) {
+        if let Some(s) = &self.settings {
+            s.focus();
+            return;
+        }
+        let host = self.host();
+        let receiver_running = matches!(live(&self.live).map(|l| l.service), Some(Service::Receiver(_)));
+        let pc_id = mb_win::monitors::computer_name();
+        let layout = host.as_ref().and_then(|h| h.layout()).or_else(|| {
+            (self.cfg.role == Role::Host || !receiver_running).then(|| VirtualLayout::new(mb_win::monitors::get(&pc_id), self.cfg.placements.clone()))
+        });
+        let clip = self.clip();
+        let (c1, c2, c3) = (clip.clone(), clip.clone(), clip);
+        let (vis, slot) = (self.visible.clone(), self.live.clone());
+        let h = host.clone();
+        let live_view = SettingsLive {
+            peer_limit_mb: Box::new(move || c1.as_ref().and_then(|c| c.peer_limit_mb())),
+            peer_speed_mbps: Box::new(move || c2.as_ref().and_then(|c| c.peer_speed_mbps())),
+            progress: Box::new(move || vis.borrow_mut().pick(c3.as_ref().and_then(|c| c.progress()), Instant::now())),
+            connected: Box::new(move || live(&slot).and_then(|l| l.service.connection()).is_some()),
+            capturing: Box::new(move |on| {
+                if let Some(h) = &h {
+                    h.suspend_hotkeys(on);
+                }
+            }),
+            is_admin: mb_win::admin::is_elevated(),
+            layout,
+            host_pc_id: pc_id,
+            uac_helper: self.uac_setup().is_installed(),
+            stream_deck_present: StreamDeckInstaller::new(StreamDeckInstaller::default_root(), Vec::new()).stream_deck_present(),
+            theme: self.theme,
+            local_addresses: if self.cfg.role == Role::Receiver || self.cfg.password.is_empty() {
+                format!("이 PC의 IP: {}  (게임컴 설정의 '송출컴 IP'에 넣으세요)", local_addresses())
+            } else {
+                String::new()
+            },
+            version: BUILD.into(),
+        };
+        self.settings = settings_view::open(&self.cfg, live_view, |o| post(move |app| app.on_settings_closed(o)));
+    }
+
+    fn on_settings_closed(&mut self, o: Outcome) {
+        // Drop the window after its callbacks are done.
+        if let Some(s) = self.settings.take() {
+            slint::Timer::single_shot(Duration::ZERO, move || drop(s));
+        }
+        if let Some(h) = self.host() {
+            h.suspend_hotkeys(false); // never leave hotkeys paused, however the window closed
+        }
+        match o {
+            Outcome::Cancelled => {}
+            Outcome::RestartAsAdmin => self.restart_elevated(), // nothing saved
+            Outcome::Saved(s) => self.apply_saved(s),
+        }
+    }
+
+    fn apply_saved(&mut self, s: Saved) {
+        let mut next = s.config;
+        next.theme = theme_name(s.theme).into();
+        if !mb_win::autostart::set(next.auto_start) {
+            // also moves an existing logon start to this exe
+            next.auto_start = mb_win::autostart::is_enabled();
+            self.notify("자동 실행 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
+        }
+        if next.stream_deck_plugin != self.cfg.stream_deck_plugin {
+            self.set_stream_deck(next.stream_deck_plugin);
+        }
+        let setup = self.uac_setup();
+        let uac_changed = next.role == Role::Receiver && s.uac_helper != setup.is_installed();
+        if uac_changed {
+            if !s.uac_helper {
+                self.close_uac_link(); // the helper ends with its pipe; then its files can go
+            }
+            if !setup.set(s.uac_helper) {
+                self.notify("사용자 계정 컨트롤 창 설정을 바꾸지 못했어요. 관리자 권한 확인 창에서 '예'를 눌러야 해요.");
+            }
+        }
+        self.theme = s.theme;
+        windows_view::set_dark(self.theme.is_dark());
+        self.limit_mb.store(next.file_size_limit_mb, SeqCst);
+        self.speed_mbps.store(next.file_speed_limit_mbps, SeqCst);
+        if let Some(l) = live(&self.live).filter(|_| same_connection(&self.cfg, &next) && !uac_changed) {
+            // Nothing the link depends on changed: apply in place and keep the connection.
+            apply_in_place(&mut self.cfg, &next);
+            if !next.hide_receiver_cursor {
+                mb_win::cursor_hider::restore(); // turned off while hidden: show it now
+            }
+            if let Service::Host(h) = &l.service {
+                h.apply_layout(Some(next.placements.clone()));
+            }
+            if let Err(e) = save(&self.cfg) {
+                self.notify(&format!("설정을 저장하지 못했어요: {e}"));
+            }
+            l.clip.send_settings();
+            return;
+        }
+        if let Err(e) = save(&next) {
+            return self.notify(&format!("설정을 저장하지 못했어요: {e}"));
+        }
+        self.stop_services();
+        self.cfg = next;
+        self.start_services();
+    }
+
+    // ---- Stream Deck plugin ----
+
+    fn queue_stream_deck(&self, work: impl FnOnce() -> std::io::Result<()> + Send + 'static, failure: &'static str) {
+        let job = Box::new(move || {
+            if let Err(e) = work() {
+                log::error(&format!("{failure}{e}"));
+                let t = format!("{failure}{e}");
+                post(move |app| app.notify(&t));
+            }
+        });
+        let _ = self.stream_deck_work.send(job);
+    }
+
+    fn installer(&self) -> StreamDeckInstaller {
+        StreamDeckInstaller::new(StreamDeckInstaller::default_root(), self.res.plugin.to_vec())
+    }
+
+    /// Setting on: a new Monitor Bridge (or a failed first install) brings the plugin up to date.
+    fn update_stream_deck(&self) {
+        let sd = self.installer();
+        self.queue_stream_deck(
+            move || {
+                if sd.installed_version() != Some(sd.packaged_version()?) {
+                    streamdeck_install::with_stream_deck_closed(|| sd.ensure_current())?;
+                }
+                Ok(())
+            },
+            "스트림덱 플러그인을 설치하지 못했어요: ",
+        );
+    }
+
+    /// The settings switch changed: install or remove the plugin with the Stream Deck app closed.
+    fn set_stream_deck(&self, on: bool) {
+        let sd = self.installer();
+        let failure = if on { "스트림덱 플러그인을 설치하지 못했어요: " } else { "스트림덱 플러그인을 지우지 못했어요: " };
+        self.queue_stream_deck(move || streamdeck_install::with_stream_deck_closed(|| if on { sd.install() } else { sd.uninstall() }), failure);
+    }
+
+    fn exit(&mut self) {
+        self.tick.stop();
+        self.close_menu();
+        self.paste = None;
+        self.stop_services();
+        self.close_uac_link();
+        mb_win::cursor_hider::restore();
+        let _ = slint::quit_event_loop();
+    }
+}
+
+/// Right-click "붙여넣기" in Explorer landed here with the folder it was used on (C# `OnPaste`). On the paste pipe's
+/// thread: the question is asked from a thread of its own, one at a time (several selected folders send several).
+fn on_paste(slot: &LiveSlot, asking: &Arc<AtomicBool>, folder: PathBuf) {
+    if asking.swap(true, SeqCst) {
+        return;
+    }
+    let (slot, flag) = (slot.clone(), asking.clone());
+    let spawned = std::thread::Builder::new().name("MonitorBridge paste".into()).spawn(move || {
+        match live(&slot) {
+            Some(l) => l.clip.paste_into(&folder, |offer| windows_view::ask_paste(l.peer, offer, &folder)),
+            None if !folder.is_dir() => post(|app| app.notify("이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.")),
+            None => post(|app| app.notify(NOTHING_OFFERED)),
+        }
+        flag.store(false, SeqCst);
+    });
+    if let Err(e) = spawned {
+        log::error(&format!("paste thread: {e}"));
+        asking.store(false, SeqCst);
+    }
+}
+
+/// A new release on GitHub: one tray notice per release (ruling R14; C# showed a popup from the settings window).
+fn check_update() {
+    let spawned = std::thread::Builder::new().name("MonitorBridge update check".into()).spawn(|| {
+        let Some((tag, url)) = mb_win::update_check::latest() else { return };
+        if !mb_core::updates::is_newer(&tag, BUILD) {
+            return;
+        }
+        let seen = AppConfig::default_path().with_file_name("update-seen.txt");
+        if !update_seen(&seen, &tag) {
+            return;
+        }
+        post(move |app| {
+            app.tray.balloon(TITLE, &format!("새 버전 {tag}이 나왔어요. 이 알림을 누르면 릴리즈 페이지를 열어요."));
+            app.click = Click::Url(url);
+        });
+    });
+    if let Err(e) = spawned {
+        log::error(&format!("update check thread: {e}"));
+    }
+}
+
+/// The tray app (C# `TrayContext`).
+pub struct TrayApp;
+
+impl TrayApp {
+    /// Runs the app on this thread until 종료 (C# `Application.Run(new TrayContext(cfg))`), then ends the process.
+    pub fn run(cfg: AppConfig, res: Resources) -> ! {
+        // The event loop must exist before anything posts to it.
+        if let Err(e) = slint::BackendSelector::new().select() {
+            log::error(&format!("UI: {e}"));
+            std::process::exit(1);
+        }
+        match App::new(cfg, res) {
+            Ok(app) => APP.with(|a| *a.borrow_mut() = Some(app)),
+            Err(e) => {
+                log::error(&format!("tray: {e}"));
+                std::process::exit(1);
+            }
+        }
+        with_app(|app| app.start());
+        if let Err(e) = slint::run_event_loop_until_quit() {
+            log::error(&format!("UI: {e}"));
+        }
+        // Drops the tray icon, the pipes and the windows.
+        let app = APP.with(|a| a.borrow_mut().take());
+        drop(app);
+        mb_win::cursor_hider::restore();
+        std::process::exit(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(state: TransferState) -> TransferProgress {
+        TransferProgress { sending: true, peer_name: "송출컴".into(), name: "a.mkv".into(), total: 100, done: 50, elapsed_ms: 1000, state }
+    }
+
+    #[test]
+    fn status_text_like_csharp() {
+        assert_eq!(status_text(Role::Host, HostStatus::Connected), "Monitor Bridge (게임컴) - 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Locked), "Monitor Bridge (게임컴) - 커서 가둠");
+        assert_eq!(status_text(Role::Receiver, HostStatus::Disconnected), "Monitor Bridge (송출컴) - 연결 기다리는 중");
+        assert_eq!(menu_status(Role::Host, HostStatus::Connected), "송출컴과 연결됨");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected), "게임컴과 연결됨");
+        assert_eq!(menu_status(Role::Host, HostStatus::Locked), "커서 가둠");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Disconnected), "연결 기다리는 중");
+    }
+
+    #[test]
+    fn menu_items_enabled_like_csharp() {
+        let texts = |admin, p: Option<&TransferProgress>| menu_items(admin, p).into_iter().map(|(t, e, _, _)| (t, e)).collect::<Vec<_>>();
+        let on = |t: &str| (t.to_string(), true);
+        // Cancel only while a transfer runs; viewing always works.
+        assert_eq!(texts(true, None), vec![on("파일 전송 보기"), ("파일 전송 취소".into(), false), on("설정"), on("종료")]);
+        assert_eq!(texts(true, Some(&p(TransferState::Running))), vec![on("파일 전송 보기"), on("파일 전송 취소"), on("설정"), on("종료")]);
+        for s in [TransferState::Done, TransferState::Failed, TransferState::Cancelled] {
+            assert!(!texts(true, Some(&p(s)))[1].1);
+        }
+        // Without admin rights the restart item comes first (C# adminRestart).
+        let items = menu_items(false, None);
+        assert_eq!((items[0].0.as_str(), items[0].1, items[0].3), ("관리자 권한으로 다시 켜기", true, Action::RestartAsAdmin));
+        assert_eq!(items.iter().map(|i| i.3).collect::<Vec<_>>(), [Action::RestartAsAdmin, Action::ShowTransfer, Action::CancelTransfer, Action::Settings, Action::Exit]);
+        assert!(items[3].2, "a line before 설정, like the C# separator");
+    }
+
+    #[test]
+    fn info_lines_say_what_differs_like_csharp() {
+        assert_eq!(info_lines("0.8.0", None, 500, None, 30, None), ["버전 0.8.0 · 한도 500MB · 속도 30MB/s"]);
+        assert_eq!(info_lines("0.8.0", Some("0.8.0"), 80000, Some(80000), 0, Some(0)), ["버전 0.8.0 · 한도 80,000MB · 속도 제한 없음"]);
+        assert_eq!(
+            info_lines("0.8.0", Some("0.7.0"), 500, Some(80000), 30, Some(10)),
+            [
+                "버전 0.8.0 · 한도 500MB · 속도 30MB/s",
+                "버전: 이 PC 0.8.0 · 상대 PC 0.7.0 (서로 달라요)",
+                "파일 복사 한도: 이 PC 500MB · 상대 PC 80,000MB (최대 100,000MB)",
+                "파일 전송 속도: 이 PC 30MB/s · 상대 PC 10MB/s → 10MB/s",
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_save_keeps_the_link_like_csharp() {
+        let mut a = AppConfig::default();
+        a.password = "pw".into();
+        a.receiver_address = "1.2.3.4".into();
+        let mut b = a.clone();
+        b.file_size_limit_mb = 900;
+        b.file_speed_limit_mbps = 0;
+        b.auto_start = true;
+        b.stream_deck_plugin = true;
+        b.start_locked = true;
+        b.theme = "Light".into();
+        b.placements = vec![mb_core::layout::monitor_info::Placement { key: "a/b".into(), x: 1, y: 2 }];
+        assert!(same_connection(&a, &b));
+        let mut cfg = a.clone();
+        apply_in_place(&mut cfg, &b);
+        assert_eq!(cfg, b);
+        for change in [
+            |c: &mut AppConfig| c.role = Role::Receiver,
+            |c: &mut AppConfig| c.receiver_address = "x".into(),
+            |c: &mut AppConfig| c.port = 1,
+            |c: &mut AppConfig| c.password = "x".into(),
+            |c: &mut AppConfig| c.enhanced_security = true,
+            |c: &mut AppConfig| c.lock_hotkey = "F1".into(),
+            |c: &mut AppConfig| c.quick_switch_hotkey = "F2".into(),
+        ] {
+            let mut c = a.clone();
+            change(&mut c);
+            assert!(!same_connection(&a, &c));
+        }
+        // The stream PC's service reads the cursor setting from its own copy: a change restarts it.
+        let shown = |c: &AppConfig| {
+            let mut c = c.clone();
+            c.hide_receiver_cursor = false;
+            c
+        };
+        let mut r = a.clone();
+        r.role = Role::Receiver;
+        assert!(!same_connection(&r, &shown(&r)));
+        assert!(same_connection(&a, &shown(&a)));
+    }
+
+    #[test]
+    fn finished_transfer_stays_visible_for_a_minute() {
+        let mut v = VisibleProgress::default();
+        let t = Instant::now();
+        assert!(v.pick(None, t).is_none());
+        assert!(v.pick(Some(p(TransferState::Running)), t).is_some());
+        assert!(v.pick(Some(p(TransferState::Done)), t + Duration::from_secs(1)).is_some());
+        assert!(v.pick(Some(p(TransferState::Done)), t + Duration::from_secs(60)).is_some());
+        assert!(v.pick(Some(p(TransferState::Done)), t + Duration::from_secs(62)).is_none());
+        // A new transfer starts the minute again.
+        assert!(v.pick(Some(p(TransferState::Running)), t + Duration::from_secs(70)).is_some());
+        assert!(v.pick(Some(p(TransferState::Failed)), t + Duration::from_secs(80)).is_some());
+    }
+
+    #[test]
+    fn update_notice_once_per_release() {
+        let dir = std::env::temp_dir().join(format!("mb-update-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("update-seen.txt");
+        assert!(update_seen(&f, "v0.9.0"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v0.9.0");
+        assert!(!update_seen(&f, "v0.9.0"));
+        assert!(update_seen(&f, "v0.9.1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_opens_beside_the_cursor_inside_the_work_area() {
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(menu_position((1800, 1060), (300, 200), work), (1500, 840)); // tray at the bottom right
+        assert_eq!(menu_position((100, 100), (300, 200), work), (100, 100));
+        assert_eq!(menu_position((1900, 10), (300, 2000), work), (1600, 0));
+    }
+}
