@@ -1,0 +1,7 @@
+[package]
+name = "mb-core"
+version = "0.7.0"
+edition = "2021"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

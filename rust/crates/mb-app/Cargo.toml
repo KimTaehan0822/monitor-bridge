@@ -1,0 +1,12 @@
+[package]
+name = "mb-app"
+version = "0.7.0"
+edition = "2021"
+
+[[bin]]
+name = "MonitorBridge"
+path = "src/main.rs"
+
+[dependencies]
+mb-core = { path = "../mb-core" }
+mb-win = { path = "../mb-win" }

@@ -1,0 +1,4 @@
+[package]
+name = "mb-win"
+version = "0.7.0"
+edition = "2021"
