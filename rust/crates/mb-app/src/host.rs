@@ -493,6 +493,7 @@ impl HookState {
         let Some(i) = self.links.iter().position(|l| l.0 == idx) else { return };
         let (_, pc, _) = self.links.remove(i);
         self.routing = !self.links.is_empty();
+        self.last_state = None; // the PC list changed
         let r = self.router.on_disconnected(&pc);
         self.execute(&r);
     }
@@ -624,16 +625,19 @@ impl HookState {
 
     /// Tells the Stream Deck and every receiving PC when the lock or the active PC changed.
     fn publish_state(&mut self) {
+        let (connected, locked, remote) = (!self.links.is_empty(), self.sh.locked() || self.router.remote_locked(), self.router.is_remote());
         let active = self.router.active_pc_id();
+        // Runs on the hook thread for every input event: no lock or allocation unless something changed.
+        // A change of the PC list alone is made visible by `on_link` and `on_link_gone` clearing `last_state`.
+        if self.last_active == active && self.last_state.as_ref().is_some_and(|s| (s.connected, s.locked, s.remote) == (connected, locked, remote)) {
+            return;
+        }
         let pcs = {
             let slots = lock(&self.sh.slots);
             let linked = self.links.iter().filter_map(|(i, pc, _)| Some((pc.clone(), slots.get(*i)?.peer.name.clone())));
             std::iter::once((self.sh.pc_id.clone(), "게임컴".to_string())).chain(linked).collect()
         };
-        let s = BridgeState { connected: !self.links.is_empty(), locked: self.sh.locked() || self.router.remote_locked(), remote: self.router.is_remote(), pcs, active_pc_id: active.to_string() };
-        if self.last_state.as_ref() == Some(&s) && self.last_active == active {
-            return;
-        }
+        let s = BridgeState { connected, locked, remote, pcs, active_pc_id: active.to_string() };
         self.last_state = Some(s.clone());
         self.last_active = active.to_string();
         let locked = s.locked;
@@ -1613,6 +1617,27 @@ pub(crate) mod tests {
         r2.hang_up();
         let two = list(&[("RX1", "하나"), ("RX3", "셋")]);
         wait_until("RX2 gone from the list", 15, || last().is_some_and(|s| s.pcs == two && s.active_pc_id == "RX1"));
+        fx.host.stop();
+    }
+
+    #[test]
+    fn unchanged_input_takes_no_slots_lock() {
+        let (_r1, _r2, _r3, fx) = three();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        fx.host.on_bridge_state(move |_| {
+            c.fetch_add(1, SeqCst);
+        });
+        fx.hooks.run(|| ());
+        // Held like a link thread or the settings window would: input must not wait for it.
+        let slots = lock(&fx.host.sh.slots);
+        for _ in 0..10 {
+            fx.hooks.run(|| hook_mouse(MouseEvent::Move { x: 200, y: 200 }));
+        }
+        fx.hooks.key(0x41, 0x1E, true);
+        fx.hooks.key(0x41, 0x1E, false);
+        drop(slots);
+        assert_eq!(count.load(SeqCst), 0, "nothing changed, nothing republished");
         fx.host.stop();
     }
 

@@ -22,7 +22,7 @@
 
 	function draw() {
 		const options = [new Option('PC를 고르세요', '')].concat(pcs.map((p) => new Option(p.name, p.id)))
-		if (pcId && !pcs.some((p) => p.id === pcId)) options.push(new Option(pcId + ' (지금 목록에 없음)', pcId))
+		if (pcId && !pcs.some((p) => p.id === pcId)) options.push(new Option((names[pcId] || pcId) + ' (지금 목록에 없음)', pcId))
 		select.replaceChildren(...options)
 		select.value = pcId
 		select.disabled = pcs.length === 0
