@@ -398,6 +398,10 @@ impl ReceiverService {
         let conn = lock(&self.sh.conn).take();
         if let Some(c) = conn {
             c.close();
+            // The serve thread no longer owns the slot, so it stays quiet: report the end here (C# Dispose did).
+            log::info("host disconnected");
+            fire(&self.sh.on_connected, false);
+            fire(&self.sh.on_bridge_state, BridgeState::OFFLINE);
         }
         lock(&self.hooks).take();
         self.sh.input.release_all();
@@ -623,6 +627,25 @@ mod tests {
             let again = start_on(fx.port, "pw", false);
             again.rx.stop();
         }
+    }
+
+    #[test]
+    fn stop_reports_offline_once() {
+        let fx = start("pw", false);
+        let states = Calls::default();
+        let st = states.clone();
+        fx.rx.on_bridge_state(move |s| push(&st, format!("{s:?}")));
+        let tcp = TcpStream::connect(("127.0.0.1", fx.port)).unwrap();
+        let conn = PeerConnection::new(SecureChannel::connect(tcp, "pw", false).unwrap(), PING, LINK_TIMEOUT);
+        let c = conn.clone();
+        thread::spawn(move || c.run(|_| {}));
+        assert_eq!(fx.connected.recv_timeout(Duration::from_secs(10)), Ok(true));
+        fx.rx.stop();
+        assert_eq!(fx.connected.recv_timeout(Duration::from_secs(2)), Ok(false));
+        thread::sleep(Duration::from_millis(300)); // the serve thread must not report it again
+        assert!(fx.connected.try_recv().is_err(), "on_connected(false) fired twice");
+        let offline = format!("{:?}", BridgeState::OFFLINE);
+        assert_eq!(states.lock().unwrap().iter().filter(|s| **s == offline).count(), 1, "{:?}", states.lock().unwrap());
     }
 
     #[test]
