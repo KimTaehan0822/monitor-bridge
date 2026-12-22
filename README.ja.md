@@ -242,3 +242,5 @@ Stream Deck プラグイン（`streamdeck/` フォルダー）を変えたとき
 ## 表示
 
 このプログラムは MIT ライセンスで配布されます（`LICENSE` を参照）。exe に同梱している .NET ランタイムと Stream Deck プラグインのライブラリの表示は `THIRD-PARTY-NOTICES.txt` にあります。Input Director、Mouse Without Borders、Barrier は各開発者のプログラムで、このプログラムはそれらとは関係のない非公式プロジェクトです。
+
+<a href="https://slint.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg" alt="Made with Slint" height="48"></picture></a>

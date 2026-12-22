@@ -240,3 +240,5 @@ node docs/manual/make-pdf.mjs                 # 사용설명서 PDF (Edge, Noto 
 ## 고지
 
 이 프로그램은 MIT 라이선스로 배포됩니다 (`LICENSE` 파일 참고). exe 안에 함께 들어 있는 .NET 런타임과 스트림덱 플러그인 라이브러리의 고지는 `THIRD-PARTY-NOTICES.txt`에 있습니다. Input Director, Mouse Without Borders, Barrier는 각 개발자의 프로그램이고, 이 프로그램은 이들과 관계없는 비공식 프로젝트입니다.
+
+<a href="https://slint.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg" alt="Made with Slint" height="48"></picture></a>

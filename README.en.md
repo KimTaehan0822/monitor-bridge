@@ -242,3 +242,5 @@ If you changed the Stream Deck plugin (`streamdeck/` folder), first run `cd stre
 ## Notices
 
 This program is released under the MIT license (see `LICENSE`). Notices for the .NET runtime and the Stream Deck plugin libraries bundled in the exe are in `THIRD-PARTY-NOTICES.txt`. Input Director, Mouse Without Borders and Barrier belong to their developers; this is an unofficial project unrelated to them.
+
+<a href="https://slint.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-dark.svg" alt="Made with Slint" height="48"></picture></a>
