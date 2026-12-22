@@ -1,5 +1,5 @@
-// Drag-and-drop monitor layout (C# LayoutCanvas). Monitors are drawn to scale in their PC's colour; Rust owns the
-// positions, snapping and overlap check, this only draws and reports the pointer.
+// Drag-and-drop monitor layout (C# LayoutCanvas). Monitors are drawn to scale in their PC's colour (an away PC's
+// dashed); Rust owns the positions, snapping and overlap check, this only draws and reports the pointer.
 import { Theme } from "theme.slint";
 
 export struct Tile {
@@ -9,8 +9,20 @@ export struct Tile {
     h: int,
     label: string,
     size: string,
-    host: bool,
+    pc: int, // colour: 0 the game PC, 1..3 the receiving PCs in table order
+    offline: bool, // its PC is away: dashed and faint, at its last spot
     bad: bool, // overlaps another monitor
+}
+
+// A dashed edge around its parent (Slint has no dashed border).
+component Dashes inherits Rectangle {
+    in property <color> dash-color;
+    property <length> dash: 6px;
+    property <length> step: 10px;
+    for i in floor(root.width / step): Rectangle { x: i * step; y: 0; width: dash; height: 2px; background: dash-color; }
+    for i in floor(root.width / step): Rectangle { x: i * step; y: root.height - 2px; width: dash; height: 2px; background: dash-color; }
+    for i in floor(root.height / step): Rectangle { x: 0; y: i * step; width: 2px; height: dash; background: dash-color; }
+    for i in floor(root.height / step): Rectangle { x: root.width - 2px; y: i * step; width: 2px; height: dash; background: dash-color; }
 }
 
 export component LayoutCanvas inherits Rectangle {
@@ -57,16 +69,17 @@ export component LayoutCanvas inherits Rectangle {
         width: t.w * scale * 1px;
         height: t.h * scale * 1px;
         border-radius: 5px;
-        border-width: t.bad ? 3px : 2px;
-        border-color: t.bad ? Theme.problem : t.host ? Theme.host-pc : Theme.receiver-pc;
-        background: (t.host ? Theme.host-pc : Theme.receiver-pc).with-alpha(0.18);
+        border-width: t.bad ? 3px : t.offline ? 0px : 2px;
+        border-color: t.bad ? Theme.problem : Theme.pc-color(t.pc);
+        background: Theme.pc-color(t.pc).with-alpha(t.offline ? 0.06 : 0.18);
+        if t.offline && !t.bad: Dashes { dash-color: Theme.pc-color(t.pc); }
         VerticalLayout {
             alignment: center;
             spacing: 2px;
             padding: 4px;
             Text {
                 text: t.label;
-                color: Theme.text;
+                color: t.offline ? Theme.muted : Theme.text;
                 font-size: 14px;
                 font-weight: 700;
                 horizontal-alignment: center;

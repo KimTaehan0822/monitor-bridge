@@ -1,0 +1,148 @@
+// "연결할 PC" on the game PC (mockup pc-list.html): one row per receiving PC (name, address, its own hotkey, how it is
+// doing, 삭제), then + PC 추가 / 네트워크에서 찾기 and what the search found. Rust (settings_view.rs) owns the rows.
+import { Theme } from "theme.slint";
+import { TextField, HotkeyBox, SecondaryButton } from "widgets.slint";
+
+export struct PcRow {
+    name: string,
+    address: string,
+    hotkey: string, // shown text, "" = not used
+    message: string, // shown while capturing after an unusable key
+    status: string,
+    status-kind: int, // 0 neutral, 1 ok, 2 problem
+    pc: int, // colour: 1..3 in table order
+}
+
+export struct FoundPc {
+    name: string,
+    address: string,
+    added: bool, // already in the table
+}
+
+component Head inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+export component PcTable inherits VerticalLayout {
+    in property <[PcRow]> rows;
+    in property <[FoundPc]> found;
+    in property <string> find-message;
+    in property <bool> finding;
+    in property <bool> can-add;
+    in property <string> add-note;
+    callback edited(int, string, string); // row, name, address
+    callback add();
+    callback remove(int);
+    callback find();
+    callback add-found(int);
+    callback hotkey-key(int, string, bool, bool, bool) -> bool; // row, key text, ctrl, alt, shift
+    callback capturing(bool);
+    callback accepted(); // Enter in a box
+
+    property <length> name-w: 128px;
+    property <length> address-w: 128px;
+    property <length> key-w: 124px;
+    property <length> remove-w: 56px;
+    spacing: 8px;
+
+    Rectangle {
+        border-radius: 7px;
+        background: Theme.row;
+        border-width: 1px;
+        border-color: Theme.row-border;
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                height: 18px;
+                Head { text: "이름"; width: name-w; }
+                Head { text: "주소"; width: address-w; }
+                Head { text: "바로 가기 키"; width: key-w; }
+                Head { text: "상태"; horizontal-stretch: 1; }
+                Rectangle { width: remove-w; }
+            }
+            for r[i] in rows: HorizontalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    width: name-w;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 10px; height: 10px; border-radius: 2px; background: Theme.pc-color(r.pc); }
+                    }
+                    name := TextField {
+                        label: "이름";
+                        placeholder: "예: 송출컴";
+                        text: r.name;
+                        edited => { root.edited(i, self.text, address.text); }
+                        accepted => { root.accepted(); }
+                    }
+                }
+                address := TextField {
+                    label: "주소";
+                    width: address-w;
+                    placeholder: "예: 192.168.0.10";
+                    text: r.address;
+                    edited => { root.edited(i, name.text, self.text); }
+                    accepted => { root.accepted(); }
+                }
+                HotkeyBox {
+                    label: "바로 가기 키";
+                    width: key-w;
+                    value: r.hotkey;
+                    message: r.message;
+                    key(t, c, a, s) => { root.hotkey-key(i, t, c, a, s) }
+                    capturing(on) => { root.capturing(on); }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: r.status;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    color: r.status-kind == 1 ? Theme.ok : r.status-kind == 2 ? Theme.problem : Theme.muted;
+                }
+                SecondaryButton { text: "삭제"; min-width: remove-w; max-width: remove-w; clicked => { root.remove(i); } }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        SecondaryButton { text: "+ PC 추가"; enabled: can-add; clicked => { root.add(); } }
+        SecondaryButton { text: finding ? "찾는 중…" : "네트워크에서 찾기"; enabled: !finding; clicked => { root.find(); } }
+        if add-note != "": Text { text: add-note; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+    }
+
+    if found.length > 0: Rectangle {
+        border-radius: 7px;
+        background: Theme.row;
+        border-width: 1px;
+        border-color: Theme.row-border;
+        VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 4px;
+            Text { text: "네트워크에서 찾은 PC"; color: Theme.text; font-size: Theme.body; font-weight: 700; }
+            for f[i] in found: HorizontalLayout {
+                spacing: 8px;
+                height: 30px;
+                Text { text: f.name; width: name-w + 16px; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                Text { text: f.address; horizontal-stretch: 1; color: Theme.nav-text; vertical-alignment: center; }
+                if f.added: Text { text: "추가됨"; width: 72px; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-alignment: center; }
+                if !f.added: SecondaryButton { text: "추가"; enabled: can-add; clicked => { root.add-found(i); } }
+            }
+        }
+    }
+
+    if find-message != "": Text { text: find-message; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+}

@@ -3,10 +3,11 @@
 import "../fonts/Pretendard-Regular.otf";
 import "../fonts/Pretendard-Bold.otf";
 import { Theme } from "theme.slint";
-import { Toggle, SettingRow, Segmented, NavItem, ConnectionMap, PrimaryButton, SecondaryButton, TextField, HotkeyBox, Details } from "widgets.slint";
+import { Toggle, SettingRow, Segmented, NavItem, ConnectionMap, MapPc, PrimaryButton, SecondaryButton, TextField, HotkeyBox, Details } from "widgets.slint";
 import { LayoutCanvas, Tile } from "layout_canvas.slint";
+import { PcTable, PcRow, FoundPc } from "pc_table.slint";
 
-export { Theme, Tile }
+export { Theme, Tile, MapPc, PcRow, FoundPc }
 
 component PageTitle inherits Text {
     font-size: Theme.title;
@@ -41,7 +42,6 @@ export component SettingsWindow inherits Window {
     in-out property <int> page: 0;
     // Edited values.
     in-out property <int> role; // 0 game PC, 1 stream PC
-    in-out property <string> address;
     in-out property <string> port;
     in-out property <string> password;
     in-out property <bool> show-password;
@@ -84,6 +84,14 @@ export component SettingsWindow inherits Window {
     in property <int> max-x;
     in property <int> max-y;
     in property <string> empty-hint;
+    // The PC table (game PC) and the connection map.
+    in property <[PcRow]> pc-rows;
+    in property <[FoundPc]> found;
+    in property <string> find-message;
+    in property <bool> finding;
+    in property <bool> can-add: true;
+    in property <string> add-note;
+    in property <[MapPc]> map-pcs: [{ name: "송출컴", pc: 1, connected: false }];
 
     callback changed();
     callback numbers-finished();
@@ -92,12 +100,18 @@ export component SettingsWindow inherits Window {
     callback restart-admin();
     callback quit-app(); // "종료": ends Monitor Bridge, nothing saved
     callback open-update();
-    callback hotkey-key(int, string, bool, bool, bool) -> bool; // 0 lock, 1 quick
+    callback hotkey-key(int, string, bool, bool, bool) -> bool; // 0 lock, 1 quick, 2 + n the PC table's row n
     callback hotkey-clear(int);
     callback capturing(bool);
     callback canvas-press(float, float, float, float, float);
     callback canvas-drag(float, float);
     callback canvas-release();
+    callback pc-edited(int, string, string); // row, name, address
+    callback pc-add();
+    callback pc-remove(int);
+    callback pc-find();
+    callback pc-add-found(int);
+    callback find-done(); // Rust: the search thread's answer is ready
 
     property <string> receiver-only: "이 메뉴는 게임컴 설정 창에서 정해요.";
 
@@ -113,9 +127,7 @@ export component SettingsWindow inherits Window {
             ConnectionMap {
                 left-name: "게임컴";
                 left-color: Theme.host-pc;
-                right-name: role == 0 ? "송출컴" : "이 PC";
-                right-color: Theme.receiver-pc;
-                connected: root.connected;
+                pcs: role == 0 ? root.map-pcs : [{ name: "이 PC", pc: 1, connected: root.connected }];
             }
 
             HorizontalLayout {
@@ -163,17 +175,26 @@ export component SettingsWindow inherits Window {
                                         changed => { root.changed(); }
                                     }
                                 }
+                                if show-host: Text { text: "연결할 PC"; color: Theme.text; font-size: Theme.body; font-weight: 700; }
+                                if show-host: PcTable {
+                                    rows: root.pc-rows;
+                                    found: root.found;
+                                    find-message: root.find-message;
+                                    finding: root.finding;
+                                    can-add: root.can-add;
+                                    add-note: root.add-note;
+                                    edited(i, n, a) => { root.pc-edited(i, n, a); }
+                                    add => { root.pc-add(); }
+                                    remove(i) => { keys.focus(); root.pc-remove(i); }
+                                    find => { root.pc-find(); }
+                                    add-found(i) => { root.pc-add-found(i); }
+                                    hotkey-key(i, t, c, a, s) => { root.hotkey-key(2 + i, t, c, a, s) }
+                                    capturing(on) => { root.capturing(on); }
+                                    accepted => { root.save(); }
+                                }
+                                if show-host: Rectangle { height: 4px; }
                                 if show-host: SettingRow {
-                                    label: "송출컴 IP";
-                                    TextField {
-                                        label: "송출컴 IP";
-                                        width: 150px;
-                                        placeholder: "예: 192.168.0.10";
-                                        text <=> root.address;
-                                        edited => { root.changed(); }
-                                        accepted => { root.save(); }
-                                    }
-                                    Unit { text: "포트"; }
+                                    label: "포트";
                                     TextField {
                                         label: "포트";
                                         width: 70px;

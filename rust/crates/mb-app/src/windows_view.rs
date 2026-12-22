@@ -87,18 +87,21 @@ fn other(peer: &str) -> &'static str {
     }
 }
 
-/// Fills the transfer window from a snapshot (C# `UpdateView`).
-pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>) {
+/// Fills the transfer window from a snapshot (C# `UpdateView`). `me`: this PC's name with three PCs or more (then
+/// `peer_name` is the other PC's name); `None` with two.
+pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, me: Option<&str>) {
     let Some(p) = p else {
         ui.set_has_route(false);
         ui.set_name("전송 중인 파일이 없어요".into());
         ui.set_show_bar(false);
-        ui.set_status("상대 PC에서 파일을 복사한 뒤, 탐색기에서 우클릭해 가져오세요.".into());
+        let from = if me.is_some() { "다른 PC" } else { "상대 PC" };
+        ui.set_status(format!("{from}에서 파일을 복사한 뒤, 탐색기에서 우클릭해 가져오세요.").into());
         ui.set_status_kind(0);
         ui.set_can_cancel(false);
         return;
     };
-    let (from, to) = if p.sending { (other(&p.peer_name), p.peer_name.as_str()) } else { (p.peer_name.as_str(), other(&p.peer_name)) };
+    let here = me.unwrap_or_else(|| other(&p.peer_name));
+    let (from, to) = if p.sending { (here, p.peer_name.as_str()) } else { (p.peer_name.as_str(), here) };
     ui.set_has_route(true);
     ui.set_from_name(from.into());
     ui.set_from_host(from == "게임컴");
@@ -121,7 +124,7 @@ pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>) {
 }
 
 /// Opens the transfer window near the tray, or brings the open one forward (C# `TransferWindow.ShowOrFocus`).
-pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, cancel: impl Fn() -> bool + 'static) {
+pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, cancel: impl Fn() -> bool + 'static, me: Option<String>) {
     let open = TRANSFER.with(|t| t.borrow().as_ref().and_then(|(ui, _)| hwnd(ui.window())));
     if let Some(h) = open {
         mb_win::tray::bring_to_front(h);
@@ -133,12 +136,13 @@ pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, 
     };
     ui.global::<Theme>().set_dark(dark());
     let progress = std::rc::Rc::new(progress);
-    fill_transfer(&ui, progress().as_ref());
-    let (w, p) = (ui.as_weak(), progress.clone());
+    let me = std::rc::Rc::new(me);
+    fill_transfer(&ui, progress().as_ref(), me.as_deref());
+    let (w, p, m) = (ui.as_weak(), progress.clone(), me.clone());
     ui.on_cancel(move || {
         cancel();
         if let Some(ui) = w.upgrade() {
-            fill_transfer(&ui, p().as_ref());
+            fill_transfer(&ui, p().as_ref(), m.as_deref());
         }
     });
     ui.on_close_window(|| slint::Timer::single_shot(Duration::ZERO, close_transfer));
@@ -151,7 +155,7 @@ pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, 
     let w = ui.as_weak();
     timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
         if let Some(ui) = w.upgrade() {
-            fill_transfer(&ui, progress().as_ref());
+            fill_transfer(&ui, progress().as_ref(), me.as_deref());
         }
     });
     let (cx, cy) = mb_win::tray::cursor_pos();
@@ -243,7 +247,7 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
 
 /// `--preview-windows`: the transfer window and a paste question (answer ignored), as the tray opens them.
 pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
-    show_transfer(|| None, || false);
+    show_transfer(|| None, || false, None);
     let (tx, _rx) = mpsc::channel();
     open_paste("송출컴", offer, folder, tx);
 }
@@ -251,4 +255,28 @@ pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
 /// The expanding ring at this screen point (C# `RippleWindow.Play`). UI thread.
 pub fn ripple_at(x: i32, y: i32) {
     mb_win::ripple::play(x, y);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mb_core::files::progress::TransferState;
+
+    fn route(p: &TransferProgress, me: Option<&str>) -> (String, String, bool) {
+        crate::render::offscreen().unwrap();
+        let ui = TransferWindow::new().unwrap();
+        fill_transfer(&ui, Some(p), me);
+        (ui.get_from_name().into(), ui.get_to_name().into(), ui.get_from_host())
+    }
+
+    #[test]
+    fn transfer_route_names_this_pc_with_three_or_more() {
+        let p = |sending, peer: &str| TransferProgress { sending, peer_name: peer.into(), name: "a".into(), total: 1, done: 0, elapsed_ms: 0, state: TransferState::Running };
+        // Two PCs: as before.
+        assert_eq!(route(&p(true, "송출컴"), None), ("게임컴".into(), "송출컴".into(), true));
+        assert_eq!(route(&p(false, "게임컴"), None), ("게임컴".into(), "송출컴".into(), true));
+        // Three: the other PC's name and this PC's.
+        assert_eq!(route(&p(false, "편집 PC"), Some("채팅 PC")), ("편집 PC".into(), "채팅 PC".into(), false));
+        assert_eq!(route(&p(true, "편집 PC"), Some("게임컴")), ("게임컴".into(), "편집 PC".into(), true));
+    }
 }

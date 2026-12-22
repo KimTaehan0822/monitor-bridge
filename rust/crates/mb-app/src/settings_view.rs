@@ -1,18 +1,33 @@
 //! The settings window (C# `SettingsForm` in the new look). Nothing is applied before 저장; `show` returns the new
 //! settings and the tray saves them (ruling R10). Only the theme is previewed live, and only in this window.
 
-use crate::ui::{SettingsWindow, Theme, Tile};
-use mb_core::config::{AppConfig, Hotkey, PcConfig, Role};
+use crate::host::PcStatus;
+use crate::ui::{FoundPc, MapPc, PcRow, SettingsWindow, Theme, Tile};
+use mb_core::config::app_config::PORT_TOO_HIGH;
+use mb_core::config::{validate_pcs, AppConfig, Hotkey, PcConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
 use mb_core::layout::monitor_info::{MonitorInfo, PlacedMonitor, Placement};
 use mb_core::layout::virtual_layout::VirtualLayout;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use mb_core::peers::Peer;
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const MAX_FILE_LIMIT_MB: i32 = 100_000;
 pub const MAX_SPEED_MBPS: i32 = 1_000;
+const FULL: &str = "게임컴 말고 3대까지 연결할 수 있어요.";
+const NOT_FOUND: &str = "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.";
+const FIND_WAIT: Duration = Duration::from_millis(1500);
+
+/// Each PC of the game PC's table: address, how it is doing, pc_id once seen (`HostService::pc_statuses`).
+pub type PcStatuses = Vec<(String, PcStatus, Option<String>)>;
+/// (name, address) of each PC that answered "네트워크에서 찾기".
+pub type Found = Vec<(String, String)>;
+/// "네트워크에서 찾기" on a port.
+pub type Finder = Arc<dyn Fn(u16) -> Found + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeChoice {
@@ -55,6 +70,11 @@ pub struct SettingsLive {
     /// The game PC's layout including the stream PC's monitors (`HostService::layout`); `None` on the stream PC.
     pub layout: Option<VirtualLayout>,
     pub host_pc_id: String,
+    /// The game PC's PCs as it is doing with them now; empty on the stream PC.
+    pub pc_statuses: Box<dyn Fn() -> PcStatuses>,
+    /// Monitors of PCs that left this run, at their kept spot (`HostService::away_monitors`).
+    pub away: Vec<PlacedMonitor>,
+    pub find: Finder,
     /// The UAC helper service is installed (it lives outside AppConfig).
     pub uac_helper: bool,
     pub stream_deck_present: bool,
@@ -75,6 +95,9 @@ impl Default for SettingsLive {
             is_admin: true,
             layout: None,
             host_pc_id: String::new(),
+            pc_statuses: Box::new(Vec::new),
+            away: Vec::new(),
+            find: Arc::new(find_pcs),
             uac_helper: false,
             stream_deck_present: false,
             theme: ThemeChoice::Dark,
@@ -107,7 +130,8 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq)]
 struct Form {
     host: bool,
-    address: String,
+    /// The PC table (game PC), as typed.
+    pcs: Vec<PcConfig>,
     port: String,
     password: String,
     enhanced: bool,
@@ -241,6 +265,10 @@ struct Item {
     label: String,
     x: i32,
     y: i32,
+    /// Colour: 0 the game PC, 1..3 the receiving PCs in table order.
+    pc: i32,
+    /// Its PC left this run: drawn dashed at its last spot.
+    offline: bool,
 }
 
 impl Item {
@@ -252,30 +280,31 @@ impl Item {
 /// Layout editor state (C# `LayoutCanvas`): drag, snap, overlap.
 struct Canvas {
     items: Vec<Item>,
-    host_pc_id: String,
     /// (item, pointer at press, item position at press, scale)
     drag: Option<(usize, (f32, f32), (i32, i32), f32)>,
     bounds: (i32, i32, i32, i32),
 }
 
 impl Canvas {
-    fn new(layout: &VirtualLayout, host_pc_id: &str) -> Canvas {
-        let mut groups: Vec<(String, Vec<&PlacedMonitor>)> = Vec::new();
-        for m in &layout.monitors {
-            match groups.iter_mut().find(|(id, _)| *id == m.info.pc_id) {
-                Some((_, g)) => g.push(m),
-                None => groups.push((m.info.pc_id.clone(), vec![m])),
+    /// `who`: a receiving PC's name and colour by pc_id. `away`: monitors of PCs that left, drawn after the others.
+    fn new(layout: &VirtualLayout, host_pc_id: &str, who: &dyn Fn(&str) -> (String, i32), away: &[PlacedMonitor]) -> Canvas {
+        let mut groups: Vec<(String, bool, Vec<&PlacedMonitor>)> = Vec::new();
+        let live = layout.monitors.iter().map(|m| (m, false));
+        for (m, offline) in live.chain(away.iter().map(|m| (m, true))) {
+            match groups.iter_mut().find(|(id, _, _)| *id == m.info.pc_id) {
+                Some((_, _, g)) => g.push(m),
+                None => groups.push((m.info.pc_id.clone(), offline, vec![m])),
             }
         }
         let mut items = Vec::new();
-        for (id, mut g) in groups {
+        for (id, offline, mut g) in groups {
             g.sort_by_key(|m| (m.info.os_x, m.info.os_y));
-            let name = if id == host_pc_id { "게임컴" } else { "송출컴" };
+            let (name, pc) = if id == host_pc_id { ("게임컴".to_string(), 0) } else { who(&id) };
             for (n, m) in g.into_iter().enumerate() {
-                items.push(Item { info: m.info.clone(), label: format!("{name} {}", n + 1), x: m.x, y: m.y });
+                items.push(Item { info: m.info.clone(), label: format!("{name} {}", n + 1), x: m.x, y: m.y, pc, offline });
             }
         }
-        let mut c = Canvas { items, host_pc_id: host_pc_id.to_string(), drag: None, bounds: (0, 0, 1, 1) };
+        let mut c = Canvas { items, drag: None, bounds: (0, 0, 1, 1) };
         // shortcut: fitted once at open; C# also refits on resize. Refit there if monitors get dragged off view.
         c.bounds = c.fit();
         c
@@ -347,8 +376,9 @@ impl Canvas {
                     w: it.info.width,
                     h: it.info.height,
                     label: it.label.clone().into(),
-                    size: format!("{}×{}", it.info.width, it.info.height).into(),
-                    host: it.info.pc_id == self.host_pc_id,
+                    size: if it.offline { "연결 안 됨".into() } else { format!("{}×{}", it.info.width, it.info.height).into() },
+                    pc: it.pc,
+                    offline: it.offline,
                     bad: self.overlaps(i),
                 }
             })
@@ -363,13 +393,29 @@ struct Settings {
     form: Form,
     canvas: Option<Canvas>,
     original_placements: Vec<Placement>,
+    /// What "네트워크에서 찾기" found: (name, address); `None` before a search.
+    found: Option<Found>,
+    finding: bool,
+    /// A PC row's hotkey box message while it waits for a usable key.
+    pc_msg: Option<(usize, String)>,
+}
+
+/// Host part (lower case) and port of an address, as the game PC dials it.
+fn endpoint(address: &str, port: u16) -> (String, u16) {
+    let (host, port) = Peer { name: String::new(), address: address.into(), hotkey: String::new() }.endpoint(port);
+    (host.to_lowercase(), port)
+}
+
+/// The table row a status belongs to, by endpoint.
+fn row_of(pcs: &[PcConfig], address: &str, port: u16) -> Option<usize> {
+    pcs.iter().position(|p| endpoint(&p.address, port) == endpoint(address, port))
 }
 
 impl Settings {
     fn new(cfg: &AppConfig, live: &SettingsLive) -> Settings {
         let form = Form {
             host: cfg.role == Role::Host,
-            address: cfg.pcs.first().map(|p| p.address.clone()).unwrap_or_default(),
+            pcs: cfg.pcs.clone(),
             port: cfg.port.clamp(1, 65535).to_string(),
             password: cfg.password.clone(),
             enhanced: cfg.enhanced_security,
@@ -384,9 +430,127 @@ impl Settings {
             uac_helper: live.uac_helper,
             theme: live.theme,
         };
-        let canvas = live.layout.as_ref().map(|l| Canvas::new(l, &live.host_pc_id));
+        // Monitors are named and coloured after the table row of their PC (its pc_id as the game PC saw it).
+        let port = cfg.port.clamp(1, 65535) as u16;
+        let known: Vec<(String, usize)> =
+            (live.pc_statuses)().into_iter().filter_map(|(a, _, id)| Some((id?, row_of(&cfg.pcs, &a, port)?))).collect();
+        let who = |id: &str| match known.iter().find(|k| k.0 == id) {
+            Some((_, i)) => (cfg.pcs[*i].name.clone(), *i as i32 + 1),
+            None => ("송출컴".to_string(), 1),
+        };
+        let canvas = live.layout.as_ref().map(|l| Canvas::new(l, &live.host_pc_id, &who, &live.away));
         let original_placements = canvas.as_ref().map(|c| c.placements()).unwrap_or_default();
-        Settings { source: cfg.clone(), original: form.clone(), form, canvas, original_placements }
+        Settings { source: cfg.clone(), original: form.clone(), form, canvas, original_placements, found: None, finding: false, pc_msg: None }
+    }
+
+    fn set_key(&mut self, which: i32, key: String) {
+        match which {
+            0 => self.form.lock_key = key,
+            1 => self.form.quick_key = key,
+            n => {
+                if let Some(p) = self.form.pcs.get_mut((n - 2) as usize) {
+                    p.hotkey = key;
+                }
+            }
+        }
+    }
+
+    /// "+ PC 추가": false when the table is full.
+    fn add_row(&mut self) -> bool {
+        if self.form.pcs.len() >= AppConfig::MAX_PCS {
+            return false;
+        }
+        self.form.pcs.push(PcConfig::default());
+        true
+    }
+
+    fn remove_row(&mut self, i: usize) {
+        if i < self.form.pcs.len() {
+            self.form.pcs.remove(i);
+            self.pc_msg = None;
+        }
+    }
+
+    fn set_row(&mut self, i: usize, name: String, address: String) {
+        if let Some(p) = self.form.pcs.get_mut(i) {
+            p.name = name;
+            p.address = address;
+        }
+    }
+
+    fn add_note(&self) -> &'static str {
+        if self.form.pcs.len() >= AppConfig::MAX_PCS { FULL } else { "" }
+    }
+
+    /// (name, address, already in the table) for each found PC.
+    fn found_rows(&self) -> Vec<(String, String, bool)> {
+        let port = self.port() as u16;
+        let found = self.found.iter().flatten();
+        found.map(|(n, a)| (n.clone(), a.clone(), row_of(&self.form.pcs, a, port).is_some())).collect()
+    }
+
+    /// Adds a found PC with its computer name; false when it is already there or the table is full.
+    fn add_found(&mut self, i: usize) -> bool {
+        let Some((name, address, false)) = self.found_rows().get(i).cloned() else { return false };
+        if !self.add_row() {
+            return false;
+        }
+        let last = self.form.pcs.len() - 1;
+        self.set_row(last, name, address);
+        true
+    }
+
+    fn find_message(&self) -> &'static str {
+        match &self.found {
+            _ if self.finding => "",
+            Some(f) if f.is_empty() => NOT_FOUND,
+            _ => "",
+        }
+    }
+
+    /// How a row's PC is doing, matched by endpoint on the saved port (what the game PC dials).
+    fn status_of(&self, address: &str, statuses: &PcStatuses) -> Option<PcStatus> {
+        let port = self.source.port.clamp(1, 65535) as u16;
+        statuses.iter().find(|(a, _, _)| endpoint(a, port) == endpoint(address, port)).map(|s| s.1)
+    }
+
+    fn rows(&self, statuses: &PcStatuses) -> Vec<PcRow> {
+        let rows = self.form.pcs.iter().enumerate();
+        rows.map(|(i, p)| {
+            let (status, kind) = match self.status_of(&p.address, statuses) {
+                Some(PcStatus::Connected) => ("연결됨", 1),
+                Some(PcStatus::WrongPassword) => ("비밀번호가 달라요", 2),
+                Some(PcStatus::ModeMismatch) => ("보안 모드가 달라요", 2),
+                Some(PcStatus::NoAnswer) => ("응답 없음", 0),
+                Some(PcStatus::DuplicateName) => ("이름이 같은 PC가 있어요", 2),
+                None => ("-", 0), // not saved yet
+            };
+            let message = self.pc_msg.as_ref().filter(|(r, _)| *r == i).map(|(_, m)| m.as_str()).unwrap_or("");
+            PcRow {
+                name: p.name.as_str().into(),
+                address: p.address.as_str().into(),
+                hotkey: pretty(&p.hotkey).into(),
+                message: message.into(),
+                status: status.into(),
+                status_kind: kind,
+                pc: i as i32 + 1,
+            }
+        })
+        .collect()
+    }
+
+    /// The connection map's receiving PCs (game PC): the table's rows.
+    fn map_pcs(&self, statuses: &PcStatuses) -> Vec<MapPc> {
+        if self.form.pcs.is_empty() {
+            return vec![MapPc { name: "송출컴".into(), pc: 1, connected: false }];
+        }
+        let rows = self.form.pcs.iter().enumerate();
+        rows.map(|(i, p)| MapPc {
+            name: if p.name.trim().is_empty() { format!("PC {}", i + 1).into() } else { p.name.as_str().into() },
+            pc: i as i32 + 1,
+            connected: self.status_of(&p.address, statuses) == Some(PcStatus::Connected),
+        })
+        .collect()
     }
 
     fn port(&self) -> i32 {
@@ -426,8 +590,16 @@ impl Settings {
                 AppConfig::ENHANCED_MIN_PASSWORD
             ));
         }
-        if f.host && f.address.trim().is_empty() {
-            return Some("송출컴 IP를 입력해 주세요. 송출컴 설정 창 맨 아래에 나와 있어요.".into());
+        if self.port() > AppConfig::MAX_PORT as i32 {
+            return Some(PORT_TOO_HIGH.into());
+        }
+        if f.host && f.pcs.is_empty() {
+            return Some("연결할 PC를 추가해 주세요. 수신 PC 설정 창의 '연결'에 IP가 나와 있어요.".into());
+        }
+        if f.host {
+            if let Err(e) = validate_pcs(&f.pcs, self.port() as u16) {
+                return Some(e);
+            }
         }
         // Both empty is fine: "not used" twice is not a clash.
         if f.host && !f.lock_key.is_empty() && f.lock_key == f.quick_key {
@@ -471,15 +643,8 @@ impl Settings {
         let f = &self.form;
         let mut c = self.source.clone(); // keeps keys this build does not know
         c.role = if f.host { Role::Host } else { Role::Receiver };
-        // One field until the PC table: it edits the first PC; an untouched field changes nothing.
-        if f.address != self.original.address {
-            let address = f.address.trim().to_string();
-            match c.pcs.first_mut() {
-                _ if address.is_empty() => c.pcs.clear(),
-                Some(pc) => pc.address = address,
-                None => c.pcs.push(PcConfig { name: "송출컴".into(), address, hotkey: String::new() }),
-            }
-        }
+        let trim = |p: &PcConfig| PcConfig { name: p.name.trim().into(), address: p.address.trim().into(), hotkey: p.hotkey.clone() };
+        c.pcs = f.pcs.iter().map(trim).collect();
         c.receiver_address = c.pcs.first().map(|p| p.address.clone()).unwrap_or_default();
         c.port = self.port();
         c.password = f.password.clone();
@@ -493,7 +658,11 @@ impl Settings {
         c.stream_deck_plugin = f.stream_deck;
         c.start_locked = f.start_locked;
         if let Some(canvas) = &self.canvas {
-            c.placements = canvas.placements();
+            // Spots of monitors not on the canvas (a PC away since before this run) stay for when they come back.
+            let mut p = canvas.placements();
+            let kept: Vec<Placement> = c.placements.iter().filter(|o| !p.iter().any(|n| n.key == o.key)).cloned().collect();
+            p.extend(kept);
+            c.placements = p;
         }
         Some(Saved { config: c, uac_helper: f.uac_helper, theme: f.theme })
     }
@@ -543,7 +712,6 @@ fn finish(ui: &SettingsWindow, o: &Rc<RefCell<Option<Outcome>>>, done: &Done) {
 /// Reads the edited values back from the window.
 fn read_form(ui: &SettingsWindow, f: &mut Form) {
     f.host = ui.get_role() == 0;
-    f.address = ui.get_address().into();
     f.port = ui.get_port().into();
     f.password = ui.get_password().into();
     f.enhanced = ui.get_enhanced();
@@ -559,7 +727,6 @@ fn read_form(ui: &SettingsWindow, f: &mut Form) {
 
 fn write_form(ui: &SettingsWindow, f: &Form) {
     ui.set_role(if f.host { 0 } else { 1 });
-    ui.set_address(f.address.as_str().into());
     ui.set_port(f.port.as_str().into());
     ui.set_password(f.password.as_str().into());
     ui.set_enhanced(f.enhanced);
@@ -602,8 +769,27 @@ fn refresh(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     if let Some(c) = &st.canvas {
         ui.set_tiles(ModelRc::new(VecModel::from(c.tiles())));
     }
+    ui.set_can_add(st.form.pcs.len() < AppConfig::MAX_PCS);
+    ui.set_add_note(st.add_note().into());
+    ui.set_finding(st.finding);
+    ui.set_find_message(if st.finding { "" } else { st.find_message() }.into());
+    let found: Vec<FoundPc> = st.found_rows().into_iter().map(|(n, a, added)| FoundPc { name: n.into(), address: a.into(), added }).collect();
+    ui.set_found(ModelRc::new(VecModel::from(found)));
     apply_theme(ui, st.form.theme.is_dark());
     refresh_live(ui, st, live);
+}
+
+/// Puts the table's rows into the window, changing only rows that differ, so a box being typed in keeps its focus.
+fn sync_rows(ui: &SettingsWindow, rows: Vec<PcRow>) {
+    let model = ui.get_pc_rows();
+    if model.row_count() != rows.len() {
+        return ui.set_pc_rows(ModelRc::new(VecModel::from(rows)));
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(&r) {
+            model.set_row_data(i, r);
+        }
+    }
 }
 
 /// Values that change while the window is open (C# `UpdateLive`, once a second).
@@ -616,6 +802,9 @@ fn refresh_live(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     ui.set_transfer_done(p.as_ref().map_or(0.0, |p| if p.total <= 0 { 0.0 } else { (p.done as f64 / p.total as f64) as f32 }));
     ui.set_transfer_text(p.map_or("전송 중인 파일이 없어요".to_string(), |p| p.describe()).into());
     ui.set_connected((live.connected)());
+    let statuses = (live.pc_statuses)();
+    sync_rows(ui, st.rows(&statuses));
+    ui.set_map_pcs(ModelRc::new(VecModel::from(st.map_pcs(&statuses))));
 }
 
 impl View {
@@ -640,7 +829,11 @@ impl View {
                 ui.set_max_x(x);
                 ui.set_max_y(y);
             }
-            ui.set_empty_hint(if (live.connected)() { "" } else { "송출컴과 연결되면 송출컴 모니터도 여기에 나타나요." }.into());
+            ui.set_empty_hint(match () {
+                _ if (live.connected)() => "",
+                _ if cfg.pcs.len() >= 2 => "PC와 연결되면 그 PC의 모니터도 여기에 나타나요.",
+                _ => "송출컴과 연결되면 송출컴 모니터도 여기에 나타나요.",
+            }.into());
             refresh(&ui, &st, &live);
         }
 
@@ -666,36 +859,106 @@ impl View {
         let (s, l) = (state.clone(), live.clone());
         ui.on_hotkey_key(move |which, text, ctrl, alt, shift| {
             let ui = w.unwrap();
-            let set_msg = |m: &str| if which == 0 { ui.set_lock_message(m.into()) } else { ui.set_quick_message(m.into()) };
-            let done = match capture(&text, ctrl, alt, shift) {
+            let set_msg = |m: &str| match which {
+                0 => ui.set_lock_message(m.into()),
+                1 => ui.set_quick_message(m.into()),
+                n => {
+                    s.borrow_mut().pc_msg = (!m.is_empty()).then(|| ((n - 2) as usize, m.to_string()));
+                    sync_rows(&ui, s.borrow().rows(&(l.pc_statuses)()));
+                }
+            };
+            let key = match capture(&text, ctrl, alt, shift) {
                 Capture::Wait => return false,
                 Capture::Unusable(m) => {
                     set_msg(&m);
                     return false;
                 }
-                Capture::Cancel => true,
-                Capture::Clear => set_key(&s, which, String::new()),
-                Capture::Set(k) => set_key(&s, which, k),
+                Capture::Cancel => None,
+                Capture::Clear => Some(String::new()),
+                Capture::Set(k) => Some(k),
             };
+            if let Some(k) = key {
+                s.borrow_mut().set_key(which, k);
+            }
             set_msg("");
             refresh(&ui, &s.borrow(), &l);
-            done
+            true
         });
         let w = ui.as_weak();
         let (s, l) = (state.clone(), live.clone());
         ui.on_hotkey_clear(move |which| {
-            set_key(&s, which, String::new());
+            s.borrow_mut().set_key(which, String::new());
             refresh(&w.unwrap(), &s.borrow(), &l);
         });
-        let (w, l) = (ui.as_weak(), live.clone());
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
         ui.on_capturing(move |on| {
             if !on {
                 // Leaving the box shows the chosen key again (C# OnLeave).
                 let ui = w.unwrap();
                 ui.set_lock_message("".into());
                 ui.set_quick_message("".into());
+                if s.borrow_mut().pc_msg.take().is_some() {
+                    sync_rows(&ui, s.borrow().rows(&(l.pc_statuses)()));
+                }
             }
             (l.capturing)(on)
+        });
+
+        // The PC table.
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_pc_edited(move |i, name, address| {
+            s.borrow_mut().set_row(i as usize, name.into(), address.into());
+            refresh(&w.unwrap(), &s.borrow(), &l);
+        });
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_pc_add(move || {
+            s.borrow_mut().add_row();
+            refresh(&w.unwrap(), &s.borrow(), &l);
+        });
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_pc_remove(move |i| {
+            s.borrow_mut().remove_row(i as usize);
+            refresh(&w.unwrap(), &s.borrow(), &l);
+        });
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_pc_add_found(move |i| {
+            s.borrow_mut().add_found(i as usize);
+            refresh(&w.unwrap(), &s.borrow(), &l);
+        });
+        // The search runs off the UI thread; `find-done` brings its answer back.
+        let answer: Arc<Mutex<Option<Found>>> = Arc::default();
+        let w = ui.as_weak();
+        let (s, l, a) = (state.clone(), live.clone(), answer.clone());
+        ui.on_pc_find(move || {
+            let port = {
+                let mut st = s.borrow_mut();
+                if st.finding {
+                    return;
+                }
+                st.finding = true;
+                st.found = None;
+                refresh(&w.unwrap(), &st, &l);
+                st.port() as u16
+            };
+            let (find, a, w) = (l.find.clone(), a.clone(), w.clone());
+            std::thread::spawn(move || {
+                *a.lock().unwrap_or_else(|e| e.into_inner()) = Some(find(port));
+                let _ = w.upgrade_in_event_loop(|ui| ui.invoke_find_done());
+            });
+        });
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_find_done(move || {
+            let Some(found) = answer.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+            let mut st = s.borrow_mut();
+            st.finding = false;
+            st.found = Some(found);
+            refresh(&w.unwrap(), &st, &l);
         });
 
         let w = ui.as_weak();
@@ -767,6 +1030,12 @@ impl View {
         self.outcome.borrow_mut().take().unwrap_or(Outcome::Cancelled)
     }
 
+    /// For the pictures: as if "네트워크에서 찾기" had found these (name, address).
+    pub(crate) fn picture_found(&self, found: Vec<(String, String)>) {
+        self.state.borrow_mut().found = Some(found);
+        refresh(&self.ui, &self.state.borrow(), &self.live);
+    }
+
     /// Shows the update link when GitHub has a newer release (checked off the UI thread).
     fn check_update(&self) {
         let w = self.ui.as_weak();
@@ -787,14 +1056,63 @@ impl View {
     }
 }
 
-fn set_key(s: &Rc<RefCell<Settings>>, which: i32, key: String) -> bool {
-    let mut st = s.borrow_mut();
-    if which == 0 {
-        st.form.lock_key = key;
-    } else {
-        st.form.quick_key = key;
+/// This PC's IPv4 addresses (as "이 PC의 IP" finds them).
+pub(crate) fn local_ipv4() -> Vec<Ipv4Addr> {
+    let name = mb_win::monitors::computer_name();
+    let all = (name.as_str(), 0).to_socket_addrs().map(|a| a.collect::<Vec<_>>()).unwrap_or_default();
+    all.into_iter().filter_map(|a| match a.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }).collect()
+}
+
+/// "네트워크에서 찾기": one request from each of this PC's addresses to 255.255.255.255 and that network's
+/// broadcast address, then the answers for 1.5 s. Windows sends a limited broadcast out of the bound address's card.
+pub(crate) fn find_pcs(port: u16) -> Vec<(String, String)> {
+    let all = SocketAddr::from((Ipv4Addr::BROADCAST, port));
+    let mut socks = Vec::new();
+    for ip in local_ipv4() {
+        // shortcut: the network's broadcast assumes a /24 (home LANs); read the prefix from the card if a bigger LAN misses PCs.
+        let o = ip.octets();
+        let net = SocketAddr::from((Ipv4Addr::new(o[0], o[1], o[2], 255), port));
+        if let Ok(s) = UdpSocket::bind((ip, 0)) {
+            socks.push((s, vec![all, net]));
+        }
     }
-    true
+    if let Ok(s) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        socks.push((s, vec![all]));
+    }
+    ask(socks, FIND_WAIT)
+}
+
+/// Sends the request once from each socket to its targets and collects the answers until `wait` is over.
+/// (name, address) in the order they came, one per address.
+fn ask(socks: Vec<(UdpSocket, Vec<SocketAddr>)>, wait: Duration) -> Vec<(String, String)> {
+    let end = Instant::now() + wait;
+    for (s, to) in &socks {
+        let _ = s.set_broadcast(true);
+        let _ = s.set_nonblocking(true);
+        for t in to {
+            if let Err(e) = s.send_to(mb_core::discovery::REQUEST, t) {
+                mb_core::log::info(&format!("find: {t}: {e}"));
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut buf = [0u8; 2048];
+    while Instant::now() < end {
+        for (s, _) in &socks {
+            while let Ok((n, from)) = s.recv_from(&mut buf) {
+                let Some(f) = mb_core::discovery::parse_reply(&buf[..n]) else { continue };
+                let address = from.ip().to_string();
+                if !out.iter().any(|(_, a)| *a == address) {
+                    out.push((f.name, address));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    out
 }
 
 /// Live values once a second and the Windows theme when following it; the title bar once the window exists.
@@ -903,20 +1221,102 @@ mod tests {
     }
 
     #[test]
-    fn address_field_edits_the_pc_list() {
-        let saved = |cfg: &AppConfig, address: &str| {
-            let mut s = Settings::new(cfg, &SettingsLive::default());
-            s.form.address = address.into();
-            let c = s.save().expect("valid").config;
-            assert_eq!(c.receiver_address, c.pcs.first().map_or("", |p| p.address.as_str()));
-            c.pcs
-        };
-        assert_eq!(saved(&with(|c| c.pcs.clear()), " 10.0.0.2 "), [pc("송출컴", "10.0.0.2")]);
+    fn pc_table_round_trips_to_pcs() {
         let two = with(|c| c.pcs = vec![PcConfig { hotkey: "F9".into(), ..pc("거실", "a") }, pc("노트북", "b")]);
-        assert_eq!(saved(&two, "a"), two.pcs); // untouched field: nothing is lost
-        assert_eq!(saved(&two, "c")[0], PcConfig { hotkey: "F9".into(), ..pc("거실", "c") });
-        assert_eq!(saved(&two, "c")[1], two.pcs[1]);
-        assert!(saved(&with(|c| c.role = Role::Receiver), "").is_empty());
+        let mut s = Settings::new(&two, &host_live());
+        assert_eq!(s.form.pcs, two.pcs);
+        assert_eq!(s.save().unwrap().config.pcs, two.pcs); // untouched table: nothing is lost
+        s.set_row(1, "편집컴".into(), " 10.0.0.7 ".into());
+        assert!(s.add_row());
+        s.set_row(2, " 채팅컴 ".into(), "c".into());
+        s.set_key(2 + 2, "Ctrl+Alt+D3".into());
+        s.remove_row(0);
+        assert!(s.dirty());
+        let c = s.save().expect("valid").config;
+        assert_eq!(c.pcs, [pc("편집컴", "10.0.0.7"), PcConfig { hotkey: "Ctrl+Alt+D3".into(), ..pc("채팅컴", "c") }]);
+        assert_eq!(c.receiver_address, "10.0.0.7");
+        s.remove_row(0);
+        s.remove_row(0);
+        assert_eq!(s.problem().as_deref(), Some("연결할 PC를 추가해 주세요. 수신 PC 설정 창의 '연결'에 IP가 나와 있어요."));
+        assert!(s.add_row());
+        assert_eq!(s.problem().as_deref(), Some("주소를 넣어 주세요.")); // validate_pcs on save
+        s.set_row(0, "".into(), "pc3".into());
+        assert_eq!(s.problem().as_deref(), Some("PC 이름을 넣어 주세요."));
+    }
+
+    #[test]
+    fn fourth_pc_cannot_be_added() {
+        let mut s = Settings::new(&with(|c| c.pcs = vec![pc("a", "1.1.1.1"), pc("b", "1.1.1.2")]), &host_live());
+        assert_eq!(s.add_note(), "");
+        assert!(s.add_row());
+        assert_eq!(s.add_note(), "게임컴 말고 3대까지 연결할 수 있어요.");
+        assert!(!s.add_row());
+        s.found = Some(vec![("D".into(), "1.1.1.9".into())]);
+        assert!(!s.add_found(0));
+        assert_eq!(s.form.pcs.len(), 3);
+    }
+
+    #[test]
+    fn found_pc_is_added_once() {
+        let mut s = Settings::new(&cfg(), &host_live()); // 송출컴 192.168.0.10
+        assert_eq!(s.find_message(), "");
+        s.found = Some(vec![]);
+        assert_eq!(s.find_message(), "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.");
+        s.found = Some(vec![("STREAM-PC".into(), "192.168.0.10".into()), ("EDIT-PC".into(), "10.0.0.21".into())]);
+        assert_eq!(s.find_message(), "");
+        assert_eq!(s.found_rows(), [("STREAM-PC".to_string(), "192.168.0.10".to_string(), true), ("EDIT-PC".into(), "10.0.0.21".into(), false)]);
+        assert!(!s.add_found(0)); // already in the table
+        assert!(s.add_found(1));
+        assert!(!s.add_found(1));
+        assert_eq!(s.form.pcs, [pc("송출컴", "192.168.0.10"), pc("EDIT-PC", "10.0.0.21")]);
+        assert!(s.found_rows()[1].2);
+        // "pc:24850" is the same PC as "pc" on the default port.
+        s.set_row(1, "EDIT-PC".into(), "10.0.0.21:24850".into());
+        assert!(s.found_rows()[1].2);
+    }
+
+    #[test]
+    fn port_above_65534_is_refused() {
+        let mut s = Settings::new(&cfg(), &host_live());
+        s.form.port = "65535".into();
+        assert_eq!(s.problem().as_deref(), Some(mb_core::config::app_config::PORT_TOO_HIGH));
+        s.form.host = false;
+        assert_eq!(s.problem().as_deref(), Some(mb_core::config::app_config::PORT_TOO_HIGH)); // the receiver's file port too
+        s.form.port = "65534".into();
+        assert_eq!(s.problem(), None);
+    }
+
+    #[test]
+    fn find_asks_once_and_lists_answers() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = rx.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            while let Ok((n, from)) = rx.recv_from(&mut b) {
+                if mb_core::discovery::is_request(&b[..n]) {
+                    let _ = rx.send_to(b"garbage", from);
+                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "1.0.0"), from);
+                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "1.0.0"), from); // two NICs: once
+                }
+            }
+        });
+        let me = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(ask(vec![(me, vec![at])], Duration::from_millis(400)), [("RX-PC".to_string(), "127.0.0.1".to_string())]);
+        assert!(t.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[test]
+    fn pc_table_edits_through_the_window() {
+        let v = view(&cfg(), host_live());
+        assert_eq!(v.ui.get_pc_rows().row_count(), 1);
+        v.ui.invoke_pc_add();
+        assert_eq!(v.ui.get_pc_rows().row_count(), 2);
+        v.ui.invoke_pc_edited(1, "편집컴".into(), "10.0.0.7".into());
+        assert_eq!(v.ui.get_pc_rows().row_data(1).unwrap().name.as_str(), "편집컴");
+        v.ui.invoke_pc_remove(0);
+        v.ui.invoke_save();
+        assert_eq!(saved(&v).config.pcs, [pc("편집컴", "10.0.0.7")]);
     }
 
     fn cfg() -> AppConfig {
@@ -941,7 +1341,7 @@ mod tests {
         let mut s = Settings::new(&cfg(), &host_live());
         assert!(!s.dirty());
         let f = &mut s.form;
-        f.address = " 10.0.0.2 ".into();
+        f.pcs[0].address = " 10.0.0.2 ".into();
         f.port = "5000".into();
         f.password = "longpassword".into();
         f.enhanced = true;
@@ -1039,7 +1439,6 @@ mod tests {
         let v = view(&cfg(), host_live());
         let mut f = v.state.borrow().form.clone();
         f.host = false;
-        f.address = "a".into();
         f.port = "7".into();
         f.password = "p".into();
         f.enhanced = true;
@@ -1107,9 +1506,6 @@ mod tests {
         );
         assert!(s.save().is_none());
         s.form.password = "12345678".into();
-        s.form.address = " ".into();
-        assert_eq!(s.problem().as_deref(), Some("송출컴 IP를 입력해 주세요. 송출컴 설정 창 맨 아래에 나와 있어요."));
-        s.form.address = "1.2.3.4".into();
         s.form.lock_key = "Scroll".into();
         s.form.quick_key = "Scroll".into();
         assert_eq!(s.problem().as_deref(), Some("가두기 키와 빠른 전환 키를 다르게 정해 주세요."));
@@ -1148,7 +1544,7 @@ mod tests {
 
     #[test]
     fn canvas_labels_snap_and_overlap_like_csharp() {
-        let mut c = Canvas::new(&layout(), "game");
+        let mut c = Canvas::new(&layout(), "game", &|_| ("송출컴".into(), 1), &[]);
         let labels: Vec<_> = c.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["송출컴 1", "송출컴 2", "게임컴 1"]); // grouped per PC in first-seen order, like C# GroupBy
         assert!(!c.has_overlap());
@@ -1161,6 +1557,35 @@ mod tests {
         assert!(c.has_overlap() && c.tiles().last().unwrap().bad); // dragged one drawn last, marked
         assert!(c.release());
         assert!(!c.release());
+    }
+
+    #[test]
+    fn layout_names_and_colours_each_pc_and_keeps_away_ones() {
+        let three = with(|c| c.pcs = vec![pc("거실", "192.168.0.10"), pc("편집컴", "10.0.0.7"), pc("채팅컴", "10.0.0.8:24850")]);
+        let away = PlacedMonitor { info: mon("chat", "D1", 1280, 720, 0), x: 1920, y: 1440 };
+        let live = SettingsLive {
+            pc_statuses: Box::new(|| vec![("192.168.0.10".into(), PcStatus::Connected, Some("stream".into())), ("10.0.0.8".into(), PcStatus::NoAnswer, Some("chat".into()))]),
+            away: vec![away],
+            ..host_live()
+        };
+        let mut s = Settings::new(&three, &live);
+        let c = s.canvas.as_ref().unwrap();
+        let t: Vec<_> = c.tiles().into_iter().map(|t| (t.label.to_string(), t.pc, t.offline, t.size.to_string())).collect();
+        assert_eq!(t[0], ("거실 1".into(), 1, false, "1920×1080".into()));
+        assert_eq!(t[2], ("게임컴 1".into(), 0, false, "2560×1440".into()));
+        assert_eq!(t[3], ("채팅컴 1".into(), 3, true, "연결 안 됨".into())); // dashed at its last spot
+        assert!(!c.has_overlap());
+        // Saving keeps the away monitor's spot and any spot not on the canvas.
+        s.source.placements.push(Placement { key: "old/D1".into(), x: 9, y: 9 });
+        let saved = s.save().unwrap().config.placements;
+        assert!(saved.contains(&Placement { key: "chat/D1".into(), x: 1920, y: 1440 }));
+        assert!(saved.contains(&Placement { key: "old/D1".into(), x: 9, y: 9 }));
+        // The PC rows and the connection map follow the statuses.
+        let rows = s.rows(&(live.pc_statuses)());
+        let st: Vec<_> = rows.iter().map(|r| (r.status.to_string(), r.status_kind, r.pc)).collect();
+        assert_eq!(st, [("연결됨".into(), 1, 1), ("-".into(), 0, 2), ("응답 없음".into(), 0, 3)]);
+        let map: Vec<_> = s.map_pcs(&(live.pc_statuses)()).into_iter().map(|m| (m.name.to_string(), m.connected)).collect();
+        assert_eq!(map, [("거실".into(), true), ("편집컴".into(), false), ("채팅컴".into(), false)]);
     }
 
     #[test]

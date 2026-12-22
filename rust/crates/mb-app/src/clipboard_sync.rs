@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 const NOTHING_OFFERED: &str = "상대 PC에서 복사한 파일이 없어요. 상대 PC에서 파일을 먼저 복사(Ctrl+C)해 주세요.";
+/// NOTHING_OFFERED with three PCs or more: no one PC is meant.
+const NOTHING_OFFERED_MANY: &str = "다른 PC에서 복사한 파일이 없어요. 가져올 PC에서 파일을 먼저 복사(Ctrl+C)해 주세요.";
 pub const UNREACHABLE: &str = "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.";
 
 /// The clipboard as `ClipboardSync` uses it; tests use a fake so the real clipboard is never touched.
@@ -529,21 +531,42 @@ impl ClipboardSync {
             // Quick access, libraries and similar views pass a virtual location, not a folder.
             return (self.notify)("이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.");
         }
-        let Some((from, offer)) = self.inner.files.pending() else { return (self.notify)(NOTHING_OFFERED) };
+        let nothing = if self.many() { NOTHING_OFFERED_MANY } else { NOTHING_OFFERED };
+        let Some((from, offer)) = self.inner.files.pending() else { return (self.notify)(nothing) };
         let peer = self.inner.files.peer_label(&from);
+        let name = self.pc_name(&from);
         if !confirm(&peer, &offer) {
             return;
         }
         let notice = match self.inner.files.request(folder, offer.id) {
             RequestResult::Started => return,
             RequestResult::Queued => WAITING_NOTICE.to_string(),
-            RequestResult::Changed => "그 사이에 상대 PC에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요.".to_string(),
+            RequestResult::Changed => format!("그 사이에 {}에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요.", name.as_deref().unwrap_or("상대 PC")),
             RequestResult::NotConnected => format!("{peer}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
-            RequestResult::Busy => "이미 파일을 주고받는 중이에요. 끝나거나 취소한 뒤에 다시 가져와 주세요.".to_string(),
+            RequestResult::Busy => match &name {
+                Some(n) => format!("{n}의 파일은 이미 주고받는 중이거나 기다리고 있어요. 끝나거나 취소한 뒤에 다시 가져와 주세요."),
+                None => "이미 파일을 주고받는 중이에요. 끝나거나 취소한 뒤에 다시 가져와 주세요.".to_string(),
+            },
             RequestResult::TooBig => "파일이 복사 한도보다 커서 가져올 수 없어요. 두 PC 설정의 파일 복사 한도를 확인해 주세요.".to_string(),
-            RequestResult::NothingOffered => NOTHING_OFFERED.to_string(),
+            RequestResult::NothingOffered => nothing.to_string(),
         };
         (self.notify)(&notice);
+    }
+
+    /// Three PCs or more in the game PC's list: notices name the PC instead of "상대 PC"/"송출컴".
+    fn many(&self) -> bool {
+        lock(&self.inner.routes.pcs).len() >= 3
+    }
+
+    /// That PC's name with three PCs or more; `None` with two (the texts stay as they were).
+    pub fn pc_name(&self, pc: &str) -> Option<String> {
+        self.inner.routes.pc_name(pc)
+    }
+
+    /// This PC as the transfer window names it with three PCs or more (`own`: this PC's pc_id); `None` with two.
+    pub fn own_label(&self, own: &str) -> Option<String> {
+        let pcs = lock(&self.inner.routes.pcs);
+        (pcs.len() >= 3).then(|| pcs.iter().find(|p| p.pc_id == own).map_or("이 PC".into(), |p| p.name.clone()))
     }
 
     pub fn progress(&self) -> Option<TransferProgress> {
@@ -820,6 +843,31 @@ mod tests {
         b.sync.paste_into(&b.dir.join("없는 폴더"), |_, _| panic!("not asked"));
         b.sync.paste_into(&b.dir, |_, _| panic!("not asked"));
         assert_eq!(*b.notices.lock().unwrap(), ["이 위치에는 붙여넣을 수 없어요. 일반 폴더나 바탕화면에서 우클릭해 주세요.", NOTHING_OFFERED]);
+        assert_eq!((b.sync.pc_name("RX1"), b.sync.own_label("RX1")), (None, None)); // two PCs: texts as they were
+    }
+
+    #[test]
+    fn three_pcs_name_the_pc_in_paste_notices() {
+        let (_game, rx1, rx2, offer) = three(Box::new(|_| Err(LinkError::Unreachable)));
+        assert_eq!(rx2.sync.pc_name("RX1").as_deref(), Some("편집 PC"));
+        assert_eq!(rx2.sync.own_label("RX2").as_deref(), Some("채팅 PC"));
+        assert_eq!(rx2.sync.own_label("ELSE").as_deref(), Some("이 PC"));
+        // Copied again while the question was open: the notice names the PC.
+        let dest = rx2.dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        rx2.sync.paste_into(&dest, |peer, _| {
+            assert_eq!(peer, "편집 PC");
+            let src = rx1.dir.join("둘째.mp4");
+            std::fs::write(&src, b"second").unwrap();
+            rx1.clip.copy(ClipContent::Files(vec![src]));
+            wait_for("newer offer", || rx2.sync.pending().filter(|(_, o)| o.id != offer.id).map(|_| ()));
+            true
+        });
+        assert_eq!(rx2.notices.lock().unwrap().last().map(String::as_str), Some("그 사이에 편집 PC에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요."));
+        let lone = side("게임컴");
+        lone.sync.set_pcs(pcs());
+        lone.sync.paste_into(&lone.dir, |_, _| panic!("not asked"));
+        assert_eq!(lone.notices.lock().unwrap().last().map(String::as_str), Some(NOTHING_OFFERED_MANY));
     }
 
     #[test]

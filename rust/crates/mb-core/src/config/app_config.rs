@@ -28,23 +28,35 @@ pub struct PcConfig {
     pub hotkey: String,
 }
 
-pub fn validate_pcs(pcs: &[PcConfig]) -> Result<(), String> {
+/// The PC table as saved. `port` is the configured port (an address without `:port` uses it). Each PC is one
+/// endpoint ("pc3" and "pc3:24850" are the same PC); its file port is one above, so 65535 cannot be used.
+pub fn validate_pcs(pcs: &[PcConfig], port: u16) -> Result<(), String> {
     let mut seen = Vec::new();
     for pc in pcs {
-        let address = pc.address.trim().to_lowercase();
-        if address.is_empty() {
+        if pc.address.trim().is_empty() {
             return Err("주소를 넣어 주세요.".into());
         }
-        if seen.contains(&address) {
+        if pc.name.trim().is_empty() {
+            return Err("PC 이름을 넣어 주세요.".into());
+        }
+        let peer = crate::peers::Peer { name: String::new(), address: pc.address.clone(), hotkey: String::new() };
+        let (host, p) = peer.endpoint(port);
+        if p > AppConfig::MAX_PORT {
+            return Err(PORT_TOO_HIGH.into());
+        }
+        let endpoint = (host.to_lowercase(), p);
+        if seen.contains(&endpoint) {
             return Err("같은 주소가 두 번 들어 있어요.".into());
         }
-        seen.push(address);
+        seen.push(endpoint);
     }
     if pcs.len() > AppConfig::MAX_PCS {
         return Err("PC는 게임컴 말고 3대까지 연결할 수 있어요.".into());
     }
     Ok(())
 }
+
+pub const PORT_TOO_HIGH: &str = "포트는 65534까지 쓸 수 있어요. 파일은 그다음 번호를 써요.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -110,6 +122,8 @@ impl AppConfig {
     pub const ENHANCED_MIN_PASSWORD: usize = 8;
     /// Receiving PCs, the game PC not counted.
     pub const MAX_PCS: usize = 3;
+    /// The file port is the configured port + 1.
+    pub const MAX_PORT: u16 = 65534;
 
     /// The sealed password could not be opened here (config copied from another PC or account).
     pub fn password_unreadable(&self) -> bool {
@@ -259,11 +273,17 @@ mod tests {
 
     #[test]
     fn validate_rejects_duplicate_and_too_many() {
-        let err = |a: &[&str]| validate_pcs(&a.iter().map(|a| pc("x", a)).collect::<Vec<_>>()).err();
+        let err = |a: &[&str]| validate_pcs(&a.iter().map(|a| pc("x", a)).collect::<Vec<_>>(), 24850).err();
         assert_eq!(err(&[]), None);
         assert_eq!(err(&["a", "b", "c"]), None);
         assert_eq!(err(&["a", " "]).as_deref(), Some("주소를 넣어 주세요."));
         assert_eq!(err(&["PC3", " pc3 "]).as_deref(), Some("같은 주소가 두 번 들어 있어요."));
+        assert_eq!(err(&["pc3", "PC3:24850"]).as_deref(), Some("같은 주소가 두 번 들어 있어요.")); // same endpoint
+        assert_eq!(err(&["pc3", "pc3:24860"]), None);
+        assert_eq!(err(&["pc3:65535"]).as_deref(), Some(PORT_TOO_HIGH));
+        assert_eq!(err(&["pc3:65534"]), None);
+        assert_eq!(validate_pcs(&[pc("x", "pc3")], 65535).err().as_deref(), Some(PORT_TOO_HIGH));
+        assert_eq!(validate_pcs(&[pc(" ", "pc3")], 24850).err().as_deref(), Some("PC 이름을 넣어 주세요."));
         assert_eq!(err(&["a", "b", "c", "d"]).as_deref(), Some("PC는 게임컴 말고 3대까지 연결할 수 있어요."));
     }
 

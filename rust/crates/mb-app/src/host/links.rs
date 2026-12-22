@@ -114,7 +114,10 @@ impl Shared {
             (taken, links[i].address.clone())
         };
         if taken {
-            log::info(&format!("{address} is named {pc_id} like another PC; not connecting it"));
+            if self.pc_status(idx) != Some(PcStatus::DuplicateName) {
+                // Tried again every minute: logged once, until it changes.
+                log::info(&format!("{address} is named {pc_id} like another PC; not connecting it, trying again every minute"));
+            }
             self.set_pc_status(idx, PcStatus::DuplicateName);
             conn.close();
             return Named::Refused;

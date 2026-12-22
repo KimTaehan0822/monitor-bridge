@@ -6,7 +6,7 @@
 //! Nothing reachable from a hook callback may panic (release builds abort).
 
 use mb_core::config::{AppConfig, Hotkey, HotkeyMatcher};
-use mb_core::layout::monitor_info::{vp, MonitorInfo, Placement};
+use mb_core::layout::monitor_info::{vp, MonitorInfo, PlacedMonitor, Placement};
 use mb_core::layout::virtual_layout::VirtualLayout;
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
@@ -44,6 +44,8 @@ pub enum HostStatus {
 pub const BUILD: &str = env!("MB_BUILD"); // x.y.z+yyyyMMdd.HHmm, set by build.rs
 
 const RETRY: Duration = Duration::from_secs(3);
+/// A PC refused for a name another PC has is tried again this often (the other may have left).
+const DUP_RETRY: Duration = if cfg!(test) { Duration::from_secs(8) } else { Duration::from_secs(60) };
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The whole handshake, as C# (SecureChannel's own 10 s is per socket operation).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,6 +147,8 @@ struct LayoutState {
     placements: Vec<Placement>,
     /// Each connected receiving PC's monitors, by pc_id.
     remote: BTreeMap<String, Vec<MonitorInfo>>,
+    /// The monitors of PCs that left this run, by pc_id: the settings window draws them dashed at their spot.
+    away: BTreeMap<String, Vec<MonitorInfo>>,
     missing_notified: HashSet<String>,
 }
 
@@ -264,7 +268,11 @@ impl Shared {
                     }
                 }
                 let Some(pc) = self.link_pc_id(conn) else { return };
-                lock(&self.layout).remote.insert(pc, list);
+                {
+                    let mut ls = lock(&self.layout);
+                    ls.away.remove(&pc);
+                    ls.remote.insert(pc, list);
+                }
                 self.apply_layout(None);
             }
             Message::PeerName { pc_id } => self.on_peer_name(idx, conn, &pc_id),
@@ -336,11 +344,6 @@ fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()
                 auth_warned = false;
                 mode_warned = false;
                 run_connection(&sh, idx, ch, &format!("{host}:{port}"));
-                if sh.pc_status(idx) == Some(PcStatus::DuplicateName) {
-                    // Reconnecting would only be refused again; saving the settings restarts the loops.
-                    log::info(&format!("{host}:{port}: not retrying until the settings change"));
-                    return;
-                }
             }
             Err(_) if sh.stopped.load(SeqCst) => return,
             Err(ConnectFail::Auth(e @ AuthError::ModeMismatch { peer_enhanced })) => {
@@ -366,7 +369,8 @@ fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()
             }
             Err(_) => sh.set_pc_status(idx, PcStatus::NoAnswer),
         }
-        if !matches!(stop.recv_timeout(RETRY), Err(RecvTimeoutError::Timeout)) {
+        let wait = if sh.pc_status(idx) == Some(PcStatus::DuplicateName) { DUP_RETRY } else { RETRY };
+        if !matches!(stop.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
             return;
         }
     }
@@ -383,14 +387,20 @@ fn run_connection(sh: &Arc<Shared>, idx: usize, ch: SecureChannel, address: &str
         log::error(&e.to_string());
     }
     let _ = conn.send(Message::Hello { build: BUILD.into() });
-    // The hook thread hears of the link once its pc_id is known (`name_link`): only then can input go there.
-    sh.set_pc_status_unless_duplicate(idx, PcStatus::Connected);
+    // The hook thread hears of the link once its pc_id is known (`name_link`): only then can input go there,
+    // and only then is the PC "연결됨" in the settings window.
+    sh.set_pc_status_unless_duplicate(idx, PcStatus::NoAnswer);
     log::info(&format!("connected to {address}"));
     conn.run(|m| sh.on_received(idx, &conn, m)); // the tray hears of the link once it is named (`name_link`)
 
     if let Some(pc) = sh.remove_link(&conn) {
         // Its monitors leave the layout; their placements stay, like monitors that went to sleep.
-        lock(&sh.layout).remote.remove(&pc);
+        {
+            let mut ls = lock(&sh.layout);
+            if let Some(gone) = ls.remote.remove(&pc) {
+                ls.away.insert(pc, gone);
+            }
+        }
         sh.invoke(move || with_state(|s| s.on_link_gone(idx)));
         if !sh.stopped.load(SeqCst) {
             sh.apply_layout(None);
@@ -854,7 +864,7 @@ impl HostService {
             links: Mutex::new(Vec::new()),
             slots: Mutex::new(slots),
             handshaking: Mutex::new(HashMap::new()),
-            layout: Mutex::new(LayoutState { current: None, placements, remote: BTreeMap::new(), missing_notified: HashSet::new() }),
+            layout: Mutex::new(LayoutState { current: None, placements, remote: BTreeMap::new(), away: BTreeMap::new(), missing_notified: HashSet::new() }),
             locked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop_loops: Mutex::new(Vec::new()),
@@ -1003,10 +1013,17 @@ impl HostService {
     }
 
 
-    /// Each PC of the table (one per endpoint) with how it is doing, for the settings window.
-    #[allow(dead_code)] // for the settings window's PC table (task 8)
-    pub fn pc_statuses(&self) -> Vec<(String, PcStatus)> {
-        lock(&self.sh.slots).iter().map(|s| (s.peer.address.clone(), s.status)).collect()
+    /// Each PC of the table (one per endpoint): its address, how it is doing, and its pc_id once seen this run
+    /// (kept while it is away), for the settings window and the tray.
+    pub fn pc_statuses(&self) -> Vec<(String, PcStatus, Option<String>)> {
+        lock(&self.sh.slots).iter().map(|s| (s.peer.address.clone(), s.status, s.pc_id.clone())).collect()
+    }
+
+    /// Monitors of PCs that left this run, at their kept spot (not in `layout`).
+    pub fn away_monitors(&self) -> Vec<PlacedMonitor> {
+        let ls = lock(&self.sh.layout);
+        let spot = |m: &MonitorInfo| ls.placements.iter().find(|p| p.key == m.key()).map(|p| PlacedMonitor { info: m.clone(), x: p.x, y: p.y });
+        ls.away.values().flatten().filter_map(spot).collect()
     }
 
     /// Rebuilds the layout (new placements from the settings window, or `None` to just re-read monitors).
@@ -1567,7 +1584,7 @@ pub(crate) mod tests {
     }
 
     fn statuses(fx: &Fx) -> Vec<PcStatus> {
-        fx.host.pc_statuses().into_iter().map(|(_, s)| s).collect()
+        fx.host.pc_statuses().into_iter().map(|(_, s, _)| s).collect()
     }
 
     /// Waits until every PC is connected and its monitor is in the layout (and so in the router: same queue).
@@ -1644,7 +1661,7 @@ pub(crate) mod tests {
     #[test]
     fn connects_to_three_receivers() {
         let (r1, r2, r3, fx) = three();
-        let addrs: Vec<String> = fx.host.pc_statuses().into_iter().map(|(a, _)| a).collect();
+        let addrs: Vec<String> = fx.host.pc_statuses().into_iter().map(|(a, _, _)| a).collect();
         assert_eq!(addrs, [&r1, &r2, &r3].map(|r| format!("127.0.0.1:{}", r.port)));
         let l = fx.host.layout().unwrap();
         assert_eq!(l.monitors.len(), 4, "{:?}", l.monitors);
@@ -1670,6 +1687,12 @@ pub(crate) mod tests {
         let Some(Ev::Placements(p)) = seen.last() else { unreachable!() };
         assert!(p.iter().any(|p| p.key == r"RX2/\\.\DISPLAY1"), "{p:?}");
         assert!(!fx.host.layout().unwrap().monitors.iter().any(|m| m.info.pc_id == "RX2"));
+        // The settings window draws it dashed at that spot.
+        let away = fx.host.away_monitors();
+        assert_eq!(away.iter().map(|m| m.info.key()).collect::<Vec<_>>(), [r"RX2/\\.\DISPLAY1"]);
+        let spot = p.iter().find(|p| p.key == r"RX2/\\.\DISPLAY1").unwrap();
+        assert_eq!((away[0].x, away[0].y), (spot.x, spot.y));
+        assert_eq!(fx.host.pc_statuses()[1].2.as_deref(), Some("RX2")); // its pc_id stays known while away
         assert!(!seen.contains(&Ev::Status(HostStatus::Disconnected)), "{seen:?}");
         fx.hooks.run(|| ());
         // Quick switch still goes round the PCs that are left: game -> RX1 -> RX3.
@@ -1694,10 +1717,37 @@ pub(crate) mod tests {
         let l = fx.host.layout().unwrap();
         assert_eq!(l.monitors.iter().filter(|m| m.info.pc_id == "SAME").count(), 1);
         assert_eq!(fx.host.connections().len(), 1);
-        // The refused PC is not dialled again (the retry wait is 3 s) until the settings change.
+        // The refused PC is not dialled again at the usual 3 s, only after DUP_RETRY (60 s, 8 s in tests).
         thread::sleep(Duration::from_secs(5));
         assert_eq!(r1.handshakes.load(SeqCst) + r2.handshakes.load(SeqCst), 2);
         assert_eq!(fx.host.connections().len(), 1);
+        // The other PC leaves: the refused one gets in on its next try, without a settings change.
+        let stay = if statuses(&fx)[0] == PcStatus::Connected { 1 } else { 0 };
+        [&r1, &r2][1 - stay].hang_up();
+        wait_until("the refused PC connected", 25, || statuses(&fx)[stay] == PcStatus::Connected);
+        assert_eq!([&r1, &r2][stay].handshakes.load(SeqCst), 2);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn pc_shows_connected_only_once_named() {
+        quiet_log();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let ch = SecureChannel::accept(tcp, "pw", false).unwrap();
+            tx.send(()).unwrap();
+            thread::sleep(Duration::from_secs(3)); // says nothing: no monitor list, no name
+            drop(ch);
+        });
+        let fx = start_host_pcs(vec![pc("말없는PC", port, "")], "pw", false);
+        rx.recv_timeout(Duration::from_secs(10)).expect("handshake");
+        for _ in 0..30 {
+            assert_eq!(statuses(&fx), [PcStatus::NoAnswer]);
+            thread::sleep(Duration::from_millis(50));
+        }
         fx.host.stop();
     }
 

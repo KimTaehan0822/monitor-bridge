@@ -204,38 +204,84 @@ export component PcNode inherits VerticalLayout {
     Text { text: name; color: Theme.nav-text; font-size: Theme.small; horizontal-alignment: center; }
 }
 
-// The strip at the top of the settings window: PCs as boxes, the link as a line (solid when connected,
-// dashed in the problem colour when not).
+// A link on the connection map: solid when connected, dashed in the problem colour when not.
+component Wire inherits Rectangle {
+    in property <bool> connected;
+    height: 2px;
+    background: connected ? Theme.accent : transparent;
+    if !connected: HorizontalLayout {
+        spacing: 5px;
+        alignment: start;
+        for i in floor(root.width / 11px): Rectangle { width: 6px; background: Theme.problem; }
+    }
+}
+
+// A receiving PC on the connection map: one PC.
+export struct MapPc {
+    name: string,
+    pc: int, // colour: 1..3 in table order
+    connected: bool,
+}
+
+// The strip at the top of the settings window: the game PC on the left, its receiving PCs on the right, one line
+// per PC. One PC: the two boxes and a line between them. Two or three: small boxes in a column, lines fanning out.
 export component ConnectionMap inherits Rectangle {
     in property <string> left-name;
     in property <color> left-color;
-    in property <string> right-name;
-    in property <color> right-color;
-    in property <bool> connected;
+    in property <[MapPc]> pcs;
     height: 76px;
     background: Theme.strip;
     accessible-role: text;
-    accessible-label: left-name + " → " + right-name;
+    accessible-label: pcs.length == 1 ? left-name + " → " + pcs[0].name : left-name + " → PC " + pcs.length + "대";
     HorizontalLayout {
         padding-left: 18px;
         padding-right: 18px;
         PcNode { name: left-name; pc-color: left-color; }
-        wire := Rectangle {
+        if pcs.length <= 1: Rectangle {
             horizontal-stretch: 1;
+            Wire { y: (parent.height - 2px) / 2 - 8px; connected: pcs[0].connected; }
+        }
+        if pcs.length <= 1: PcNode { name: pcs[0].name; pc-color: Theme.pc-color(pcs[0].pc); }
+        if pcs.length > 1: fan := Rectangle {
+            horizontal-stretch: 1;
+            property <length> row-h: 22px;
+            property <length> top: (self.height - pcs.length * row-h) / 2;
+            property <length> mid: (self.height - 2px) / 2 - 8px; // the game PC box's middle, as one PC's line
+            property <length> trunk-x: 18px;
+            property <length> node-x: self.width - 118px;
+            Rectangle { x: 0; y: mid; width: trunk-x; height: 2px; background: Theme.control-border; }
+            property <length> first: top + row-h / 2 - 1px; // the first and last PC lines
+            property <length> last: first + (pcs.length - 1) * row-h;
             Rectangle {
-                y: (parent.height - 2px) / 2 - 8px;
-                height: 2px;
-                background: connected ? Theme.accent : transparent;
+                x: trunk-x;
+                width: 2px;
+                y: min(mid, first);
+                height: max(mid, last) - min(mid, first) + 2px;
+                background: Theme.control-border;
             }
-            if !connected: HorizontalLayout {
-                y: (parent.height - 2px) / 2 - 8px;
-                height: 2px;
-                spacing: 5px;
-                alignment: start;
-                for i in floor(wire.width / 11px): Rectangle { width: 6px; background: Theme.problem; }
+            for p[i] in pcs: Rectangle {
+                y: top + i * row-h;
+                height: row-h;
+                Wire { x: trunk-x; y: (parent.height - 2px) / 2; width: node-x - trunk-x - 6px; connected: p.connected; }
+                HorizontalLayout {
+                    x: node-x;
+                    width: 118px;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 18px;
+                            height: 12px;
+                            border-radius: 3px;
+                            border-width: 2px;
+                            border-color: Theme.pc-color(p.pc);
+                            background: Theme.pc-color(p.pc).with-alpha(0.14);
+                        }
+                    }
+                    Text { text: p.name; color: Theme.nav-text; font-size: Theme.small; vertical-alignment: center; overflow: elide; }
+                }
             }
         }
-        PcNode { name: right-name; pc-color: right-color; }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
 }

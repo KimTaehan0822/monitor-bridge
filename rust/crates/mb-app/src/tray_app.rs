@@ -66,10 +66,17 @@ fn peer_name(role: Role) -> &'static str {
     }
 }
 
+/// "PC 3대 중 2대 연결됨" on a game PC with three PCs or more (`pcs`: connected, receiving PCs in the table).
+fn pcs_connected(role: Role, s: HostStatus, (connected, total): (usize, usize)) -> Option<String> {
+    (role == Role::Host && s == HostStatus::Connected && total >= 2).then(|| format!("PC {total}대 중 {connected}대 연결됨"))
+}
+
 /// Tray tooltip status (C# `SetStatus`).
-pub fn status_text(role: Role, s: HostStatus) -> String {
+pub fn status_text(role: Role, s: HostStatus, pcs: (usize, usize)) -> String {
+    let many = pcs_connected(role, s, pcs);
     let role = role_name(role);
     match s {
+        _ if many.is_some() => format!("Monitor Bridge ({role}) - {}", many.unwrap_or_default()),
         HostStatus::Connected => format!("Monitor Bridge ({role}) - 연결됨"),
         HostStatus::Locked => format!("Monitor Bridge ({role}) - 커서 가둠"),
         HostStatus::Disconnected => format!("Monitor Bridge ({role}) - 연결 기다리는 중"),
@@ -77,7 +84,10 @@ pub fn status_text(role: Role, s: HostStatus) -> String {
 }
 
 /// The menu's top line (UI design doc "트레이 메뉴").
-pub fn menu_status(role: Role, s: HostStatus) -> String {
+pub fn menu_status(role: Role, s: HostStatus, pcs: (usize, usize)) -> String {
+    if let Some(t) = pcs_connected(role, s, pcs) {
+        return t;
+    }
     match s {
         HostStatus::Connected => format!("{}과 연결됨", peer_name(role)),
         HostStatus::Locked => "커서 가둠".into(),
@@ -122,6 +132,14 @@ pub fn info_lines(build: &str, peer_build: Option<&str>, limit_mb: i32, peer_lim
         v.push(format!("파일 전송 속도: 이 PC {} · 상대 PC {} → {}", st(speed), st(p), st(TransferProgress::effective_speed(speed, Some(p)))));
     }
     v
+}
+
+/// The notice when a PC runs another build; `peer`: its name with three PCs or more.
+pub fn build_notice(peer: Option<&str>, build: &str) -> String {
+    match peer {
+        Some(p) => format!("{p}의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, {p}: {build}. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 같은 버전으로 맞춰 주세요."),
+        None => format!("두 PC의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 상대 PC: {build}. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 두 PC를 같은 버전으로 맞춰 주세요."),
+    }
 }
 
 /// Nothing the link depends on changed (C# `SameConnection`): the services keep running.
@@ -252,7 +270,8 @@ pub(crate) fn menu_close_due(foreground_moved: bool, clicked_outside: bool, sinc
     (foreground_moved || clicked_outside) && since_open >= Duration::from_millis(300)
 }
 
-pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, pcs: (usize, usize), admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
     let theme = ui.global::<Theme>();
     theme.set_dark(dark);
     ui.set_dot(match status {
@@ -260,7 +279,7 @@ pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatu
         HostStatus::Locked => slint::Color::from_rgb_u8(0xC9, 0x8A, 0x00),
         HostStatus::Disconnected => theme.get_muted(),
     });
-    ui.set_status(menu_status(role, status).into());
+    ui.set_status(menu_status(role, status, pcs).into());
     ui.set_info(ModelRc::new(VecModel::from(info.into_iter().map(Into::into).collect::<Vec<slint::SharedString>>())));
     ui.set_admin_line(if admin { "" } else { mb_win::admin::TRAY_LINE }.into());
     let items = menu_items(admin, progress);
@@ -646,6 +665,12 @@ impl App {
         self.visible.borrow_mut().pick(p, Instant::now())
     }
 
+    /// (connected, receiving PCs in the table) on the game PC; (0, 0) on a receiver.
+    fn pc_counts(&self) -> (usize, usize) {
+        let statuses = self.host().map(|h| h.pc_statuses()).unwrap_or_default();
+        (statuses.iter().filter(|s| s.1 == crate::host::PcStatus::Connected).count(), statuses.len())
+    }
+
     fn refresh_tooltip(&self) {
         let p = self.visible_progress().map(|p| p.describe());
         self.tray.set_tooltip(&TransferProgress::tooltip(&self.status_text, p.as_deref()));
@@ -653,7 +678,7 @@ impl App {
 
     fn set_status(&mut self, s: HostStatus) {
         self.status = s;
-        self.status_text = status_text(self.cfg.role, s);
+        self.status_text = status_text(self.cfg.role, s, self.pc_counts());
         let icon = match s {
             HostStatus::Connected => &self.connected_icon,
             HostStatus::Locked => &self.locked_icon,
@@ -671,6 +696,10 @@ impl App {
             let ids: Vec<usize> = l.service.connections().iter().filter(|(_, c, _)| !c.is_closed()).map(|(_, c, _)| conn_id(c)).collect();
             self.peer_build.connections(&ids);
         }
+        if self.status_text != TITLE {
+            // A second or third PC coming or going leaves the status as it was; the count changes.
+            self.status_text = status_text(self.cfg.role, self.status, self.pc_counts());
+        }
         self.refresh_tooltip();
         if self.theme == ThemeChoice::System {
             windows_view::set_dark(self.theme.is_dark());
@@ -685,9 +714,11 @@ impl App {
         if !self.peer_build.hello(conn, build.clone(), BUILD) {
             return;
         }
-        self.notify(&format!(
-            "두 PC의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 상대 PC: {build}. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 두 PC를 같은 버전으로 맞춰 주세요."
-        ));
+        let name = live(&self.live).and_then(|l| {
+            let pc = l.service.connections().into_iter().find(|(_, c, _)| conn_id(c) == conn)?.0;
+            l.clip.pc_name(&pc)
+        });
+        self.notify(&build_notice(name.as_deref(), &build));
     }
 
     /// The game PC's service saw monitors change: keep its arrangement (ruling R10, the tray saves).
@@ -749,9 +780,11 @@ impl App {
     fn show_transfer(&mut self) {
         let (slot, cancel_slot) = (self.live.clone(), self.live.clone());
         // Unfiltered (C# `_clipboard?.Progress`): a finished or failed result stays while the window is open.
+        let me = self.clip().and_then(|c| c.own_label(&mb_win::monitors::computer_name()));
         windows_view::show_transfer(
             move || live(&slot).and_then(|l| l.clip.progress()),
             move || live(&cancel_slot).is_some_and(|l| l.clip.cancel_all()),
+            me,
         );
     }
 
@@ -774,7 +807,7 @@ impl App {
             clip.as_ref().and_then(|c| c.peer_speed_mbps()),
         );
         let progress = clip.and_then(|c| c.progress());
-        let actions = fill_menu(&ui, self.theme.is_dark(), self.cfg.role, self.status, admin, info, progress.as_ref());
+        let actions = fill_menu(&ui, self.theme.is_dark(), self.cfg.role, self.status, self.pc_counts(), admin, info, progress.as_ref());
         ui.on_activate(|i| post(move |app| app.menu_action(i as usize)));
         self.menu_id += 1;
         let id = self.menu_id;
@@ -884,7 +917,7 @@ impl App {
         let clip = self.clip();
         let (c1, c2, c3) = (clip.clone(), clip.clone(), clip);
         let (vis, slot) = (self.visible.clone(), self.live.clone());
-        let h = host.clone();
+        let (h, h2) = (host.clone(), host.clone());
         let live_view = SettingsLive {
             peer_limit_mb: Box::new(move || c1.as_ref().and_then(|c| c.peer_limit_mb())),
             peer_speed_mbps: Box::new(move || c2.as_ref().and_then(|c| c.peer_speed_mbps())),
@@ -898,11 +931,14 @@ impl App {
             is_admin: mb_win::admin::is_elevated(),
             layout,
             host_pc_id: pc_id,
+            pc_statuses: Box::new(move || h2.as_ref().map(|h| h.pc_statuses()).unwrap_or_default()),
+            away: host.as_ref().map(|h| h.away_monitors()).unwrap_or_default(),
+            find: Arc::new(settings_view::find_pcs),
             uac_helper: self.uac_setup().is_installed(),
             stream_deck_present: StreamDeckInstaller::new(StreamDeckInstaller::default_root(), Vec::new()).stream_deck_present(),
             theme: self.theme,
             local_addresses: if self.cfg.role == Role::Receiver || self.cfg.password.is_empty() {
-                format!("이 PC의 IP: {}  (게임컴 설정의 '송출컴 IP'에 넣으세요)", local_addresses())
+                format!("이 PC의 IP: {} (게임컴 설정의 '연결할 PC'에 넣으세요)", local_addresses())
             } else {
                 String::new()
             },
@@ -1168,13 +1204,35 @@ mod tests {
 
     #[test]
     fn status_text_like_csharp() {
-        assert_eq!(status_text(Role::Host, HostStatus::Connected), "Monitor Bridge (게임컴) - 연결됨");
-        assert_eq!(status_text(Role::Host, HostStatus::Locked), "Monitor Bridge (게임컴) - 커서 가둠");
-        assert_eq!(status_text(Role::Receiver, HostStatus::Disconnected), "Monitor Bridge (송출컴) - 연결 기다리는 중");
-        assert_eq!(menu_status(Role::Host, HostStatus::Connected), "송출컴과 연결됨");
-        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected), "게임컴과 연결됨");
-        assert_eq!(menu_status(Role::Host, HostStatus::Locked), "커서 가둠");
-        assert_eq!(menu_status(Role::Receiver, HostStatus::Disconnected), "연결 기다리는 중");
+        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 1)), "Monitor Bridge (게임컴) - 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Locked, (1, 1)), "Monitor Bridge (게임컴) - 커서 가둠");
+        assert_eq!(status_text(Role::Receiver, HostStatus::Disconnected, (0, 0)), "Monitor Bridge (송출컴) - 연결 기다리는 중");
+        assert_eq!(menu_status(Role::Host, HostStatus::Connected, (1, 1)), "송출컴과 연결됨");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "게임컴과 연결됨");
+    }
+
+    #[test]
+    fn three_pcs_or_more_say_how_many_are_connected() {
+        // (connected, receiving PCs in the table)
+        assert_eq!(menu_status(Role::Host, HostStatus::Connected, (2, 3)), "PC 3대 중 2대 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 2)), "Monitor Bridge (게임컴) - PC 2대 중 1대 연결됨");
+        assert_eq!(menu_status(Role::Host, HostStatus::Locked, (2, 3)), "커서 가둠");
+        assert_eq!(menu_status(Role::Host, HostStatus::Disconnected, (0, 3)), "연결 기다리는 중");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "게임컴과 연결됨");
+    }
+
+    #[test]
+    fn build_notice_names_the_pc_with_three_or_more() {
+        assert_eq!(
+            build_notice(None, "0.8.0"),
+            format!("두 PC의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 상대 PC: 0.8.0. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 두 PC를 같은 버전으로 맞춰 주세요.")
+        );
+        assert_eq!(
+            build_notice(Some("편집컴"), "0.8.0"),
+            format!("편집컴의 Monitor Bridge 버전이 달라요. 이 PC: {BUILD}, 편집컴: 0.8.0. 키보드·마우스는 그대로 쓸 수 있지만 일부 기능이 동작하지 않을 수 있어요. 같은 버전으로 맞춰 주세요.")
+        );
+        assert_eq!(menu_status(Role::Host, HostStatus::Locked, (1, 1)), "커서 가둠");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Disconnected, (0, 0)), "연결 기다리는 중");
     }
 
     #[test]

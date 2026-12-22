@@ -1,15 +1,15 @@
 //! Window pictures for checking the look without opening a window (C# `--render-*`). Drawn by Slint's software
 //! renderer into memory and written as PNG. Task 15 wires these to the command line (ruling R4).
 
-use crate::host::HostStatus;
+use crate::host::{HostStatus, PcStatus};
 use crate::settings_view::{SettingsLive, ThemeChoice, View};
 use crate::tray_app;
 use crate::ui::{PasteConfirmWindow, Theme, TransferWindow, TrayMenu};
 use crate::windows_view;
 use mb_core::files::transfer::FileListOffer;
-use mb_core::config::{AppConfig, Role};
+use mb_core::config::{AppConfig, PcConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
-use mb_core::layout::monitor_info::{MonitorInfo, Placement};
+use mb_core::layout::monitor_info::{MonitorInfo, PlacedMonitor, Placement};
 use mb_core::layout::virtual_layout::VirtualLayout;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -85,7 +85,7 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
     let mut cfg = AppConfig::default();
     cfg.password = "x".into();
     cfg.enhanced_security = opts.enhanced;
-    cfg.pcs = vec![mb_core::config::PcConfig { name: "송출컴".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
+    cfg.pcs = vec![PcConfig { name: "송출컴".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
     cfg.file_size_limit_mb = 80_000;
     cfg.quick_switch_hotkey = String::new();
     cfg.role = if receiver { Role::Receiver } else { Role::Host };
@@ -107,15 +107,39 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
         is_admin: false,
         layout: (!receiver).then_some(layout),
         host_pc_id: "game".into(),
+        pc_statuses: Box::new(|| vec![("192.168.0.10".into(), PcStatus::Connected, Some("stream".into()))]),
         stream_deck_present: true,
-        local_addresses: if receiver { "이 PC의 IP: 172.30.1.5  (게임컴 설정의 '송출컴 IP'에 넣으세요)".into() } else { String::new() },
+        local_addresses: if receiver { "이 PC의 IP: 172.30.1.5 (게임컴 설정의 '연결할 PC'에 넣으세요)".into() } else { String::new() },
         version: "0.7.0".into(),
         ..Default::default()
     };
     (cfg, live)
 }
 
-/// Writes `settings-<host|receiver>-<dark|light>-<n>-<menu>.png` for every menu, theme and role into `dir`.
+/// The game PC with three receiving PCs: 송출컴 (two monitors) and 편집컴 connected, 채팅컴 away with the wrong
+/// password (its monitor dashed below the game monitor), and a search that found one PC already in the table.
+fn sample_three() -> (AppConfig, SettingsLive) {
+    let (mut cfg, mut live) = sample(false, RenderOpts::default());
+    let pc = |name: &str, address: &str, hotkey: &str| PcConfig { name: name.into(), address: address.into(), hotkey: hotkey.into() };
+    cfg.pcs = vec![pc("송출컴", "192.168.0.10", "Ctrl+Alt+D2"), pc("편집컴", "192.168.0.21", "Ctrl+Alt+D3"), pc("채팅컴", "192.168.0.30", "")];
+    let mon = |pc: &str, dev: &str, w, h| MonitorInfo { pc_id: pc.into(), device_name: dev.into(), width: w, height: h, os_x: 0, os_y: 0, scale: 1.0 };
+    let (game, s1, s2, edit, chat) = (mon("game", "D1", 2560, 1440), mon("stream", "D1", 1920, 1080), mon("stream", "D2", 1920, 1080), mon("edit", "D1", 1920, 1080), mon("chat", "D1", 1920, 1080));
+    let p = |m: &MonitorInfo, x, y| Placement { key: m.key(), x, y };
+    let placements = vec![p(&s1, 0, 180), p(&game, 1920, 0), p(&s2, 4480, 180), p(&edit, 6400, 180), p(&chat, 2240, 1440)];
+    live.layout = Some(VirtualLayout::new(vec![s1, game, s2, edit], placements));
+    live.away = vec![PlacedMonitor { info: chat, x: 2240, y: 1440 }];
+    live.pc_statuses = Box::new(|| {
+        vec![
+            ("192.168.0.10".into(), PcStatus::Connected, Some("stream".into())),
+            ("192.168.0.21".into(), PcStatus::Connected, Some("edit".into())),
+            ("192.168.0.30".into(), PcStatus::WrongPassword, Some("chat".into())),
+        ]
+    });
+    (cfg, live)
+}
+
+/// Writes `settings-<host|receiver>-<dark|light>-<n>-<menu>.png` for every menu, theme and role into `dir`, and
+/// `settings-three-<dark|light>-<n>-<menu>.png` (connection, layout) for a game PC with three receiving PCs.
 pub fn render_settings(dir: &Path, opts: RenderOpts) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let window = offscreen()?;
@@ -137,6 +161,21 @@ pub fn render_settings(dir: &Path, opts: RenderOpts) -> io::Result<Vec<PathBuf>>
             }
             view.ui.hide().map_err(|e| io::Error::other(e.to_string()))?;
         }
+    }
+    for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+        let (cfg, mut live) = sample_three();
+        live.theme = theme;
+        let view = View::new(&cfg, live).map_err(err)?;
+        view.picture_found(vec![("STREAM-PC".into(), "192.168.0.10".into()), ("LAPTOP".into(), "192.168.0.44".into())]);
+        view.ui.show().map_err(err)?;
+        for i in [0, 4] {
+            view.ui.set_page(i as i32);
+            let name = format!("settings-three-{}-{}-{}.png", if theme == ThemeChoice::Dark { "dark" } else { "light" }, i + 1, MENUS[i]);
+            let path = dir.join(name);
+            draw(&window, &path)?;
+            out.push(path);
+        }
+        view.ui.hide().map_err(err)?;
     }
     Ok(out)
 }
@@ -184,7 +223,7 @@ pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
     for (dark, name, p) in cases {
         let ui = TransferWindow::new().map_err(err)?;
         ui.global::<Theme>().set_dark(dark);
-        windows_view::fill_transfer(&ui, p.as_ref());
+        windows_view::fill_transfer(&ui, p.as_ref(), None);
         let path = dir.join(format!("transfer-{name}.png"));
         snap(&ui, 400, |u| u.get_natural_height(), &path)?;
         out.push(path);
@@ -216,15 +255,16 @@ pub fn render_tray_menu(dir: &Path) -> io::Result<Vec<PathBuf>> {
     offscreen()?;
     let same = || tray_app::info_lines("0.8.0", Some("0.8.0"), 500, Some(500), 30, Some(30));
     let cases = [
-        (true, "dark", Role::Host, HostStatus::Connected, true, same(), None),
-        (false, "light", Role::Host, HostStatus::Connected, true, same(), None),
-        (true, "problems-dark", Role::Receiver, HostStatus::Locked, false, tray_app::info_lines("0.8.0", Some("0.7.0"), 500, Some(80_000), 30, Some(10)), Some(sample_transfer())),
-        (false, "waiting-light", Role::Receiver, HostStatus::Disconnected, true, tray_app::info_lines("0.8.0", None, 500, None, 30, None), None),
+        (true, "dark", Role::Host, HostStatus::Connected, (1, 1), true, same(), None),
+        (false, "light", Role::Host, HostStatus::Connected, (1, 1), true, same(), None),
+        (true, "problems-dark", Role::Receiver, HostStatus::Locked, (0, 0), false, tray_app::info_lines("0.8.0", Some("0.7.0"), 500, Some(80_000), 30, Some(10)), Some(sample_transfer())),
+        (false, "waiting-light", Role::Receiver, HostStatus::Disconnected, (0, 0), true, tray_app::info_lines("0.8.0", None, 500, None, 30, None), None),
+        (true, "three-dark", Role::Host, HostStatus::Connected, (2, 3), true, same(), None),
     ];
     let mut out = Vec::new();
-    for (dark, name, role, status, admin, info, p) in cases {
+    for (dark, name, role, status, pcs, admin, info, p) in cases {
         let ui = TrayMenu::new().map_err(err)?;
-        tray_app::fill_menu(&ui, dark, role, status, admin, info, p.as_ref());
+        tray_app::fill_menu(&ui, dark, role, status, pcs, admin, info, p.as_ref());
         ui.set_current(if admin { 0 } else { 1 }); // the first item under the mouse, as it looks when pointed at
         let path = dir.join(format!("tray-menu-{name}.png"));
         snap(&ui, 300, |u| u.get_natural_height(), &path)?;
@@ -314,7 +354,7 @@ mod tests {
         let keep = std::env::var_os("MB_RENDER_DIR");
         let dir = keep.clone().map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("mb-render-{}", std::process::id())));
         let files = render_settings(&dir, RenderOpts::default()).unwrap();
-        assert_eq!(files.len(), 20);
+        assert_eq!(files.len(), 24);
         for f in &files {
             let d = png::Decoder::new(io::BufReader::new(std::fs::File::open(f).unwrap()));
             let r = d.read_info().unwrap();
