@@ -1,0 +1,426 @@
+// Shared controls in the look of the approved mockups (docs/superpowers/specs/ui-mockups). Every one that can be
+// used is reachable with Tab and shows a focus ring only when reached by keyboard.
+import { Theme } from "theme.slint";
+
+component FocusRing inherits Rectangle {
+    in property <bool> show;
+    border-width: show ? 2px : 0px;
+    border-color: Theme.accent;
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> on;
+    in property <bool> enabled: true;
+    in property <string> label; // for screen readers
+    callback toggled();
+    width: 34px;
+    height: 18px;
+    border-radius: 9px;
+    background: on ? Theme.accent : Theme.toggle-off;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-label: label;
+    accessible-action-default => { flip(); }
+    function flip() {
+        if (enabled) {
+            on = !on;
+            toggled();
+        }
+    }
+    animate background { duration: 120ms; }
+    Rectangle {
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: white;
+        y: 3px;
+        x: on ? parent.width - 15px : 3px;
+        animate x { duration: 120ms; }
+    }
+    TouchArea {
+        mouse-cursor: enabled ? pointer : default;
+        clicked => { flip(); }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false; // the TouchArea under it takes clicks
+        property <bool> kb;
+        focus-gained(r) => { kb = r == FocusReason.tab-navigation; }
+        focus-lost => { kb = false; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) {
+                flip();
+                return accept;
+            }
+            reject
+        }
+        FocusRing { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; border-radius: 12px; show: fs.kb && fs.has-focus; }
+    }
+}
+
+// One setting: label and an optional small hint on the left, its control (children) on the right.
+export component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> warn; // problem text under the hint
+    border-radius: 7px;
+    background: Theme.row;
+    border-width: 1px;
+    border-color: Theme.row-border;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            if label != "": Text { text: label; color: Theme.text; font-size: Theme.body; wrap: word-wrap; }
+            if hint != "": Text { text: hint; color: Theme.muted; font-size: Theme.small; wrap: word-wrap; }
+            if warn != "": Text { text: warn; color: Theme.problem; font-size: 12px; wrap: word-wrap; }
+        }
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            @children
+        }
+    }
+}
+
+export component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> selected;
+    in property <string> label;
+    callback changed();
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    clip: true;
+    height: 28px;
+    accessible-role: tab-list;
+    accessible-label: label;
+    function pick(i: int) {
+        if (i >= 0 && i < items.length && i != selected) {
+            selected = i;
+            changed();
+        }
+    }
+    HorizontalLayout {
+        for item[i] in items: Rectangle {
+            background: i == selected ? Theme.accent : transparent;
+            accessible-role: tab;
+            accessible-label: item;
+            accessible-item-selected: i == selected;
+            accessible-action-default => { pick(i); }
+            HorizontalLayout {
+                padding-left: 11px;
+                padding-right: 11px;
+                Text {
+                    text: item;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    color: i == selected ? Theme.on-accent : Theme.text;
+                }
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { pick(i); }
+            }
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false; // the TouchArea under it takes clicks
+        property <bool> kb;
+        focus-gained(r) => { kb = r == FocusReason.tab-navigation; }
+        focus-lost => { kb = false; }
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { pick(selected - 1); return accept; }
+            if (e.text == Key.RightArrow) { pick(selected + 1); return accept; }
+            reject
+        }
+        FocusRing { width: parent.width; height: parent.height; border-radius: 6px; show: fs.kb && fs.has-focus; }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+    height: 34px;
+    border-radius: 6px;
+    background: selected ? Theme.selected : ta.has-hover ? Theme.selected.with-alpha(0.5) : transparent;
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-item-selected: selected;
+    accessible-action-default => { clicked(); }
+    Text {
+        x: 10px;
+        text: label;
+        font-size: Theme.body;
+        font-weight: selected ? 700 : 400;
+        color: selected ? Theme.text : Theme.nav-text;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    fs := FocusScope {
+        focus-on-click: false; // the TouchArea under it takes clicks
+        property <bool> kb;
+        focus-gained(r) => { kb = r == FocusReason.tab-navigation; }
+        focus-lost => { kb = false; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+        FocusRing { width: parent.width; height: parent.height; border-radius: 6px; show: fs.kb && fs.has-focus; }
+    }
+}
+
+// A PC on the connection map: a box in the PC's colour with its name under it.
+export component PcNode inherits VerticalLayout {
+    in property <string> name;
+    in property <color> pc-color;
+    width: 74px;
+    spacing: 4px;
+    alignment: center;
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 44px;
+            height: 30px;
+            border-radius: 5px;
+            border-width: 2px;
+            border-color: pc-color;
+            background: pc-color.with-alpha(0.14);
+        }
+    }
+    Text { text: name; color: Theme.nav-text; font-size: Theme.small; horizontal-alignment: center; }
+}
+
+// The strip at the top of the settings window: PCs as boxes, the link as a line (solid when connected,
+// dashed in the problem colour when not).
+export component ConnectionMap inherits Rectangle {
+    in property <string> left-name;
+    in property <color> left-color;
+    in property <string> right-name;
+    in property <color> right-color;
+    in property <bool> connected;
+    height: 76px;
+    background: Theme.strip;
+    accessible-role: text;
+    accessible-label: left-name + " → " + right-name;
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        PcNode { name: left-name; pc-color: left-color; }
+        wire := Rectangle {
+            horizontal-stretch: 1;
+            Rectangle {
+                y: (parent.height - 2px) / 2 - 8px;
+                height: 2px;
+                background: connected ? Theme.accent : transparent;
+            }
+            if !connected: HorizontalLayout {
+                y: (parent.height - 2px) / 2 - 8px;
+                height: 2px;
+                spacing: 5px;
+                alignment: start;
+                for i in floor(wire.width / 11px): Rectangle { width: 6px; background: Theme.problem; }
+            }
+        }
+        PcNode { name: right-name; pc-color: right-color; }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}
+
+component ButtonBase inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    callback clicked();
+    height: 30px;
+    min-width: 72px;
+    preferred-width: t.preferred-width + 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: primary ? Theme.accent : Theme.control-border;
+    background: primary ? (ta.pressed ? Theme.accent.darker(0.15) : Theme.accent) : (ta.has-hover && enabled ? Theme.border : Theme.selected);
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { clicked(); } }
+    t := Text {
+        text: root.text;
+        font-size: Theme.body;
+        font-weight: primary ? 700 : 400;
+        color: primary ? Theme.on-accent : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false; // the TouchArea under it takes clicks
+        property <bool> kb;
+        focus-gained(r) => { kb = r == FocusReason.tab-navigation; }
+        focus-lost => { kb = false; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+        FocusRing { x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px; border-radius: 8px; show: fs.kb && fs.has-focus; }
+    }
+}
+
+export component PrimaryButton inherits ButtonBase {
+    primary: true;
+}
+
+export component SecondaryButton inherits ButtonBase {
+    primary: false;
+}
+
+// Single-line text box on the theme's colours.
+export component TextField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <InputType> input-type: InputType.text;
+    in property <string> label; // for screen readers
+    callback edited();
+    callback finished(); // Enter or focus left
+    callback accepted();
+    preferred-width: 160px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.control-border;
+    background: Theme.bg;
+    if text == "" && placeholder != "": Text {
+        x: 9px;
+        text: placeholder;
+        color: Theme.muted;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    input := TextInput {
+        x: 9px;
+        width: parent.width - 18px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: root.input-type;
+        color: Theme.text;
+        selection-background-color: Theme.accent.with-alpha(0.4);
+        font-size: Theme.body;
+        accessible-label: root.label;
+        edited => { root.edited(); }
+        accepted => { root.finished(); root.accepted(); }
+        changed has-focus => { if (!self.has-focus) { root.finished(); } }
+    }
+}
+
+// Records the next key combination. While it has focus it only waits for a key ("새 키를 누르세요 (Esc: 취소)").
+export component HotkeyBox inherits Rectangle {
+    in property <string> value; // shown text of the key, "" = not used
+    in property <string> message; // shown while capturing after an unusable key
+    in property <string> label;
+    // (key text, ctrl, alt, shift) -> true when the capture is over.
+    callback key(string, bool, bool, bool) -> bool;
+    callback capturing(bool);
+    width: 170px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.accent : Theme.control-border;
+    background: fs.has-focus ? Theme.capture-bg : Theme.bg;
+    accessible-role: text-input;
+    accessible-label: label;
+    accessible-value: t.text;
+    t := Text {
+        x: 9px;
+        width: parent.width - 18px;
+        height: parent.height;
+        vertical-alignment: center;
+        overflow: elide;
+        font-size: Theme.body;
+        text: fs.has-focus ? (message != "" ? message : "새 키를 누르세요 (Esc: 취소)") : (value == "" ? "사용 안 함" : value);
+        color: fs.has-focus || value == "" ? Theme.muted : Theme.text;
+    }
+    fs := FocusScope {
+        focus-gained => { root.capturing(true); }
+        focus-lost => { root.capturing(false); }
+        key-pressed(e) => {
+            if (e.text == Key.Tab || e.text == Key.Backtab) { return reject; }
+            if (root.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift)) { self.clear-focus(); }
+            accept
+        }
+    }
+}
+
+// A link-like line that opens a longer explanation under it.
+export component Details inherits VerticalLayout {
+    in property <string> closed-text: "자세히";
+    in property <string> open-text: "접기";
+    in property <string> body;
+    in-out property <bool> open;
+    spacing: 6px;
+    head := Rectangle {
+        height: 20px;
+        accessible-role: button;
+        accessible-label: open ? open-text : closed-text;
+        accessible-expandable: true;
+        accessible-expanded: open;
+        accessible-action-default => { open = !open; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 5px;
+            Text {
+                text: open ? open-text : closed-text;
+                color: Theme.accent;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            // The C# ▸/▾ as a drawn arrow: Pretendard has no such glyph.
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 8;
+                    viewbox-height: 8;
+                    commands: open ? "M 0 2 L 8 2 L 4 7 Z" : "M 2 0 L 7 4 L 2 8 Z";
+                    fill: Theme.accent;
+                }
+            }
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { open = !open; }
+        }
+        fs := FocusScope {
+            focus-on-click: false; // the TouchArea under it takes clicks
+            property <bool> kb;
+            focus-gained(r) => { kb = r == FocusReason.tab-navigation; }
+            focus-lost => { kb = false; }
+            key-pressed(e) => {
+                if (e.text == " " || e.text == Key.Return) { open = !open; return accept; }
+                reject
+            }
+            FocusRing { x: -4px; width: 140px; height: parent.height; border-radius: 4px; show: fs.kb && fs.has-focus; }
+        }
+    }
+    if open: Text { text: body; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+}

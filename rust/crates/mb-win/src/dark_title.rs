@@ -21,6 +21,27 @@ pub fn apply(hwnd: isize, dark: bool) -> bool {
     })
 }
 
+/// Windows "app mode" is dark (Settings > Personalization > Colors). Light when the value is missing.
+pub fn system_dark() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v = 1u32;
+    let mut size = 4u32;
+    // SAFETY: constant NUL-terminated names; `size` is the byte size of `v`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    rc.is_ok() && v == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

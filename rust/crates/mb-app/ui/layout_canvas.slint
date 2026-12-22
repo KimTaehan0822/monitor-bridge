@@ -1,0 +1,93 @@
+// Drag-and-drop monitor layout (C# LayoutCanvas). Monitors are drawn to scale in their PC's colour; Rust owns the
+// positions, snapping and overlap check, this only draws and reports the pointer.
+import { Theme } from "theme.slint";
+
+export struct Tile {
+    x: int, // virtual desktop pixels
+    y: int,
+    w: int,
+    h: int,
+    label: string,
+    size: string,
+    host: bool,
+    bad: bool, // overlaps another monitor
+}
+
+export component LayoutCanvas inherits Rectangle {
+    in property <[Tile]> tiles;
+    // Bounding box the view is fitted to (virtual pixels).
+    in property <int> min-x;
+    in property <int> min-y;
+    in property <int> max-x;
+    in property <int> max-y;
+    in property <string> empty-hint;
+    // Pointer in canvas pixels plus the current fit, so Rust can hit-test and convert.
+    callback press(float, float, float, float, float);
+    callback drag(float, float);
+    callback release();
+
+    // Leave room around the monitors so one can be dragged to any side (C# pad 0.35).
+    property <float> span-w: max(1, (max-x - min-x) * 1.7);
+    property <float> span-h: max(1, (max-y - min-y) * 1.7);
+    property <float> scale: min(root.width / 1px / span-w, root.height / 1px / span-h);
+    property <float> ox: root.width / 1px / 2 - (min-x + (max-x - min-x) / 2) * scale;
+    property <float> oy: root.height / 1px / 2 - (min-y + (max-y - min-y) / 2) * scale;
+
+    background: Theme.row;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+
+    ta := TouchArea {
+        mouse-cursor: self.pressed ? move : default;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.press(self.mouse-x / 1px, self.mouse-y / 1px, scale, ox, oy);
+            } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                root.release();
+            }
+        }
+        moved => { root.drag(self.mouse-x / 1px, self.mouse-y / 1px); }
+    }
+
+    for t in tiles: Rectangle {
+        x: (ox + t.x * scale) * 1px;
+        y: (oy + t.y * scale) * 1px;
+        width: t.w * scale * 1px;
+        height: t.h * scale * 1px;
+        border-radius: 5px;
+        border-width: t.bad ? 3px : 2px;
+        border-color: t.bad ? Theme.problem : t.host ? Theme.host-pc : Theme.receiver-pc;
+        background: (t.host ? Theme.host-pc : Theme.receiver-pc).with-alpha(0.18);
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            padding: 4px;
+            Text {
+                text: t.label;
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: t.size;
+                color: Theme.muted;
+                font-size: Theme.small;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+
+    if empty-hint != "": Text {
+        x: 12px;
+        y: parent.height - 28px;
+        width: parent.width - 24px;
+        text: empty-hint;
+        color: Theme.muted;
+        font-size: 12px;
+    }
+}

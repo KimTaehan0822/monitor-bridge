@@ -1,0 +1,29 @@
+// Colours from the UI design doc (2026-12-22-ui-redesign-design.md, "색과 글꼴"). Every window uses this.
+export global Theme {
+    in-out property <bool> dark: true;
+    out property <color> bg: dark ? #1a1f29 : #f4f6fa;
+    out property <color> strip: dark ? #141820 : #e9edf4;
+    out property <color> row: dark ? #222937 : #ffffff;
+    out property <color> row-border: dark ? #222937 : #e1e6ee;
+    out property <color> selected: dark ? #262e3c : #dde3ee;
+    out property <color> border: dark ? #2c3442 : #d5dbe5;
+    // Inputs and secondary buttons sit on rows, so they need an edge a step stronger than the row's.
+    out property <color> control-border: dark ? #3a4456 : #c9d0dc;
+    out property <color> text: dark ? #e6e9ef : #1c2330;
+    out property <color> muted: dark ? #8a93a5 : #6b7587;
+    out property <color> nav-text: dark ? #aab2c2 : #4a5466;
+    out property <color> accent: dark ? #4c8dff : #2f6fe0;
+    out property <color> on-accent: #ffffff;
+    out property <color> toggle-off: dark ? #4a5263 : #b3bac7;
+    // Light-theme ok/problem: darker shades of the same hues, 4.5:1 on the light rows.
+    out property <color> ok: dark ? #5fd38d : #1a7f45;
+    out property <color> problem: dark ? #ff7a6b : #c8372a;
+    // PC colours (connection map, monitor layout, transfer window): game PC grey, stream PC blue.
+    out property <color> host-pc: dark ? #c9d1e0 : #6b7587;
+    out property <color> receiver-pc: accent;
+    out property <color> capture-bg: dark ? #1d3357 : #e3ecfc;
+
+    out property <length> body: 13px;
+    out property <length> small: 11px;
+    out property <length> title: 17px;
+}
