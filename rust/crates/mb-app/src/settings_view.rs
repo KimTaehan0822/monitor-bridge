@@ -1291,7 +1291,7 @@ mod tests {
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let at = rx.local_addr().unwrap();
         std::thread::spawn(move || {
-            let mut b = [0u8; 64];
+            let mut b = [0u8; 512];
             while let Ok((n, from)) = rx.recv_from(&mut b) {
                 if mb_core::discovery::is_request(&b[..n]) {
                     let _ = rx.send_to(b"garbage", from);

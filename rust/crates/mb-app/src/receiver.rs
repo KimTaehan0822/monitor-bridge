@@ -381,7 +381,8 @@ fn answer_finders(sh: Arc<Shared>, sock: UdpSocket) {
             return;
         }
         match r {
-            Ok((n, from)) if discovery::is_request(&buf[..n]) => {
+            // Never more bytes out than in: no use for reflecting traffic at a forged address.
+            Ok((n, from)) if discovery::is_request(&buf[..n]) && reply.len() <= n => {
                 let _ = sock.send_to(&reply, from);
             }
             Ok(_) => {}
@@ -1008,6 +1009,7 @@ mod tests {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.send_to(b"hello?", ("127.0.0.1", fx.rx.side_ports().1)).unwrap(); // not a request: no answer, still running
+        s.send_to(b"MBFIND1\n", ("127.0.0.1", fx.rx.side_ports().1)).unwrap(); // unpadded: no answer
         s.send_to(mb_core::discovery::REQUEST, ("127.0.0.1", fx.rx.side_ports().1)).unwrap();
         let mut b = [0u8; 512];
         let (n, _) = s.recv_from(&mut b).unwrap();

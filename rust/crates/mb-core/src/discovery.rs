@@ -4,7 +4,20 @@
 use serde::{Deserialize, Serialize};
 
 // The receiving PCs answer on UDP at the configured port number (24850 by default).
-pub const REQUEST: &[u8] = b"MBFIND1\n";
+const PREFIX: &[u8] = b"MBFIND1\n";
+/// Padded with zeros so a reply is never larger than the request: a forged source address gains nothing.
+pub const REQUEST_LEN: usize = 256;
+pub const REQUEST: &[u8; REQUEST_LEN] = &{
+    let mut b = [0u8; REQUEST_LEN];
+    let mut i = 0;
+    while i < PREFIX.len() {
+        b[i] = PREFIX[i];
+        i += 1;
+    }
+    b
+};
+/// Longest `pc_id` and name kept from a reply.
+const MAX_CHARS: usize = 64;
 
 /// One receiving PC that answered; its address is where the reply came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +29,7 @@ pub struct Found {
 }
 
 pub fn is_request(b: &[u8]) -> bool {
-    b == REQUEST
+    b.len() >= REQUEST_LEN && b.starts_with(PREFIX)
 }
 
 /// The name starts as the computer name, like the PC table does for a found PC.
@@ -27,10 +40,18 @@ pub fn reply_bytes(pc_id: &str, build: &str) -> Vec<u8> {
     b
 }
 
-/// None for anything that is not a reply (never panics).
+/// None for anything that is not a reply (never panics). The name is cut to 64 characters without control
+/// characters, and is the `pc_id` when nothing is left; a `pc_id` longer than 64 or with control characters is refused.
 pub fn parse_reply(b: &[u8]) -> Option<Found> {
-    let f: Found = serde_json::from_slice(b).ok()?;
-    (!f.pc_id.is_empty()).then_some(f)
+    let mut f: Found = serde_json::from_slice(b).ok()?;
+    if f.pc_id.is_empty() || f.pc_id.chars().count() > MAX_CHARS || f.pc_id.chars().any(char::is_control) {
+        return None;
+    }
+    f.name = f.name.chars().filter(|c| !c.is_control()).take(MAX_CHARS).collect::<String>().trim().to_string();
+    if f.name.is_empty() {
+        f.name = f.pc_id.clone();
+    }
+    Some(f)
 }
 
 #[cfg(test)]
@@ -53,6 +74,31 @@ mod tests {
             assert_eq!(parse_reply(b), None, "{:?}", String::from_utf8_lossy(b));
         }
         assert!(!is_request(b"MBFIND2\n"));
+        assert!(!is_request(b"MBFIND1\n"), "unpadded: a reply would be larger");
         assert!(!is_request(b"{\"pcId\":\"a\"}"));
+    }
+
+    #[test]
+    fn request_is_padded_and_never_smaller_than_a_reply() {
+        assert_eq!(REQUEST.len(), 256);
+        assert!(REQUEST.starts_with(b"MBFIND1\n") && REQUEST[8..].iter().all(|&b| b == 0));
+        assert!(is_request(REQUEST));
+        assert!(!is_request(&REQUEST[..255]));
+        let long = "P".repeat(MAX_CHARS);
+        assert!(reply_bytes(&long, "1.0.0+20261223.0100").len() <= REQUEST.len());
+    }
+
+    #[test]
+    fn parse_reply_cleans_the_name_and_checks_the_pc_id() {
+        let reply = |id: &str, name: &str| serde_json::to_vec(&Found { pc_id: id.into(), name: name.into(), build: "b".into() }).unwrap();
+        let f = parse_reply(&reply("PC1", &"가".repeat(100))).unwrap();
+        assert_eq!(f.name.chars().count(), 64);
+        assert_eq!(parse_reply(&reply("PC1", "a\u{0}b\nc\u{1b}")).unwrap().name, "abc");
+        assert_eq!(parse_reply(&reply("PC1", "\r\n\t")).unwrap().name, "PC1", "nothing left: the pc_id");
+        assert_eq!(parse_reply(&reply("PC1", "")).unwrap().name, "PC1");
+        assert!(parse_reply(&reply(&"P".repeat(64), "n")).is_some());
+        assert_eq!(parse_reply(&reply(&"P".repeat(65), "n")), None);
+        assert_eq!(parse_reply(&reply("P\nC", "n")), None);
+        assert_eq!(parse_reply(&reply("P\u{7f}C", "n")), None);
     }
 }
