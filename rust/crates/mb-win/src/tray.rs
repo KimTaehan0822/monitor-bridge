@@ -272,6 +272,20 @@ pub fn foreground() -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize
 }
 
+/// The taskbar and the tray overflow area: clicking the icon can hand the foreground back to them for a moment,
+/// which must not count as "clicked elsewhere".
+pub fn is_shell_tray(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GA_ROOT};
+    // SAFETY: reads a class name; a stale handle just gives an empty name.
+    let class = unsafe {
+        let root = GetAncestor(HWND(hwnd as *mut _), GA_ROOT);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(root, &mut buf);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    };
+    matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland")
+}
+
 /// Brings a window to the front (C# `Form.Activate`).
 pub fn bring_to_front(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};

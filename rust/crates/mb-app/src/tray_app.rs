@@ -243,10 +243,11 @@ pub(crate) fn theme_name(t: ThemeChoice) -> &'static str {
 }
 
 /// Fills the tray menu (C# `ContextMenuStrip.Opening`); returns what each item does.
-/// The tray menu closes when the foreground is none of: the menu, the tray's own window, whatever had it when the
-/// menu opened. 0 (no foreground, e.g. mid-switch) never closes it.
-pub(crate) fn menu_close_due(fg: isize, menu: isize, tray: isize, at_open: isize) -> bool {
-    fg != 0 && fg != menu && fg != tray && fg != at_open
+/// The tray menu closes once another app's window has the foreground (a click into it, Alt+Tab). The menu, our
+/// tray window, the taskbar (it takes the foreground back around the icon click) and "nobody" never close it, and
+/// nothing closes it in the first 300 ms while Windows settles the activation.
+pub(crate) fn menu_close_due(fg_is_ours_or_shell: bool, since_open: Duration) -> bool {
+    !fg_is_ours_or_shell && since_open >= Duration::from_millis(300)
 }
 
 pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
@@ -796,6 +797,8 @@ impl App {
             }
         });
         ui.window().set_position(PhysicalPosition::new(x, y));
+        // Size it from its content before it is shown; otherwise it opens as a thin unpainted strip.
+        ui.window().set_size(slint::LogicalSize::new(300.0, ui.get_natural_height()));
         if let Err(e) = ui.show() {
             return log::error(&format!("tray menu: {e}"));
         }
@@ -814,8 +817,7 @@ impl App {
     /// opens, which closed the menu before it was ever seen.
     fn watch_menu(&mut self, id: u64, menu_hwnd: isize) {
         let tray_hwnd = self.tray.hwnd();
-        // If Windows refused us the foreground, the taskbar keeps it; only a change away from it then means a click elsewhere.
-        let at_open = mb_win::tray::foreground();
+        let opened = Instant::now();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
             post(move |app| {
@@ -824,7 +826,8 @@ impl App {
                     return;
                 }
                 let fg = mb_win::tray::foreground();
-                if menu_close_due(fg, menu_hwnd, tray_hwnd, at_open) {
+                let ours_or_shell = fg == 0 || fg == menu_hwnd || fg == tray_hwnd || mb_win::tray::is_shell_tray(fg);
+                if menu_close_due(ours_or_shell, opened.elapsed()) {
                     app.close_menu();
                 }
             })
@@ -1093,13 +1096,11 @@ impl TrayApp {
 mod tests {
     #[test]
     fn menu_stays_open_until_another_window_takes_the_foreground() {
-        let (menu, tray, taskbar, game) = (10, 20, 30, 40);
-        assert!(!menu_close_due(menu, menu, tray, tray)); // the menu has it
-        assert!(!menu_close_due(tray, menu, tray, tray)); // still on our tray window right after the click
-        assert!(!menu_close_due(taskbar, menu, tray, taskbar)); // Windows refused the switch: nothing changed yet
-        assert!(!menu_close_due(0, menu, tray, tray)); // mid-switch
-        assert!(menu_close_due(game, menu, tray, tray)); // clicked into the game
-        assert!(menu_close_due(game, menu, tray, taskbar));
+        let ms = Duration::from_millis;
+        assert!(!menu_close_due(true, ms(1000))); // menu, tray window, taskbar or nobody: stays
+        assert!(!menu_close_due(false, ms(100))); // activation still settling right after it opened
+        assert!(menu_close_due(false, ms(300))); // another app took the foreground
+        assert!(menu_close_due(false, ms(5000)));
     }
 
     use super::*;
