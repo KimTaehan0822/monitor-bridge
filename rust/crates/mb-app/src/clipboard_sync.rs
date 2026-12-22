@@ -441,9 +441,14 @@ impl ClipboardSync {
             }
             Message::FileListOffer { id, count, total_bytes, ref first_name } => {
                 // The game PC tells the other new-build receivers what this one copied (a receiver has no others).
-                let relayed = Message::RelayedOffer { from_pc_id: from.into(), id, count, total_bytes, first_name: first_name.clone() };
-                for (_, c, _) in self.inner.routes.links().into_iter().filter(|(id, _, new)| *new && id != from) {
-                    let _ = c.send(relayed.clone());
+                // Only a new-build, named sender: an older build has no file port to fetch from, and "" is unnamed
+                // (on a receiver, "" is the game PC itself).
+                let links = self.inner.routes.links();
+                if !from.is_empty() && links.iter().any(|(id, _, new)| *new && id == from) {
+                    let relayed = Message::RelayedOffer { from_pc_id: from.into(), id, count, total_bytes, first_name: first_name.clone() };
+                    for (_, c, _) in links.into_iter().filter(|(id, _, new)| *new && id != from) {
+                        let _ = c.send(relayed.clone());
+                    }
                 }
                 let _ = self.file_q.send(FileJob::Msg(from.into(), m));
             }
@@ -464,8 +469,14 @@ impl ClipboardSync {
     }
 
     /// A file link another receiver opened to this PC; runs it here until it ends (call on the link's own thread).
+    /// Only a receiver of the game PC's PC list (not the game PC, the list's first entry) may link here.
     pub fn on_file_link(&self, link: FileLink) {
         let pc = link.pc_id.clone();
+        let known = !pc.is_empty() && lock(&self.inner.routes.pcs).iter().skip(1).any(|p| p.pc_id == pc);
+        if !known {
+            log::info(&format!("file link from {pc:?}: not a receiver in the PC list; closed"));
+            return link.close();
+        }
         self.inner.routes.run_link(pc, Arc::new(link), None);
     }
 
@@ -930,6 +941,10 @@ mod tests {
             links::open("127.0.0.1", p, "pw", false)
         }));
         *rx1_sync.lock().unwrap() = Some(rx1.sync.clone());
+        // RX1 knows RX2 from the PC list (here both ends have this computer's name, as LinkHello says).
+        let mut list = pcs();
+        list[2].pc_id = mb_win::monitors::computer_name();
+        rx1.sync.set_pcs(list);
         assert_eq!(offer.first_name, "편집본.mp4");
         let dest = rx2.dir.join("받은 곳");
         std::fs::create_dir_all(&dest).unwrap();
@@ -964,6 +979,42 @@ mod tests {
         wait_for("second notice", || (unreachable() == 2).then_some(()));
         assert_eq!(opened.load(SeqCst), 2);
         assert_eq!(UNREACHABLE, "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.");
+    }
+
+    #[test]
+    fn old_build_offer_is_not_relayed() {
+        let (game, old, new1, new2) = (side("송출컴"), side("게임컴"), side("게임컴"), side("게임컴"));
+        connect(&game, "OLD", &old, false);
+        connect(&game, "NEW1", &new1, true);
+        connect(&game, "NEW2", &new2, true);
+        let file = |s: &Side, name: &str| {
+            let p = s.dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            s.clip.copy(ClipContent::Files(vec![p]));
+        };
+        file(&old, "old.txt");
+        wait_for("the game PC has it", || offer_of(&game).filter(|o| o.first_name == "old.txt"));
+        file(&new1, "new.txt"); // a new build's offer still goes round
+        wait_for("relayed", || new2.sync.pending().filter(|(pc, o)| pc == "NEW1" && o.first_name == "new.txt"));
+        assert!(!new2.got.lock().unwrap().iter().any(|m| matches!(m, Message::RelayedOffer { from_pc_id, .. } if from_pc_id == "OLD")), "an older build has no file port to fetch from");
+        // An unnamed link ("") is never relayed either.
+        game.sync.on_message("", Message::FileListOffer { id: [5; 16], count: 1, total_bytes: 1, first_name: "x".into() });
+        thread::sleep(Duration::from_millis(300));
+        assert!(!new2.got.lock().unwrap().iter().any(|m| matches!(m, Message::RelayedOffer { from_pc_id, .. } if from_pc_id.is_empty())));
+    }
+
+    #[test]
+    fn file_link_from_unknown_pc_is_closed() {
+        quiet_log();
+        let rx = side("게임컴");
+        rx.sync.set_pcs(pcs()); // this computer's name is not in it
+        let s = rx.sync.clone();
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let l = links::listen(lo, 0, "pw", false, Arc::new(AuthLimiter::new(5, Duration::from_secs(180))), move |link| s.on_file_link(link)).unwrap();
+        let mine = links::open("127.0.0.1", l.port(), "pw", false).expect("handshake passes");
+        let start = Instant::now();
+        mine.run(|_| {}); // returns once the other end hangs up
+        assert!(start.elapsed() < Duration::from_secs(10), "closed at once, not by the idle timer");
     }
 
     /// Kills the C# peer when the test ends, even by a failed assert.

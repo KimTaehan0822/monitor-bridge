@@ -993,12 +993,6 @@ impl HostService {
         lock(&self.sh.links).iter().filter_map(|l| Some((l.pc_id.clone()?, l.conn.clone(), l.new_build))).collect()
     }
 
-    /// Sends to that PC's link; false when it is not connected.
-    #[allow(dead_code)] // for the per-PC clipboard and files (task 6)
-    pub fn send_to(&self, pc_id: &str, m: Message) -> bool {
-        let conn = lock(&self.sh.links).iter().find(|l| l.pc_id.as_deref() == Some(pc_id)).map(|l| l.conn.clone());
-        conn.is_some_and(|c| c.send(m).is_ok())
-    }
 
     /// Each PC of the table (one per endpoint) with how it is doing, for the settings window.
     #[allow(dead_code)] // for the settings window's PC table (task 8)
@@ -1605,8 +1599,9 @@ pub(crate) mod tests {
         assert_eq!(l.monitors.len(), 4, "{:?}", l.monitors);
         assert_eq!(fx.host.connections().len(), 3);
         assert!(fx.host.connections().iter().all(|(id, _)| id.is_some()));
-        assert!(fx.host.send_to("RX2", Message::Highlight));
-        r2.wait("send_to reaches that PC only", |m| *m == Message::Highlight);
+        let (_, rx2, _) = fx.host.named_links().into_iter().find(|(id, _, _)| id == "RX2").expect("RX2 is named");
+        rx2.send(Message::Highlight).unwrap();
+        r2.wait("RX2's link reaches that PC only", |m| *m == Message::Highlight);
         assert!(!r1.has(|m| *m == Message::Highlight) && !r3.has(|m| *m == Message::Highlight));
         let seen = drain(&fx.events, 200);
         assert!(seen.contains(&Ev::Status(HostStatus::Connected)), "{seen:?}");
