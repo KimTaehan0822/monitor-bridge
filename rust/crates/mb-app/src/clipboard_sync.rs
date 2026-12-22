@@ -171,6 +171,14 @@ impl Routes {
                 Some(a) => (me.opener.as_ref().expect("checked"))(&a).map_err(|e| format!("{a}: {e:?}")),
                 None => Err("no address".to_string()),
             };
+            // Another PC at that address now (DHCP moved it): not the PC the files are on.
+            let link = link.and_then(|l| {
+                if l.pc_id == to {
+                    return Ok(l);
+                }
+                l.close();
+                Err(format!("answered as {}", l.pc_id))
+            });
             match link {
                 Ok(l) => me.run_link(to, Arc::new(l), Some(first)),
                 Err(e) => {
@@ -962,20 +970,29 @@ mod tests {
     }
 
     fn pcs() -> Vec<PcEntry> {
+        pcs_with("RX1")
+    }
+
+    fn pcs_with(rx1_id: &str) -> Vec<PcEntry> {
         let e = |id: &str, name: &str, address: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: String::new(), address: address.into() };
-        vec![e("GAME", "게임컴", ""), e("RX1", "편집 PC", "10.0.0.7"), e("RX2", "채팅 PC", "10.0.0.8")]
+        vec![e("GAME", "게임컴", ""), e(rx1_id, "편집 PC", "10.0.0.7"), e("RX2", "채팅 PC", "10.0.0.8")]
     }
 
     /// Game PC with two receivers; RX1 copies a file and RX2 has its relayed offer.
     fn three(rx2_opener: Box<Opener>) -> (Side, Side, Side, FileListOffer) {
+        three_with("RX1", rx2_opener)
+    }
+
+    /// `three` with RX1 named `rx1_id` (this computer's name, for a real file link: LinkHello must match).
+    fn three_with(rx1_id: &str, rx2_opener: Box<Opener>) -> (Side, Side, Side, FileListOffer) {
         let (game, rx1, rx2) = (side("송출컴"), side("게임컴"), side_with("게임컴", Some(rx2_opener)));
-        connect(&game, "RX1", &rx1, true);
+        connect(&game, rx1_id, &rx1, true);
         connect(&game, "RX2", &rx2, true);
-        rx2.sync.set_pcs(pcs()); // the game PC's PcList
+        rx2.sync.set_pcs(pcs_with(rx1_id)); // the game PC's PcList
         let src = rx1.dir.join("편집본.mp4");
         std::fs::write(&src, b"edited video").unwrap();
         rx1.clip.copy(ClipContent::Files(vec![src]));
-        let offer = wait_for("relayed offer", || rx2.sync.pending().filter(|(pc, _)| pc == "RX1").map(|(_, o)| o));
+        let offer = wait_for("relayed offer", || rx2.sync.pending().filter(|(pc, _)| pc == rx1_id).map(|(_, o)| o));
         (game, rx1, rx2, offer)
     }
 
@@ -995,13 +1012,15 @@ mod tests {
         let p = port.port();
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
         let a = asked.clone();
-        let (game, rx1, rx2, offer) = three(Box::new(move |address| {
+        // Both ends have this computer's name, as LinkHello says.
+        let me = mb_win::monitors::computer_name();
+        let (game, rx1, rx2, offer) = three_with(&me, Box::new(move |address| {
             a.lock().unwrap().push(address.to_string());
             links::open("127.0.0.1", p, "pw", false)
         }));
         *rx1_sync.lock().unwrap() = Some(rx1.sync.clone());
-        // RX1 knows RX2 from the PC list (here both ends have this computer's name, as LinkHello says).
-        let mut list = pcs();
+        // RX1 knows RX2 from the PC list.
+        let mut list = pcs_with(&me);
         list[2].pc_id = mb_win::monitors::computer_name();
         rx1.sync.set_pcs(list);
         assert_eq!(offer.first_name, "편집본.mp4");
@@ -1038,6 +1057,28 @@ mod tests {
         wait_for("second notice", || (unreachable() == 2).then_some(()));
         assert_eq!(opened.load(SeqCst), 2);
         assert_eq!(UNREACHABLE, "두 PC가 직접 연결되지 않아요. 방화벽에서 Monitor Bridge를 허용해 주세요.");
+    }
+
+    #[test]
+    fn direct_link_to_another_pc_at_that_address_is_closed() {
+        quiet_log();
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (tx, got) = mpsc::channel();
+        let port = links::listen(lo, 0, "pw", false, Arc::new(AuthLimiter::new(5, Duration::from_secs(180))), move |l| {
+            let _ = tx.send(());
+            l.run(|_| {}); // stays open until the opener closes it
+        })
+        .unwrap();
+        let p = port.port();
+        // The PC list says RX1 is there, but the PC that answers says it is this computer (an address moved).
+        let (_game, _rx1, rx2, _) = three(Box::new(move |_| links::open("127.0.0.1", p, "pw", false)));
+        let dest = rx2.dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        rx2.sync.paste_into(&dest, |_, _| true);
+        got.recv_timeout(Duration::from_secs(10)).expect("the link was opened");
+        wait_for("notice", || rx2.notices.lock().unwrap().iter().any(|n| n == UNREACHABLE).then_some(()));
+        assert!(rx2.sync.inner.routes.direct("RX1").is_none(), "not kept as RX1's link");
+        drop(port);
     }
 
     #[test]
