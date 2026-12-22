@@ -4,6 +4,16 @@
 use crate::sys::*;
 use mb_core::layout::monitor_info::MonitorInfo;
 
+/// This PC's id on the shared desktop: the NetBIOS name, as C# `Environment.MachineName`.
+pub fn computer_name() -> String {
+    let mut buf = [0u16; 64];
+    let mut len = buf.len() as u32;
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) } == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
 /// Read-only: lists monitors ordered by position, like the C# build.
 pub fn get(pc_id: &str) -> Vec<MonitorInfo> {
     struct Ctx {
@@ -42,6 +52,15 @@ pub fn get(pc_id: &str) -> Vec<MonitorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_name_is_the_machine_name() {
+        let n = computer_name();
+        assert!(!n.is_empty());
+        if let Ok(env) = std::env::var("COMPUTERNAME") {
+            assert!(n.eq_ignore_ascii_case(&env));
+        }
+    }
 
     #[test]
     fn lists_this_pc() {

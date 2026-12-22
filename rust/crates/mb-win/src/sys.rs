@@ -155,6 +155,7 @@ extern "system" {
     pub fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     pub fn GetTickCount() -> u32;
     pub fn GetLastError() -> u32;
+    pub fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
 }
 
 #[link(name = "shcore")]

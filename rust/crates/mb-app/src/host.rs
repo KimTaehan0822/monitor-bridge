@@ -20,7 +20,6 @@ use mb_win::injector::{InputSink, RealWin32Input, SendInputSink, Win32Input};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -134,6 +133,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 type Callback<T> = OnceLock<Box<dyn Fn(T) + Send + Sync>>;
 
 struct LayoutState {
+    /// The current arrangement (`None` before `start`).
+    current: Option<VirtualLayout>,
     placements: Vec<Placement>,
     remote: Vec<MonitorInfo>,
     missing_notified: HashSet<String>,
@@ -143,7 +144,6 @@ struct Shared {
     cfg: Arc<AppConfig>,
     notify: Box<dyn Fn(&str) + Send + Sync>,
     desktop: Arc<dyn Desktop>,
-    config_path: PathBuf,
     pc_id: String,
     /// For threads other than the hook thread (which keeps its own copy in `HookState`).
     hooks: Mutex<Option<Arc<dyn HookSource>>>,
@@ -160,6 +160,7 @@ struct Shared {
     on_peer_build: Callback<String>,
     on_message: Callback<Message>,
     on_ripple: Callback<(i32, i32)>,
+    on_placements_changed: Callback<Vec<Placement>>,
 }
 
 fn fire<T>(cb: &Callback<T>, v: T) {
@@ -193,7 +194,8 @@ impl Shared {
         layout.monitors.iter().any(|m| m.info.pc_id == self.pc_id)
     }
 
-    /// Rebuilds the layout from current monitors and saved placements; persists placements for new monitors.
+    /// Rebuilds the layout from current monitors and saved placements; reports the placements (new monitors
+    /// included) so the tray can save them. The host never writes the config itself.
     fn apply_layout(self: &Arc<Self>, placements: Option<Vec<Placement>>) {
         let mut ls = lock(&self.layout);
         if let Some(p) = placements {
@@ -209,11 +211,8 @@ impl Shared {
             (self.notify)(&format!("모니터 {}대가 보이지 않아요. 다시 켜지면 원래 자리로 돌아와요.", missing.len()));
         }
         ls.missing_notified = missing_keys;
-        let mut cfg = (*self.cfg).clone();
-        cfg.placements = ls.placements.clone();
-        if let Err(e) = cfg.save(&self.config_path, &mb_win::dpapi::Dpapi) {
-            log::error(&format!("config save failed: {e}"));
-        }
+        fire(&self.on_placements_changed, ls.placements.clone());
+        ls.current = Some(layout.clone());
         // The router needs a monitor of this PC (it expects one); without it keep the old layout.
         if self.has_host_monitor(&layout) {
             self.invoke(move || {
@@ -656,23 +655,20 @@ impl HostService {
     /// The real thing: hooks the keyboard and mouse on `start`. Never call from a test.
     pub fn new(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>) -> HostService {
         let desktop = Arc::new(RealDesktop { win: RealWin32Input, local: SendInputSink::real() });
-        Self::with(cfg, notify, desktop, Box::new(real_hooks), AppConfig::default_path())
+        Self::with(cfg, notify, desktop, Box::new(real_hooks))
     }
 
-    /// `config_path`: where placements are saved when monitors change.
-    pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, desktop: Arc<dyn Desktop>, hooks: HookFactory, config_path: PathBuf) -> HostService {
+    pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, desktop: Arc<dyn Desktop>, hooks: HookFactory) -> HostService {
         let placements = cfg.placements.clone();
         let sh = Shared {
             cfg,
             notify,
             desktop,
-            config_path,
-            // C# Environment.MachineName.
-            pc_id: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            pc_id: mb_win::monitors::computer_name(),
             hooks: Mutex::new(None),
             conn: Mutex::new(None),
             handshaking: Mutex::new(None),
-            layout: Mutex::new(LayoutState { placements, remote: Vec::new(), missing_notified: HashSet::new() }),
+            layout: Mutex::new(LayoutState { current: None, placements, remote: Vec::new(), missing_notified: HashSet::new() }),
             locked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop_loops: Mutex::new(Vec::new()),
@@ -681,6 +677,7 @@ impl HostService {
             on_peer_build: OnceLock::new(),
             on_message: OnceLock::new(),
             on_ripple: OnceLock::new(),
+            on_placements_changed: OnceLock::new(),
         };
         HostService { sh: Arc::new(sh), factory: Mutex::new(Some(hooks)) }
     }
@@ -705,13 +702,22 @@ impl HostService {
     pub fn on_ripple(&self, cb: impl Fn((i32, i32)) + Send + Sync + 'static) {
         let _ = self.sh.on_ripple.set(Box::new(cb));
     }
+    /// Placements changed (monitors came or went, or `apply_layout`): the tray merges them into its config and saves.
+    pub fn on_placements_changed(&self, cb: impl Fn(Vec<Placement>) + Send + Sync + 'static) {
+        let _ = self.sh.on_placements_changed.set(Box::new(cb));
+    }
 
     /// Installs the hooks and starts one connect loop per peer. Only the first call does anything.
     pub fn start(&self, locked: bool) {
         let Some(factory) = lock(&self.factory).take() else { return };
         let hooks = factory();
         *lock(&self.sh.hooks) = Some(hooks.clone());
-        let layout = self.sh.build_layout(&lock(&self.sh.layout));
+        let layout = {
+            let mut ls = lock(&self.sh.layout);
+            let l = self.sh.build_layout(&ls);
+            ls.current = Some(l.clone());
+            l
+        };
         let (x, y) = self.sh.desktop.cursor_pos();
         let (sh, h) = (self.sh.clone(), hooks.clone());
         hooks.invoke(Box::new(move || {
@@ -781,6 +787,12 @@ impl HostService {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
         self.sh.desktop.restore_cursor();
+    }
+
+    /// The current arrangement, stream PC monitors included (C# `Layout`); `None` before `start`.
+    /// Takes only the layout lock, which hook callbacks never take.
+    pub fn layout(&self) -> Option<VirtualLayout> {
+        lock(&self.sh.layout).current.clone()
     }
 
     pub fn connection(&self) -> Option<Arc<PeerConnection>> {
@@ -932,6 +944,7 @@ mod tests {
         Notify(String),
         Msg(Message),
         Build(String),
+        Placements(Vec<Placement>),
     }
 
     struct Fx {
@@ -961,13 +974,11 @@ mod tests {
         let hooks = FakeHooks::new();
         let desktop = Arc::new(FakeDesktop { calls: Mutex::new(Vec::new()) });
         let (t, h) = (tx.clone(), hooks.clone());
-        let path = std::env::temp_dir().join(format!("mb-app-host-test-{}-{port}.json", std::process::id()));
         let host = HostService::with(
             Arc::new(cfg),
             Box::new(move |s| send(&t, Ev::Notify(s.into()))),
             desktop.clone(),
             Box::new(move || h as Arc<dyn HookSource>),
-            path,
         );
         let t = tx.clone();
         host.on_status(move |s| send(&t, Ev::Status(s)));
@@ -975,6 +986,8 @@ mod tests {
         host.on_message(move |m| send(&t, Ev::Msg(m)));
         let t = tx.clone();
         host.on_peer_build(move |b| send(&t, Ev::Build(b)));
+        let t = tx.clone();
+        host.on_placements_changed(move |p| send(&t, Ev::Placements(p)));
         host.start(false);
         Fx { host, hooks, desktop, events }
     }
@@ -1166,6 +1179,20 @@ mod tests {
         fx.hooks.run(|| ());
         let calls = fx.desktop.calls();
         assert!(calls.ends_with(&["set 100,100".to_string(), "restore".to_string()]), "{calls:?}");
+        fx.host.stop();
+    }
+
+    #[test]
+    fn placements_go_to_the_callback_and_layout() {
+        // No server: the port is closed, so the host only retries quietly.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let fx = start_host(port, "pw", false);
+        let key = format!(r"{}/\\.\DISPLAY1", mb_win::monitors::computer_name());
+        let moved = vec![Placement { key: key.clone(), x: 5, y: 7 }];
+        fx.host.apply_layout(Some(moved.clone()));
+        wait_for(&fx.events, 5, |e| *e == Ev::Placements(moved.clone()));
+        let l = fx.host.layout().expect("layout after start");
+        assert_eq!(l.monitors.iter().map(|m| (m.info.key(), m.x, m.y)).collect::<Vec<_>>(), vec![(key, 5, 7)]);
         fx.host.stop();
     }
 
