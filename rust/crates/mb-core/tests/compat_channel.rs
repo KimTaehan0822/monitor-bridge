@@ -2,7 +2,7 @@
 
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel, MAX_FRAME};
-use mb_core::protocol::messages::Message;
+use mb_core::protocol::messages::{Message, PcEntry};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
@@ -186,6 +186,43 @@ fn rust_peer_connection_talks_to_csharp_peer_connection() {
     assert_eq!(got.recv_timeout(Duration::from_secs(10)).unwrap(), key);
     conn.send_bulk(image.clone()).unwrap(); // more than one fragment
     assert!(got.recv_timeout(Duration::from_secs(10)).unwrap() == image, "bulk echo differs");
+
+    conn.close();
+    run.join().unwrap();
+}
+
+/// The C# side skips types 26-31 and stays connected: it echoes the `Key`s sent after them.
+#[test]
+fn compat_old_peer_ignores_new_messages() {
+    let (_child, mut out) = spawn_peer(&["serve", "0", "pw"], false);
+    let ready = line(&mut out);
+    let port: u16 = ready.strip_prefix("READY ").unwrap_or_else(|| panic!("serve said {ready:?}")).parse().unwrap();
+    let ch = SecureChannel::connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), "pw", false).unwrap();
+    assert_eq!(line(&mut out), "AUTH_OK");
+    let conn = PeerConnection::new(ch, Duration::from_secs(2), Duration::from_secs(6));
+    let (tx, got) = mpsc::channel();
+    let run = {
+        let conn = conn.clone();
+        thread::spawn(move || conn.run(|m| tx.send(m).unwrap()))
+    };
+
+    let pc = || "stream".to_string();
+    for m in [
+        Message::PcList(vec![PcEntry { pc_id: pc(), name: "방송 PC".into(), hotkey: String::new() }]),
+        Message::SwitchRequest { pc_id: pc() },
+        Message::ActivePc { pc_id: pc() },
+        Message::RelayedOffer { from_pc_id: pc(), id: [7; 16], count: 1, total_bytes: 2, first_name: "a.txt".into() },
+        Message::LinkHello { pc_id: pc(), build: "0.8.0".into() },
+        Message::PeerName { pc_id: pc() },
+    ] {
+        conn.send(m).unwrap();
+    }
+    // Twice, so the link is shown to survive past the first reply.
+    for scan_code in [0x1E, 0x1F] {
+        let key = Message::Key { scan_code, extended: false, down: true, vk: 0 };
+        conn.send(key.clone()).unwrap();
+        assert_eq!(got.recv_timeout(Duration::from_secs(10)).unwrap(), key);
+    }
 
     conn.close();
     run.join().unwrap();

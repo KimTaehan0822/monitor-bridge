@@ -1,6 +1,6 @@
 //! Binary wire format: one type byte, then the fields in declaration order (C# `MessageCodec`).
 
-use super::messages::{HotkeyConfig as HkConfig, HotkeyRequest as HkRequest, Message, MouseButtonKind};
+use super::messages::{HotkeyConfig as HkConfig, HotkeyRequest as HkRequest, Message, MouseButtonKind, PcEntry};
 use super::wire::{Reader, Writer};
 pub use super::wire::DecodeError;
 use crate::layout::monitor_info::MonitorInfo;
@@ -45,6 +45,18 @@ pub fn encode(m: &Message) -> Vec<u8> {
         HotkeyConfig(c) => { w.u8(23); w.string(&c.lock); w.string(&c.quick); }
         HotkeyRequest(r) => { w.u8(24); w.bool(r.quick); }
         PeerState { locked, remote } => { w.u8(25); w.bool(*locked); w.bool(*remote); }
+        PcList(list) => {
+            w.u8(26);
+            w.i32(list.len() as i32);
+            for p in list { w.string(&p.pc_id); w.string(&p.name); w.string(&p.hotkey); }
+        }
+        SwitchRequest { pc_id } => { w.u8(27); w.string(pc_id); }
+        ActivePc { pc_id } => { w.u8(28); w.string(pc_id); }
+        RelayedOffer { from_pc_id, id, count, total_bytes, first_name } => {
+            w.u8(29); w.string(from_pc_id); w.raw(id); w.i32(*count); w.i64(*total_bytes); w.string(first_name);
+        }
+        LinkHello { pc_id, build } => { w.u8(30); w.string(pc_id); w.string(build); }
+        PeerName { pc_id } => { w.u8(31); w.string(pc_id); }
         Unknown(t) => w.u8(*t),
     }
     w.0
@@ -79,6 +91,12 @@ pub fn decode(data: &[u8]) -> Result<Message, DecodeError> {
         23 => HotkeyConfig(HkConfig { lock: r.string()?, quick: r.string()? }),
         24 => HotkeyRequest(HkRequest { quick: r.bool()? }),
         25 => PeerState { locked: r.bool()?, remote: r.bool()? },
+        26 => PcList(read_pcs(&mut r)?),
+        27 => SwitchRequest { pc_id: r.string()? },
+        28 => ActivePc { pc_id: r.string()? },
+        29 => RelayedOffer { from_pc_id: r.string()?, id: r.guid()?, count: r.i32()?, total_bytes: r.i64()?, first_name: r.string()? },
+        30 => LinkHello { pc_id: r.string()?, build: r.string()? },
+        31 => PeerName { pc_id: r.string()? },
         // A newer build: skip it instead of dropping the link (and with it mouse and keyboard).
         t => Unknown(t),
     })
@@ -104,6 +122,13 @@ fn read_monitors(r: &mut Reader) -> Result<Vec<MonitorInfo>, DecodeError> {
             width: r.i32()?, height: r.i32()?, os_x: r.i32()?, os_y: r.i32()?, scale: r.f64()?,
         }))
         .collect()
+}
+
+fn read_pcs(r: &mut Reader) -> Result<Vec<PcEntry>, DecodeError> {
+    let n = r.i32()?;
+    // The game PC and up to 3 receivers today; 8 leaves room.
+    if !(0..=8).contains(&n) { return Err(DecodeError::Invalid("Bad PC count")); }
+    (0..n).map(|_| Ok(PcEntry { pc_id: r.string()?, name: r.string()?, hotkey: r.string()? })).collect()
 }
 
 #[cfg(test)]
@@ -147,7 +172,38 @@ mod tests {
             FileOfferEnd(ID),
             FileCancel(ID),
             Ping,
+            PcList(vec![]),
+            PcList(vec![entry("game", ""), entry("송출", "Ctrl+Alt+D1")]),
+            PcList(vec![entry("a", ""); 8]),
+            SwitchRequest { pc_id: "stream".into() },
+            SwitchRequest { pc_id: String::new() },
+            ActivePc { pc_id: "stream".into() },
+            RelayedOffer { from_pc_id: "stream".into(), id: ID, count: 3, total_bytes: 74_732_929_434, first_name: "녹화.mkv".into() },
+            LinkHello { pc_id: "stream".into(), build: "0.8.0".into() },
+            PeerName { pc_id: "stream".into() },
         ]
+    }
+
+    fn entry(pc: &str, hotkey: &str) -> PcEntry { PcEntry { pc_id: pc.into(), name: "방송 PC".into(), hotkey: hotkey.into() } }
+
+    #[test]
+    fn new_type_numbers_and_field_order() {
+        let e = PcEntry { pc_id: "a".into(), name: "b".into(), hotkey: "c".into() };
+        assert_eq!(encode(&Message::PcList(vec![e])), [26, 1, 0, 0, 0, 1, b'a', 1, b'b', 1, b'c']);
+        let s = || "a".to_string();
+        assert_eq!(encode(&Message::SwitchRequest { pc_id: s() }), [27, 1, b'a']);
+        assert_eq!(encode(&Message::ActivePc { pc_id: s() }), [28, 1, b'a']);
+        let offer = Message::RelayedOffer { from_pc_id: s(), id: ID, count: 2, total_bytes: 3, first_name: "b".into() };
+        let want = [&[29, 1, b'a'][..], &ID, &[2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, b'b']].concat();
+        assert_eq!(encode(&offer), want);
+        assert_eq!(encode(&Message::LinkHello { pc_id: s(), build: "b".into() }), [30, 1, b'a', 1, b'b']);
+        assert_eq!(encode(&Message::PeerName { pc_id: s() }), [31, 1, b'a']);
+    }
+
+    #[test]
+    fn bad_pc_list_counts_are_errors() {
+        assert!(decode(&encode(&Message::PcList(vec![entry("a", ""); 9]))).is_err());
+        assert!(decode(&[26, 0xff, 0xff, 0xff, 0xff]).is_err());
     }
 
     #[test]

@@ -45,6 +45,18 @@ pub enum Message {
     HotkeyConfig(HotkeyConfig),
     HotkeyRequest(HotkeyRequest),
     PeerState { locked: bool, remote: bool },
+    /// Game PC tells new-build receivers every PC; the game PC itself comes first.
+    PcList(Vec<PcEntry>),
+    /// Receiver asks the game PC to move to `pc_id` (empty = cycle, like quick switch).
+    SwitchRequest { pc_id: String },
+    /// Game PC tells which PC has the cursor.
+    ActivePc { pc_id: String },
+    /// Game PC passes on the file list another receiver copied.
+    RelayedOffer { from_pc_id: String, id: Guid16, count: i32, total_bytes: i64, first_name: String },
+    /// First message each way on a file-only link between receivers.
+    LinkHello { pc_id: String, build: String },
+    /// New-build receiver names itself to the game PC, before `Hello`.
+    PeerName { pc_id: String },
     /// A type number from a newer build; decoded and ignored so the link stays up.
     Unknown(u8),
 }
@@ -53,6 +65,14 @@ pub enum Message {
 pub struct HotkeyConfig {
     pub lock: String,
     pub quick: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcEntry {
+    pub pc_id: String,
+    pub name: String,
+    /// Empty = no hotkey.
+    pub hotkey: String,
 }
 
 /// Stream PC asks the game PC to lock (`quick == false`) or quick-switch.
