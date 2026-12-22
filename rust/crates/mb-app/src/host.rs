@@ -363,7 +363,10 @@ fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()
                 log::info(&e.to_string());
                 sh.set_pc_status(idx, PcStatus::WrongPassword);
                 if !auth_warned {
-                    (sh.notify)(&format!("{}과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.", sh.pc_word(idx)));
+                    (sh.notify)(&match sh.pc_name(idx) {
+                        Some(n) => format!("{n}: 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요."),
+                        None => "송출컴과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.".into(),
+                    });
                 }
                 auth_warned = true;
             }
@@ -1807,7 +1810,7 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(!old.has(|m| matches!(m, Message::PcList(_))));
         let notes: Vec<_> = drain(&fx.events, 300).into_iter().filter_map(|e| if let Ev::Notify(n) = e { Some(n) } else { None }).collect();
-        assert_eq!(notes, vec!["옛PC은 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요.".to_string()]);
+        assert_eq!(notes, vec!["옛PC: 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요.".to_string()]);
         // Both hear which PC is active, and PeerState says remote only to the PC the cursor is on.
         old.wait("ActivePc", |m| *m == Message::ActivePc { pc_id: game.clone() });
         new.wait("ActivePc", |m| *m == Message::ActivePc { pc_id: game.clone() });
@@ -1829,6 +1832,19 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(300));
         let notes: Vec<_> = drain(&fx.events, 300).into_iter().filter(|e| matches!(e, Ev::Notify(_))).collect();
         assert!(notes.is_empty(), "two PCs see what 0.8.0 showed: {notes:?}");
+        fx.host.stop();
+    }
+
+    #[test]
+    fn wrong_password_with_named_pcs_names_them_without_a_particle() {
+        let (r1, r2) = (Server::start("pw", false), Server::start("pw", false));
+        let fx = start_host_pcs(vec![pc("하나", r1.port, ""), pc("편집 PC", r2.port, "")], "다른 비번", false);
+        let note = |n: &str| Ev::Notify(format!("{n}: 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요."));
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen.extend(wait_for(&fx.events, 15, |e| *e == note("하나") || *e == note("편집 PC"))); // either order
+        }
+        assert!(seen.contains(&note("하나")) && seen.contains(&note("편집 PC")), "{seen:?}");
         fx.host.stop();
     }
 

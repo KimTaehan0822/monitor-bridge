@@ -76,11 +76,13 @@ impl Shared {
 
     /// "송출컴" in notices: unchanged with one receiving PC, that PC's name with more.
     pub(super) fn pc_word(&self, idx: usize) -> String {
+        self.pc_name(idx).unwrap_or_else(|| "송출컴".into())
+    }
+
+    /// That PC's name with two receiving PCs or more; `None` with one (the notice says "송출컴").
+    pub(super) fn pc_name(&self, idx: usize) -> Option<String> {
         let slots = lock(&self.slots);
-        match slots.get(idx) {
-            Some(slot) if slots.len() >= 2 => slot.peer.name.clone(),
-            _ => "송출컴".into(),
-        }
+        slots.get(idx).filter(|_| slots.len() >= 2).map(|s| s.peer.name.clone())
     }
 
     pub(super) fn add_link(&self, idx: usize, conn: Arc<PeerConnection>) {
@@ -165,7 +167,7 @@ impl Shared {
             })
         };
         if let Some(name) = name {
-            (self.notify)(&format!("{name}은 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요."));
+            (self.notify)(&format!("{name}: 예전 버전이라 PC 이름 표시와 다른 PC와의 파일 직접 전송이 안 돼요. 키보드·마우스와 복사는 돼요."));
         }
     }
 

@@ -561,7 +561,10 @@ impl ClipboardSync {
             RequestResult::Started => return,
             RequestResult::Queued => WAITING_NOTICE.to_string(),
             RequestResult::Changed => format!("그 사이에 {}에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요.", name.as_deref().unwrap_or("상대 PC")),
-            RequestResult::NotConnected => format!("{peer}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
+            RequestResult::NotConnected => match &name {
+                Some(n) => format!("{n}: 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
+                None => format!("{peer}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
+            },
             RequestResult::Busy => match &name {
                 Some(n) => format!("{n}의 파일은 이미 주고받는 중이거나 기다리고 있어요. 끝나거나 취소한 뒤에 다시 가져와 주세요."),
                 None => "이미 파일을 주고받는 중이에요. 끝나거나 취소한 뒤에 다시 가져와 주세요.".to_string(),
@@ -883,6 +886,13 @@ mod tests {
             true
         });
         assert_eq!(rx2.notices.lock().unwrap().last().map(String::as_str), Some("그 사이에 편집 PC에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요."));
+        // RX1 is in the list but can't be reached: the name, then no particle after it.
+        rx2.sync.set_pcs(pcs().into_iter().map(|mut p| {
+            p.address.clear();
+            p
+        }).collect());
+        rx2.sync.paste_into(&dest, |_, _| true);
+        assert_eq!(rx2.notices.lock().unwrap().last().map(String::as_str), Some("편집 PC: 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."));
         let lone = side("게임컴");
         lone.sync.set_pcs(pcs());
         lone.sync.paste_into(&lone.dir, |_, _| panic!("not asked"));

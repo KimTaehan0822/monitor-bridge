@@ -521,7 +521,12 @@ impl FileTransfer {
             s.track.begin(true, id, name, total);
             s.track.set_peer(true, id, &label);
         }
-        (cb.notify)(&format!("{label}으로 파일을 보내기 시작했어요: {name} ({})", TransferProgress::size(total)));
+        let size = TransferProgress::size(total);
+        // A chosen name takes 에 (any ending fits); "송출컴"/"게임컴" keep 으로 as before.
+        (cb.notify)(&match (cb.pc_name)(to) {
+            Some(n) => format!("{n}에 파일을 보내기 시작했어요: {name} ({size})"),
+            None => format!("{label}으로 파일을 보내기 시작했어요: {name} ({size})"),
+        });
         bulk(Message::FileOfferStart { id, total_bytes: total, count: entries.len() as i32 })?;
         for e in &entries {
             bulk(Message::FileEntry { id, relative_path: e.relative_path.replace('/', "\\"), is_directory: e.is_directory, length: e.length })?;
@@ -807,7 +812,10 @@ impl FileTransfer {
                     (cb.notify)(&format!("{w}에서 파일 전송을 멈췄어요. 받던 파일은 지웠어요."));
                 } else if s.requested_is(from, id) {
                     s.requested = None; // the sender could not send; its PC shows why
-                    (cb.notify)(&format!("{w}가 파일을 보내지 못했어요. {w}에 뜬 알림을 확인해 주세요."));
+                    (cb.notify)(&match (cb.pc_name)(from) {
+                        Some(n) => format!("{n}에서 파일을 보내지 못했어요. {n}에 뜬 알림을 확인해 주세요."),
+                        None => format!("{w}가 파일을 보내지 못했어요. {w}에 뜬 알림을 확인해 주세요."),
+                    });
                 } else {
                     s.waiting.retain(|q| !matches!(q, Waiting::Send { to, id: wid } if to == from && *wid == id)); // it no longer wants it
                 }
@@ -1067,6 +1075,28 @@ mod tests {
         let sum: usize = b.iter().map(|m| if let Message::FileChunk { data, .. } = m { data.len() } else { 0 }).sum();
         assert_eq!(sum, 10);
         assert!(matches!(b.last().unwrap(), Message::FileOfferEnd(id) if *id == o.id));
+    }
+
+    #[test]
+    fn named_pcs_get_no_particle_that_depends_on_the_name() {
+        let rig = Rig::new();
+        let t = rig.new_t().with_pc_names(Box::new(|pc| Some(format!("{pc} PC1"))));
+        t.offer(&[rig.source("a.txt", 10)]);
+        let o = rig.wait_offer();
+        t.on_message(P, Message::FileRequest(o.id));
+        rig.wait_end();
+        assert!(rig.notices().iter().any(|n| n == "peer PC1에 파일을 보내기 시작했어요: a.txt (0MB)"), "{:?}", rig.notices());
+        let id = gid(7);
+        t.on_message(Q, offer_msg(id, 3, "b.txt"));
+        assert_eq!(t.request(&rig.folder("dest"), id), RequestResult::Started);
+        t.on_message(Q, Message::FileCancel(id));
+        assert_eq!(rig.notices().last().map(String::as_str), Some("third PC1에서 파일을 보내지 못했어요. third PC1에 뜬 알림을 확인해 주세요."));
+        // With two PCs, as before.
+        let t = rig.new_t();
+        t.on_message(P, offer_msg(id, 3, "b.txt"));
+        assert_eq!(t.request(&rig.folder("dest"), id), RequestResult::Started);
+        t.on_message(P, Message::FileCancel(id));
+        assert_eq!(rig.notices().last().map(String::as_str), Some("상대 PC가 파일을 보내지 못했어요. 상대 PC에 뜬 알림을 확인해 주세요."));
     }
 
     #[test]
