@@ -1,0 +1,136 @@
+<style>
+  .w{font-family:"Pretendard","Malgun Gothic",sans-serif;font-size:13px;border-radius:10px;overflow:hidden;width:100%;max-width:400px}
+  .w *{box-sizing:border-box}
+  .w .title{padding:8px 14px;font-size:12px}
+  .w .b{padding:16px 18px}
+  .w .big{font-size:15px;font-weight:700;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .w .muted{font-size:12px}
+  .w .bar{height:8px;border-radius:4px;margin:12px 0 8px;overflow:hidden}
+  .w .bar i{display:block;height:100%;width:62%;border-radius:4px}
+  .w .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+  .w .btn{padding:6px 14px;border-radius:6px;font-size:12px}
+  .w .route{display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:10px}
+  .w .chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:12px;font-size:11px}
+  .w .chip b{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .w .file{padding:10px 12px;border-radius:7px;margin:10px 0 6px}
+  .w .path{font-size:11px;word-break:break-all}
+
+  .dk{background:#1a1f29;color:#e6e9ef;border:1px solid #2c3442}
+  .dk .title{background:#141820;color:#8a93a5}
+  .dk .muted,.dk .path{color:#8a93a5}
+  .dk .bar{background:#2c3442}.dk .bar i{background:#4c8dff}
+  .dk .btn{background:#262e3c;color:#e6e9ef;border:1px solid #3a4456}
+  .dk .btn.p{background:#4c8dff;border-color:#4c8dff;color:#fff}
+  .dk .chip{background:#262e3c}
+  .dk .file{background:#222937}
+
+  .lt{background:#f4f6fa;color:#1c2330;border:1px solid #d5dbe5}
+  .lt .title{background:#e9edf4;color:#5b6577}
+  .lt .muted,.lt .path{color:#6b7587}
+  .lt .bar{background:#dde3ee}.lt .bar i{background:#2f6fe0}
+  .lt .btn{background:#fff;color:#1c2330;border:1px solid #c9d0dc}
+  .lt .btn.p{background:#2f6fe0;border-color:#2f6fe0;color:#fff}
+  .lt .chip{background:#e3e8f1}
+  .lt .file{background:#fff;border:1px solid #e1e6ee}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px;margin:10px 0 24px}
+
+  /* 트레이 메뉴 */
+  .menu{font-family:"Segoe UI","Malgun Gothic",sans-serif;font-size:12.5px;width:300px;border-radius:8px;padding:4px;overflow:hidden}
+  .menu div{padding:6px 12px;border-radius:4px}
+  .menu hr{border:0;height:1px;margin:4px 0}
+  .menu .dis{opacity:.55}
+  .native{background:#2b2b2b;color:#fff;border:1px solid #3d3d3d;box-shadow:0 6px 18px #0006}
+  .native hr{background:#454545}
+  .custom{background:#1a1f29;color:#e6e9ef;border:1px solid #2c3442;box-shadow:0 6px 18px #0006;padding:0}
+  .custom .head{padding:12px 14px;background:#141820;border-bottom:1px solid #2c3442}
+  .custom .head .s{font-weight:700;font-size:13px;display:flex;align-items:center;gap:6px}
+  .custom .head .s b{width:8px;height:8px;border-radius:50%;background:#5fd38d;display:inline-block}
+  .custom .head .m{color:#8a93a5;font-size:11.5px;margin-top:3px}
+  .custom .items{padding:4px}
+  .custom hr{background:#2c3442}
+</style>
+
+<h2>작은 창들의 새 모양</h2>
+<p class="subtitle">설정 창과 같은 색과 글꼴이에요. 위는 어두운 테마, 아래는 밝은 테마예요.</p>
+
+<h3>파일 전송 창</h3>
+<div class="grid">
+  <div class="w dk">
+    <div class="title">파일 전송</div>
+    <div class="b">
+      <div class="route"><span class="chip"><b style="background:#c9d1e0"></b>게임컴</span> → <span class="chip"><b style="background:#4c8dff"></b>송출컴</span></div>
+      <div class="big">방송_오프닝_2026.mp4 외 2개</div>
+      <div class="bar"><i></i></div>
+      <div class="muted">1.2GB 중 760MB · 28MB/s · 약 16초 남음</div>
+      <div class="btns"><span class="btn">닫기</span><span class="btn">전송 취소</span></div>
+    </div>
+  </div>
+  <div class="w lt">
+    <div class="title">파일 전송</div>
+    <div class="b">
+      <div class="route"><span class="chip"><b style="background:#6b7587"></b>게임컴</span> → <span class="chip"><b style="background:#2f6fe0"></b>송출컴</span></div>
+      <div class="big">방송_오프닝_2026.mp4 외 2개</div>
+      <div class="bar"><i></i></div>
+      <div class="muted">1.2GB 중 760MB · 28MB/s · 약 16초 남음</div>
+      <div class="btns"><span class="btn">닫기</span><span class="btn">전송 취소</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>붙여넣기 확인 창</h3>
+<div class="grid">
+  <div class="w dk">
+    <div class="title">파일 가져오기</div>
+    <div class="b">
+      <div class="big" style="white-space:normal">게임컴에서 복사한 파일을 가져올까요?</div>
+      <div class="file">방송_오프닝_2026.mp4 외 2개 &nbsp;<span class="muted">(1.2GB)</span></div>
+      <div class="path">가져올 곳: D:\방송\소스</div>
+      <div class="btns"><span class="btn">취소</span><span class="btn p">가져오기</span></div>
+    </div>
+  </div>
+  <div class="w lt">
+    <div class="title">파일 가져오기</div>
+    <div class="b">
+      <div class="big" style="white-space:normal">게임컴에서 복사한 파일을 가져올까요?</div>
+      <div class="file">방송_오프닝_2026.mp4 외 2개 &nbsp;<span class="muted">(1.2GB)</span></div>
+      <div class="path">가져올 곳: D:\방송\소스</div>
+      <div class="btns"><span class="btn">취소</span><span class="btn p">가져오기</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>트레이 메뉴: 두 가지 중 고르기</h3>
+<p class="subtitle">트레이 아이콘을 오른쪽 클릭했을 때예요. 항목은 지금과 같아요.</p>
+<div class="options" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px">
+  <div class="option" data-choice="native" onclick="toggleSelect(this)" style="display:block">
+    <div class="menu native">
+      <div class="dis">버전: 0.8.0</div>
+      <div class="dis">파일 복사 한도: 500MB</div>
+      <div class="dis">파일 전송 속도: 30MB/s</div>
+      <hr>
+      <div>파일 전송 보기</div>
+      <div class="dis">파일 전송 취소</div>
+      <hr>
+      <div>설정</div>
+      <div>종료</div>
+    </div>
+    <div class="content" style="margin-top:10px"><h3>윈도우 기본 메뉴</h3><p>윈도우가 직접 그려요. 윈도우 테마를 따라가고 다른 프로그램과 똑같이 보여요. 안정적이지만 모양은 바꿀 수 없어요.</p></div>
+  </div>
+  <div class="option" data-choice="custom" onclick="toggleSelect(this)" style="display:block">
+    <div class="menu custom">
+      <div class="head">
+        <div class="s"><b></b>송출컴과 연결됨</div>
+        <div class="m">버전 0.8.0 · 한도 500MB · 속도 30MB/s</div>
+      </div>
+      <div class="items">
+        <div>파일 전송 보기</div>
+        <div class="dis">파일 전송 취소</div>
+        <hr>
+        <div>설정</div>
+        <div>종료</div>
+      </div>
+    </div>
+    <div class="content" style="margin-top:10px"><h3>새 모양 메뉴</h3><p>위쪽에 연결 상태가 한눈에 보이고, 회색 정보 3줄이 한 줄로 줄어요. 대신 메뉴를 직접 그려야 해서 만들 것이 늘고, 윈도우 메뉴처럼 키보드로 고르는 동작도 직접 만들어야 해요.</p></div>
+  </div>
+</div>

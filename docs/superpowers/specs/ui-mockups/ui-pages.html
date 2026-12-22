@@ -1,0 +1,97 @@
+<style>
+  .mk{font-family:"Pretendard","Malgun Gothic",sans-serif;font-size:13px;border-radius:10px;overflow:hidden;display:flex;flex-direction:column;height:470px}
+  .mk *{box-sizing:border-box}
+  .mk .title{padding:9px 14px;font-size:12px}
+  .mk .map{display:flex;align-items:center;padding:14px 18px}
+  .mk .node{display:flex;flex-direction:column;align-items:center;font-size:11px;width:74px}
+  .mk .node .box{width:44px;height:30px;border-radius:5px;border:2px solid;margin-bottom:4px}
+  .mk .wire{flex:1;height:2px;margin-bottom:16px}
+  .mk .main{flex:1;display:flex;min-height:0}
+  .mk nav{width:140px;padding:10px 8px}
+  .mk nav div{padding:8px 10px;border-radius:6px;margin-bottom:2px}
+  .mk .page{flex:1;padding:14px 18px}
+  .mk h4{margin:0 0 10px;font-size:16px}
+  .mk .row{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:7px;margin-bottom:6px}
+  .mk .row small{display:block;font-size:11px;margin-top:2px}
+  .mk .sw{margin-left:auto;flex:none;width:34px;height:18px;border-radius:9px;position:relative}
+  .mk .sw:after{content:"";position:absolute;top:3px;width:12px;height:12px;border-radius:50%;background:#fff}
+  .mk .on:after{right:3px}.mk .off:after{left:3px}
+  .mk .seg{margin-left:auto;display:flex;border-radius:6px;overflow:hidden;font-size:12px}
+  .mk .seg span{padding:4px 10px}
+
+  .dk{background:#1a1f29;color:#e6e9ef;border:1px solid #2c3442}
+  .dk .title,.dk .map{background:#141820;color:#8a93a5}
+  .dk .map{border-bottom:1px solid #2c3442}
+  .dk .node{color:#aab2c2}
+  .dk nav div{color:#aab2c2}.dk nav div.sel{background:#262e3c;color:#fff}
+  .dk .row{background:#222937}.dk .row small{color:#8a93a5}
+  .dk .sw.on{background:#4c8dff}.dk .sw.off{background:#4a5263}
+  .dk .seg{border:1px solid #3a4456}.dk .seg span.sel{background:#4c8dff;color:#fff}
+
+  .lt{background:#f4f6fa;color:#1c2330;border:1px solid #d5dbe5}
+  .lt .title,.lt .map{background:#e9edf4;color:#5b6577}
+  .lt .map{border-bottom:1px solid #d5dbe5}
+  .lt .node{color:#4a5466}
+  .lt nav div{color:#4a5466}.lt nav div.sel{background:#dde3ee;color:#111}
+  .lt .row{background:#fff;border:1px solid #e1e6ee}.lt .row small{color:#6b7587}
+  .lt .sw.on{background:#2f6fe0}.lt .sw.off{background:#b3bac7}
+  .lt .seg{border:1px solid #c9d0dc}.lt .seg span.sel{background:#2f6fe0;color:#fff}
+
+  .tbl{width:100%;border-collapse:collapse;margin-top:10px;font-size:14px}
+  .tbl td,.tbl th{border-bottom:1px solid var(--border,#ddd);padding:8px 10px;text-align:left;vertical-align:top}
+</style>
+
+<h2>B 모양 · 어두운 테마와 밝은 테마</h2>
+<p class="subtitle">"이 PC" 메뉴에서 테마를 고를 수 있어요: 어둡게(기본) / 밝게 / 윈도우 설정 따라가기. 두 그림은 같은 화면이에요.</p>
+
+<div class="split">
+  <div class="mk dk">
+    <div class="title">Monitor Bridge 설정</div>
+    <div class="map">
+      <div class="node"><div class="box" style="border-color:#c9d1e0;background:#c9d1e022"></div>게임컴</div>
+      <div class="wire" style="background:#4c8dff"></div>
+      <div class="node"><div class="box" style="border-color:#4c8dff;background:#4c8dff22"></div>송출컴</div>
+    </div>
+    <div class="main">
+      <nav><div>연결</div><div>단축키</div><div>파일</div><div class="sel">이 PC</div><div>모니터 배치</div></nav>
+      <div class="page">
+        <h4>이 PC</h4>
+        <div class="row">테마<div class="seg"><span class="sel">어둡게</span><span>밝게</span><span>윈도우 따라</span></div></div>
+        <div class="row"><div>다른 PC에 있을 때 이 PC 커서 숨기기<small>방송 화면에 커서가 안 찍혀요</small></div><span class="sw on"></span></div>
+        <div class="row"><div>스트림덱 플러그인</div><span class="sw on"></span></div>
+        <div class="row"><div>윈도우 로그인 때 자동 실행<small>관리자 권한으로 켜져요</small></div><span class="sw on"></span></div>
+        <div class="row"><div>사용자 계정 컨트롤 창도 조작</div><span class="sw off"></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="mk lt">
+    <div class="title">Monitor Bridge 설정</div>
+    <div class="map">
+      <div class="node"><div class="box" style="border-color:#6b7587;background:#6b758722"></div>게임컴</div>
+      <div class="wire" style="background:#2f6fe0"></div>
+      <div class="node"><div class="box" style="border-color:#2f6fe0;background:#2f6fe022"></div>송출컴</div>
+    </div>
+    <div class="main">
+      <nav><div>연결</div><div>단축키</div><div>파일</div><div class="sel">이 PC</div><div>모니터 배치</div></nav>
+      <div class="page">
+        <h4>이 PC</h4>
+        <div class="row">테마<div class="seg"><span>어둡게</span><span class="sel">밝게</span><span>윈도우 따라</span></div></div>
+        <div class="row"><div>다른 PC에 있을 때 이 PC 커서 숨기기<small>방송 화면에 커서가 안 찍혀요</small></div><span class="sw on"></span></div>
+        <div class="row"><div>스트림덱 플러그인</div><span class="sw on"></span></div>
+        <div class="row"><div>윈도우 로그인 때 자동 실행<small>관리자 권한으로 켜져요</small></div><span class="sw on"></span></div>
+        <div class="row"><div>사용자 계정 컨트롤 창도 조작</div><span class="sw off"></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<h3 style="margin-top:26px">메뉴별로 들어갈 항목 (지금 설정 창 25줄을 나눈 것)</h3>
+<table class="tbl">
+  <tr><th>메뉴</th><th>항목</th></tr>
+  <tr><td>연결</td><td>이 PC 역할(게임컴 / 다른 PC), 연결할 PC 목록(다중 PC 때 표로), 비밀번호, 향상된 보안 모드</td></tr>
+  <tr><td>단축키</td><td>가두기 키, 빠른 전환 키, 켜질 때 가둔 채로 시작</td></tr>
+  <tr><td>파일</td><td>파일 복사 한도, 전송 속도(안내는 "자세히" 눌러야 펼쳐짐), 파일 전송 보기, 가져오는 방법 안내</td></tr>
+  <tr><td>이 PC</td><td>테마, 커서 숨기기, 스트림덱 플러그인, 자동 실행, 사용자 계정 컨트롤, 관리자 권한 상태, 버전과 업데이트</td></tr>
+  <tr><td>모니터 배치</td><td>배치 그림만 크게(창 크기를 키우면 같이 커짐)</td></tr>
+</table>
+<p class="subtitle" style="margin-top:10px">회색 설명 줄은 항목 아래 작은 글씨 한 줄로 줄이고, 긴 안내는 "자세히"를 눌러야 보이게 해요. 저장 버튼은 없애고 바꾸는 즉시 적용하는 것을 제안해요(비밀번호·주소처럼 연결이 다시 시작되는 항목만 "적용" 버튼).</p>

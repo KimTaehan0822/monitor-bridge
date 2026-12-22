@@ -1,0 +1,99 @@
+<style>
+  .mk{font-family:"Pretendard","Malgun Gothic",sans-serif;font-size:13px;border-radius:10px;overflow:hidden;height:440px;display:flex;flex-direction:column}
+  .mk *{box-sizing:border-box}
+  .mk .title{padding:9px 14px;font-size:12px}
+  .mk .main{flex:1;display:flex;min-height:0}
+  .mk nav{width:150px;padding:10px 8px}
+  .mk nav div{padding:8px 10px;border-radius:6px;margin-bottom:2px}
+  .mk .page{flex:1;padding:16px 20px;overflow:hidden}
+  .mk h4{margin:0 0 4px;font-size:18px;font-weight:700}
+  .mk .sub{font-size:12px;margin-bottom:14px}
+  .mk .row{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:7px;margin-bottom:6px}
+  .mk .sw{margin-left:auto;width:34px;height:18px;border-radius:9px;position:relative}
+  .mk .sw:after{content:"";position:absolute;top:3px;width:12px;height:12px;border-radius:50%;background:#fff}
+  .mk .on:after{right:3px}.mk .off:after{left:3px}
+  .mk .pc{display:flex;align-items:center;gap:8px;flex:1}
+  .mk .chip{width:9px;height:9px;border-radius:50%}
+  .mk .st{font-size:12px;margin-left:auto}
+
+  /* A: Windows 11 */
+  .a{background:#f3f3f3;color:#1b1b1b;border:1px solid #d0d0d0}
+  .a .title{background:#f3f3f3;color:#555}
+  .a nav div.sel{background:#e6e6e6;box-shadow:inset 3px 0 0 #0067c0}
+  .a .sub{color:#666}
+  .a .row{background:#fbfbfb;border:1px solid #e5e5e5}
+  .a .sw.on{background:#0067c0}.a .sw.off{background:#999}
+  .a .st.ok{color:#0f7b0f}.a .st.bad{color:#c42b1c}
+
+  /* B: 방송 책상 */
+  .b{background:#1a1f29;color:#e6e9ef;border:1px solid #2c3442}
+  .b .title{background:#141820;color:#8a93a5}
+  .b .map{display:flex;align-items:center;gap:0;padding:14px 18px;background:#141820;border-bottom:1px solid #2c3442}
+  .b .node{display:flex;flex-direction:column;align-items:center;font-size:11px;color:#aab2c2;width:74px}
+  .b .node .box{width:44px;height:30px;border-radius:5px;border:2px solid;margin-bottom:4px}
+  .b .wire{flex:1;height:2px;margin-bottom:16px}
+  .b nav{background:#1a1f29}
+  .b nav div{color:#aab2c2}
+  .b nav div.sel{background:#262e3c;color:#fff}
+  .b .sub{color:#8a93a5}
+  .b .row{background:#222937}
+  .b .sw.on{background:#4c8dff}.b .sw.off{background:#4a5263}
+  .b .st.ok{color:#5fd38d}.b .st.bad{color:#ff7a6b}
+</style>
+
+<h2>어떤 모양이 더 맞나요?</h2>
+<p class="subtitle">두 가지 모두 설정을 왼쪽 메뉴(연결 · 단축키 · 파일 · 이 PC · 모니터 배치)로 나눠서, 25줄이 한 화면에 쌓이지 않게 했어요. 다른 점은 색과 분위기예요. 마음에 드는 쪽을 눌러 주세요.</p>
+
+<div class="cards">
+  <div class="card" data-choice="a" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="mk a">
+        <div class="title">Monitor Bridge 설정</div>
+        <div class="main">
+          <nav><div class="sel">연결</div><div>단축키</div><div>파일</div><div>이 PC</div><div>모니터 배치</div></nav>
+          <div class="page">
+            <h4>연결</h4>
+            <div class="sub">이 PC는 게임컴이에요. 아래 PC들을 조작해요.</div>
+            <div class="row"><div class="pc"><span class="chip" style="background:#0067c0"></span>송출컴 · 172.30.1.5</div><span class="st ok">연결됨</span></div>
+            <div class="row"><div class="pc"><span class="chip" style="background:#c47a00"></span>편집컴 · 172.30.1.21</div><span class="st bad">비밀번호가 달라요</span></div>
+            <div class="row" style="background:none;border-style:dashed;color:#0067c0">+ PC 추가 &nbsp;&nbsp; 네트워크에서 찾기</div>
+            <div class="row" style="margin-top:14px">향상된 보안 모드<span class="sw off"></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A. 윈도우 11 설정 앱처럼</h3>
+      <p>밝은 바탕, 윈도우 설정 앱과 같은 구성. 익숙하고 어디에나 어울려요. 윈도우를 어둡게 쓰면 어둡게 바뀌어요. 대신 "Monitor Bridge만의 모양"은 약해요.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="b" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="mk b">
+        <div class="title">Monitor Bridge 설정</div>
+        <div class="map">
+          <div class="node"><div class="box" style="border-color:#c9d1e0;background:#c9d1e022"></div>게임컴</div>
+          <div class="wire" style="background:#4c8dff"></div>
+          <div class="node"><div class="box" style="border-color:#4c8dff;background:#4c8dff22"></div>송출컴</div>
+          <div class="wire" style="background:repeating-linear-gradient(90deg,#ff7a6b 0 6px,transparent 6px 11px)"></div>
+          <div class="node"><div class="box" style="border-color:#ffb547;background:#ffb54722"></div>편집컴</div>
+        </div>
+        <div class="main">
+          <nav><div class="sel">연결</div><div>단축키</div><div>파일</div><div>이 PC</div><div>모니터 배치</div></nav>
+          <div class="page">
+            <div class="sub" style="margin-top:2px">위 줄이 실제 연결 상태예요. 끊긴 선은 점선으로 보여요.</div>
+            <div class="row"><div class="pc"><span class="chip" style="background:#4c8dff"></span>송출컴 · 172.30.1.5</div><span class="st ok">연결됨</span></div>
+            <div class="row"><div class="pc"><span class="chip" style="background:#ffb547"></span>편집컴 · 172.30.1.21</div><span class="st bad">비밀번호가 달라요</span></div>
+            <div class="row" style="background:none;border:1px dashed #3a4456;color:#7fb0ff">+ PC 추가 &nbsp;&nbsp; 네트워크에서 찾기</div>
+            <div class="row" style="margin-top:14px">향상된 보안 모드<span class="sw off"></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>B. 방송 장비처럼 (어두운 바탕 + 연결 지도)</h3>
+      <p>OBS, 스트림덱 앱 옆에 두어도 어울리는 어두운 바탕. 맨 위에 PC들이 선으로 이어진 "연결 지도"가 늘 보여서 어디가 끊겼는지 한눈에 알 수 있어요. PC 색이 배치 그림, 스트림덱 버튼과 같아요.</p>
+    </div>
+  </div>
+</div>

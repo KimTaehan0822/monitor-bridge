@@ -1,0 +1,62 @@
+<style>
+  .win{background:#f3f3f3;color:#1b1b1b;border:1px solid #bbb;border-radius:8px;font-family:"Malgun Gothic",sans-serif;font-size:13px;max-width:760px}
+  .win .bar{background:#fff;border-bottom:1px solid #ddd;padding:8px 12px;border-radius:8px 8px 0 0;font-weight:600}
+  .win .body{padding:14px 16px}
+  .win table{border-collapse:collapse;width:100%;background:#fff;border:1px solid #ccc}
+  .win th,.win td{border-bottom:1px solid #e3e3e3;padding:6px 8px;text-align:left}
+  .win th{background:#fafafa;font-weight:600;font-size:12px;color:#555}
+  .win input{border:1px solid #aaa;border-radius:3px;padding:3px 6px;font-size:12px;width:110px;background:#fff}
+  .win .btn{display:inline-block;border:1px solid #aaa;border-radius:4px;background:#fdfdfd;padding:4px 12px;margin-right:6px;font-size:12px}
+  .win .btn.primary{border-color:#2f6fd6;color:#2f6fd6}
+  .ok{color:#1d8a3a}.bad{color:#c0392b}.wait{color:#888}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+  .canvas{position:relative;height:190px;background:#fff;border:1px solid #ccc;margin-top:8px}
+  .mon{position:absolute;border:2px solid;border-radius:3px;font-size:11px;padding:4px;box-sizing:border-box}
+  .hint{color:#777;font-size:12px;margin:6px 0}
+  .popup{background:#fff;border:1px solid #999;border-radius:6px;box-shadow:0 4px 14px #0003;padding:12px;max-width:420px;color:#1b1b1b;font-family:"Malgun Gothic",sans-serif;font-size:13px}
+</style>
+
+<h2>게임컴 설정 창: 연결할 PC</h2>
+<p class="subtitle">지금 "송출컴 주소" 칸 한 줄이 아래 표로 바뀌어요. 색은 아래 모니터 배치 그림과 맞춰져요.</p>
+
+<div class="win">
+  <div class="bar">Monitor Bridge 설정</div>
+  <div class="body">
+    <div style="margin-bottom:6px;font-weight:600">연결할 PC</div>
+    <table>
+      <tr><th>이름</th><th>주소</th><th>바로 가기 키</th><th>상태</th><th></th></tr>
+      <tr><td><span class="dot" style="background:#555"></span>게임컴 (이 PC)</td><td class="wait">-</td><td><input value="Ctrl+Alt+1"></td><td class="wait">-</td><td></td></tr>
+      <tr><td><span class="dot" style="background:#2f6fd6"></span><input value="송출컴"></td><td><input value="172.30.1.5"></td><td><input value="Ctrl+Alt+2"></td><td class="ok">● 연결됨</td><td><span class="btn">삭제</span></td></tr>
+      <tr><td><span class="dot" style="background:#d68a2f"></span><input value="편집컴"></td><td><input value="172.30.1.21"></td><td><input value="Ctrl+Alt+3"></td><td class="bad">● 비밀번호가 달라요</td><td><span class="btn">삭제</span></td></tr>
+      <tr><td><span class="dot" style="background:#3a9a5b"></span><input value="채팅컴"></td><td><input value="172.30.1.30"></td><td><input placeholder="(안 씀)"></td><td class="wait">● 응답 없음</td><td><span class="btn">삭제</span></td></tr>
+    </table>
+    <div style="margin-top:8px">
+      <span class="btn">+ PC 추가</span>
+      <span class="btn primary">네트워크에서 찾기</span>
+      <span class="hint">순환 전환(빠른 전환 키)은 위 표 순서대로 돌아요. 최대 4대.</span>
+    </div>
+
+    <div style="margin-top:16px;font-weight:600">모니터를 책상 위 순서대로 끌어다 놓으세요</div>
+    <div class="canvas">
+      <div class="mon" style="left:20px;top:60px;width:140px;height:80px;border-color:#3a9a5b;background:#3a9a5b18">채팅컴<br>1920×1080</div>
+      <div class="mon" style="left:170px;top:40px;width:180px;height:100px;border-color:#555;background:#5551">게임컴<br>2560×1440</div>
+      <div class="mon" style="left:360px;top:40px;width:150px;height:85px;border-color:#2f6fd6;background:#2f6fd618">송출컴 1<br>1920×1080</div>
+      <div class="mon" style="left:520px;top:40px;width:150px;height:85px;border-color:#2f6fd6;background:#2f6fd618">송출컴 2<br>1920×1080</div>
+      <div class="mon" style="left:360px;top:132px;width:120px;height:50px;border-color:#d68a2f;background:#d68a2f18;border-style:dashed">편집컴 (연결 안 됨)</div>
+    </div>
+    <div class="hint">연결이 안 된 PC의 모니터는 점선으로, 마지막으로 놓았던 자리에 보여요.</div>
+  </div>
+</div>
+
+<h3 style="margin-top:28px">"네트워크에서 찾기"를 누르면</h3>
+<p class="subtitle">누를 때 딱 한 번만 찾아요(계속 신호를 뿌리지 않음). Monitor Bridge가 켜진 PC만 대답해요.</p>
+<div class="popup">
+  <div style="font-weight:600;margin-bottom:8px">네트워크에서 찾은 PC</div>
+  <table style="width:100%;border-collapse:collapse">
+    <tr><td style="padding:5px 0">STREAM-PC</td><td>172.30.1.5</td><td class="wait">이미 추가됨</td></tr>
+    <tr><td style="padding:5px 0">EDIT-PC</td><td>172.30.1.21</td><td><span class="btn">추가</span></td></tr>
+    <tr><td style="padding:5px 0">LAPTOP</td><td>172.30.1.44</td><td><span class="btn">추가</span></td></tr>
+  </table>
+  <div class="hint" style="margin-top:8px">못 찾은 PC는 직접 주소를 적어 주세요. (공유기나 방화벽 설정에 따라 안 보일 수 있어요.)</div>
+  <div style="text-align:right;margin-top:6px"><span class="btn">닫기</span></div>
+</div>
