@@ -26,6 +26,8 @@ const NO_ID: Guid16 = [0; 16];
 const DISCONNECTED_NOTICE: &str = "연결이 끊겨서 파일 전송이 멈췄어요. 다시 가져와 주세요.";
 pub const WAITING_NOTICE: &str = "앞 전송이 끝나면 시작해요";
 const MAX_WAITING: usize = 3;
+/// On the giving PC when a request finds the line full (the asking PC is told to look here).
+pub const QUEUE_FULL_NOTICE: &str = "기다리는 전송이 많아서 이번 요청은 취소했어요. 앞 전송이 끝난 뒤 다시 붙여넣어 주세요.";
 /// `send` to this goes to every PC linked to this one (the file offer).
 pub const EVERY_PC: &str = "*";
 
@@ -705,6 +707,7 @@ impl FileTransfer {
                         } else if Self::wait(s, Waiting::Send { to: from.to_string(), id }) {
                             (cb.notify)(WAITING_NOTICE);
                         } else {
+                            (cb.notify)(QUEUE_FULL_NOTICE);
                             (cb.send)(from, Message::FileCancel(id));
                         }
                     }
@@ -1248,6 +1251,26 @@ mod tests {
         rig.wait_for(|| rig.bulk_to(Q).iter().any(|m| matches!(m, Message::FileOfferEnd(_))).then_some(()));
         let sum: usize = rig.bulk_to(Q).iter().map(|m| if let Message::FileChunk { data, .. } = m { data.len() } else { 0 }).sum();
         assert_eq!(sum, CHUNK_SIZE * 3);
+    }
+
+    #[test]
+    fn fourth_waiting_request_is_cancelled_with_a_notice() {
+        let rig = Rig::new();
+        rig.sh.hold_chunk2.store(true, Ordering::SeqCst);
+        let t = rig.new_t();
+        t.offer(&[rig.source("big.bin", CHUNK_SIZE * 3)]);
+        let o = rig.wait_offer();
+        t.on_message(P, Message::FileRequest(o.id));
+        rig.wait_for(|| (rig.bulk().iter().filter(|m| matches!(m, Message::FileChunk { .. })).count() >= 2).then_some(()));
+        for pc in ["C", "D", "E"] {
+            t.on_message(pc, Message::FileRequest(o.id));
+        }
+        assert_eq!(rig.notices().iter().filter(|n| *n == WAITING_NOTICE).count(), 3);
+        t.on_message("F", Message::FileRequest(o.id)); // the line is full
+        assert!(rig.sent_to("F", Message::FileCancel(o.id)));
+        assert_eq!(rig.notices().last().map(String::as_str), Some(QUEUE_FULL_NOTICE), "the PC that asked points here");
+        assert_eq!(QUEUE_FULL_NOTICE, "기다리는 전송이 많아서 이번 요청은 취소했어요. 앞 전송이 끝난 뒤 다시 붙여넣어 주세요.");
+        rig.sh.hold_chunk2.store(false, Ordering::SeqCst);
     }
 
     #[test]
