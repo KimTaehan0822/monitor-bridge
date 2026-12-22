@@ -207,13 +207,12 @@ impl Shared {
         // Monitors that sleep or power off disappear for a while: keep their spot so they come back where they were.
         ls.placements = layout.to_placements().into_iter().chain(missing.iter().cloned()).collect();
         let missing_keys: HashSet<String> = missing.iter().map(|p| p.key.clone()).collect();
-        if !ls.remote.is_empty() && !missing.is_empty() && missing_keys != ls.missing_notified {
-            (self.notify)(&format!("모니터 {}대가 보이지 않아요. 다시 켜지면 원래 자리로 돌아와요.", missing.len()));
-        }
+        let warn = !ls.remote.is_empty() && !missing.is_empty() && missing_keys != ls.missing_notified;
         ls.missing_notified = missing_keys;
-        fire(&self.on_placements_changed, ls.placements.clone());
         ls.current = Some(layout.clone());
+        let placements = ls.placements.clone();
         // The router needs a monitor of this PC (it expects one); without it keep the old layout.
+        // Queued while still locked, so two layout changes reach the router in the order they were made.
         if self.has_host_monitor(&layout) {
             self.invoke(move || {
                 with_state(|s| {
@@ -222,6 +221,11 @@ impl Shared {
                 })
             });
         }
+        drop(ls); // callbacks may call back in (layout(), apply_layout()) or be slow (config save)
+        if warn {
+            (self.notify)(&format!("모니터 {}대가 보이지 않아요. 다시 켜지면 원래 자리로 돌아와요.", missing.len()));
+        }
+        fire(&self.on_placements_changed, placements);
     }
 
     fn on_received(self: &Arc<Self>, m: Message) {
@@ -948,7 +952,7 @@ mod tests {
     }
 
     struct Fx {
-        host: HostService,
+        host: Arc<HostService>,
         hooks: Arc<FakeHooks>,
         desktop: Arc<FakeDesktop>,
         events: Receiver<Ev>,
@@ -987,7 +991,17 @@ mod tests {
         let t = tx.clone();
         host.on_peer_build(move |b| send(&t, Ev::Build(b)));
         let t = tx.clone();
-        host.on_placements_changed(move |p| send(&t, Ev::Placements(p)));
+        // Like the tray, the callback reads the layout back: it must not deadlock.
+        let me: Arc<OnceLock<std::sync::Weak<HostService>>> = Arc::new(OnceLock::new());
+        let m = me.clone();
+        host.on_placements_changed(move |p| {
+            if let Some(h) = m.get().and_then(|w| w.upgrade()) {
+                assert!(h.layout().is_some());
+            }
+            send(&t, Ev::Placements(p));
+        });
+        let host = Arc::new(host);
+        let _ = me.set(Arc::downgrade(&host));
         host.start(false);
         Fx { host, hooks, desktop, events }
     }
@@ -1189,7 +1203,8 @@ mod tests {
         let fx = start_host(port, "pw", false);
         let key = format!(r"{}/\\.\DISPLAY1", mb_win::monitors::computer_name());
         let moved = vec![Placement { key: key.clone(), x: 5, y: 7 }];
-        fx.host.apply_layout(Some(moved.clone()));
+        let (h, m) = (fx.host.clone(), moved.clone());
+        thread::spawn(move || h.apply_layout(Some(m))); // a deadlock shows up as the timeout below
         wait_for(&fx.events, 5, |e| *e == Ev::Placements(moved.clone()));
         let l = fx.host.layout().expect("layout after start");
         assert_eq!(l.monitors.iter().map(|m| (m.info.key(), m.x, m.y)).collect::<Vec<_>>(), vec![(key, 5, 7)]);
