@@ -36,15 +36,15 @@
 버전 번호는 **사용자가 정해요.** 말이 없으면 먼저 물어봐요.
 1. 버전 올리기(`sed`):
    - `rust/Cargo.toml`의 `[workspace.package]` `version = "x.y.z"` (세 크레이트가 이 값을 씀)
-   - `src/MonitorBridge/MonitorBridge.csproj`의 `<Version>x.y.z</Version>` (C# 판이 남아 있는 동안)
+   - `src/MonitorBridge/MonitorBridge.csproj`의 `<Version>x.y.z</Version>` (항상 같이 올려요. `npm run pack`이 이 파일에서 버전을 읽어요: `streamdeck/scripts/release.mjs:9`)
    - `streamdeck/com.haeunga0822.monitor-bridge.sdPlugin/manifest.json`의 `"Version": "x.y.z.0"`
    - `streamdeck/package.json`의 `"version": "x.y.z"`
 2. `cd streamdeck && npm run pack` (플러그인을 다시 묶어 본체에 넣음. 이 명령이 `rust/crates/mb-app/res/`에도 복사해요)
 3. README 3개와 `docs/manual/manual.{ko,en,ja}.html`에 새 기능을 적고, 설명서의 `<time>` 줄을 오늘 날짜와 새 버전으로 바꿔요. README 맨 아래 "Made with Slint" 배지는 그대로 둬요.
 4. `node docs/manual/make-pdf.mjs`로 PDF 3개를 만들고, PDF에 새 버전과 새 내용이 들어갔는지 확인해요. 글꼴은 Noto Sans KR(일본어 한자는 Noto Sans JP)이에요.
 5. 시험 통과 확인: `cd rust && cargo test --workspace`(모든 크레이트 `test result: ok`), `dotnet test`("통과!").
-6. 커밋 `release: vx.y.z`, `main` 푸시.
-7. `powershell -File rust/scripts/size-check.ps1 -Keep`: 릴리스 빌드(`cargo build --release`), `rust/THIRD-PARTY-NOTICES.txt` 갱신, 임시 폴더에 zip을 만들고 `OK <바이트>`(10,485,760 이하)를 확인해요. 만든 exe가 배포할 `MonitorBridge.exe`예요(`rust/target/release/MonitorBridge.exe`).
+6. `powershell -File rust/scripts/size-check.ps1 -Keep`: 릴리스 빌드(`cargo build --release`), `rust/THIRD-PARTY-NOTICES.txt` 갱신, 임시 폴더에 zip을 만들고 `OK <바이트>`(10,485,760 이하)를 확인해요. 시험 뒤, 커밋 전에 해요(`THIRD-PARTY-NOTICES.txt`가 `release: vx.y.z` 커밋에 들어가야 해요). 만든 exe가 배포할 `MonitorBridge.exe`예요(`rust/target/release/MonitorBridge.exe`).
+7. 커밋 `release: vx.y.z`, `main` 푸시.
 8. 압축 파일 `Monitor-Bridge-vx.y.z.zip`: `MonitorBridge.exe`, PDF 3개, `LICENSE`를 `LICENSE.txt`로, `rust/THIRD-PARTY-NOTICES.txt`를 `THIRD-PARTY-NOTICES.txt`로. (`size-check.ps1`이 만든 zip이 이 구성이에요.)
 9. `gh release create vx.y.z <zip> --title vx.y.z --notes-file <노트>`. 노트는 한국어로 "새 기능 / 고친 점 / 주의 / 압축 파일 내용" 형식이고, 맨 아래에 "Made with Slint - https://slint.dev"를 꼭 넣어요(Slint 무료 라이선스 조건).
 10. 게임컴용 exe를 넘길 준비(경로는 `CLAUDE.local.md`).
