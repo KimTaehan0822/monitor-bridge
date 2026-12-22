@@ -1,11 +1,15 @@
 //! The Rust secure channel must talk to the C# `SecureChannel` (run through `CompatPeer --raw`) in both roles.
 
+use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel, MAX_FRAME};
+use mb_core::protocol::messages::Message;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::{Deref, DerefMut};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 const PASSWORDS: [&str; 2] = ["pw", "비밀번호🔒123"];
 
@@ -23,15 +27,38 @@ fn peer_dll() -> &'static str {
     })
 }
 
-fn spawn_peer(args: &[&str], enhanced: bool) -> (Child, BufReader<ChildStdout>) {
+/// Kills the dotnet child when a test ends, even by a failed assert, so no CompatPeer is left running.
+struct Peer(Child);
+
+impl Deref for Peer {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Peer {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_peer(args: &[&str], enhanced: bool) -> (Peer, BufReader<ChildStdout>) {
     let mut cmd = Command::new("dotnet");
-    cmd.arg(peer_dll()).args(args).arg("--raw");
+    cmd.arg(peer_dll()).args(args);
     if enhanced {
         cmd.arg("--enhanced");
     }
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let out = BufReader::new(child.stdout.take().unwrap());
-    (child, out)
+    (Peer(child), out)
 }
 
 fn line(out: &mut BufReader<ChildStdout>) -> String {
@@ -45,8 +72,8 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// Starts C# `serve` and connects a Rust client to it.
-fn rust_client(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: bool) -> (Result<SecureChannel, AuthError>, String, Child) {
-    let (child, mut out) = spawn_peer(&["serve", "0", server_pw], server_enh);
+fn rust_client(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: bool) -> (Result<SecureChannel, AuthError>, String, Peer) {
+    let (child, mut out) = spawn_peer(&["serve", "0", server_pw, "--raw"], server_enh);
     let ready = line(&mut out);
     let port: u16 = ready.strip_prefix("READY ").unwrap_or_else(|| panic!("serve said {ready:?}")).parse().unwrap();
     let ch = SecureChannel::connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), client_pw, client_enh);
@@ -55,7 +82,7 @@ fn rust_client(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: b
 }
 
 /// Starts a Rust server and has C# `connect` to it; the server echoes every frame.
-fn rust_server(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: bool) -> (thread::JoinHandle<Result<(), AuthError>>, Child, BufReader<ChildStdout>) {
+fn rust_server(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: bool) -> (thread::JoinHandle<Result<(), AuthError>>, Peer, BufReader<ChildStdout>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port().to_string();
     let server_pw = server_pw.to_string();
@@ -66,7 +93,7 @@ fn rust_server(client_pw: &str, client_enh: bool, server_pw: &str, server_enh: b
         }
         Ok(())
     });
-    let (child, out) = spawn_peer(&["connect", "127.0.0.1", &port, client_pw], client_enh);
+    let (child, out) = spawn_peer(&["connect", "127.0.0.1", &port, client_pw, "--raw"], client_enh);
     (server, child, out)
 }
 
@@ -137,4 +164,29 @@ fn wrong_password_is_refused_on_both_sides() {
     assert!(line(&mut out).starts_with("AUTH_FAIL "));
     assert!(matches!(server.join().unwrap(), Err(AuthError::WrongPassword)));
     child.wait().unwrap();
+}
+
+#[test]
+fn rust_peer_connection_talks_to_csharp_peer_connection() {
+    let (_child, mut out) = spawn_peer(&["serve", "0", "pw"], false);
+    let ready = line(&mut out);
+    let port: u16 = ready.strip_prefix("READY ").unwrap_or_else(|| panic!("serve said {ready:?}")).parse().unwrap();
+    let ch = SecureChannel::connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), "pw", false).unwrap();
+    assert_eq!(line(&mut out), "AUTH_OK");
+    let conn = PeerConnection::new(ch, Duration::from_secs(2), Duration::from_secs(6));
+    let (tx, got) = mpsc::channel();
+    let run = {
+        let conn = conn.clone();
+        thread::spawn(move || conn.run(|m| tx.send(m).unwrap()))
+    };
+
+    let key = Message::Key { scan_code: 0x1E, extended: false, down: true, vk: 0 };
+    let image = Message::ClipboardImage((0..200 * 1024u32).map(|i| (i * 7 + i / 251) as u8).collect());
+    conn.send(key.clone()).unwrap();
+    assert_eq!(got.recv_timeout(Duration::from_secs(10)).unwrap(), key);
+    conn.send_bulk(image.clone()).unwrap(); // more than one fragment
+    assert!(got.recv_timeout(Duration::from_secs(10)).unwrap() == image, "bulk echo differs");
+
+    conn.close();
+    run.join().unwrap();
 }

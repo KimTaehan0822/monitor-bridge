@@ -127,7 +127,12 @@ static async Task<int> Serve(int port, string password, bool enhanced, bool raw)
         catch (Exception e) when (e is IOException or EndOfStreamException) { return 0; } // the peer closed
     }
     var conn = new PeerConnection(ch);
-    conn.Received += m => conn.Send(m);
+    // Send refuses more than one fragment, so large messages go back the bulk way.
+    conn.Received += m =>
+    {
+        if (MessageCodec.Encode(m).Length > PeerConnection.FragmentSize) _ = conn.SendBulkAsync(m, default).AsTask();
+        else conn.Send(m);
+    };
     await conn.RunAsync(default);
     return 0;
 }
