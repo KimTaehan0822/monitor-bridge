@@ -111,6 +111,25 @@ thread_local! {
 }
 static LAST_CALLBACK_TICK: AtomicU32 = AtomicU32::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Slowest callback since the last install (C# parity): how long after the input it ran, and how long our handler took.
+static MAX_LATE_MS: AtomicU32 = AtomicU32::new(0);
+static MAX_HANDLER_MS: AtomicU32 = AtomicU32::new(0);
+
+fn record(event_time: u32, started: std::time::Instant) {
+    let late = unsafe { GetTickCount() }.wrapping_sub(event_time);
+    if late < 60_000 {
+        MAX_LATE_MS.fetch_max(late, Relaxed);
+    }
+    MAX_HANDLER_MS.fetch_max(started.elapsed().as_millis() as u32, Relaxed);
+}
+
+fn take_stats() -> String {
+    format!(
+        "slowest callback since last install: {}ms after the input, handler {}ms",
+        MAX_LATE_MS.swap(0, Relaxed),
+        MAX_HANDLER_MS.swap(0, Relaxed)
+    )
+}
 /// How many more key events to write to the log (diagnostics for a stuck-keyboard report; 0 = off).
 static DIAG_KEYS: AtomicU32 = AtomicU32::new(0);
 
@@ -142,6 +161,14 @@ fn diag_key(s: &KBDLLHOOKSTRUCT, wparam: usize, handled: bool, blocked: bool) {
     ));
 }
 
+/// Runs its closure when dropped (records a callback's timing on every return path).
+struct Defer<F: FnMut()>(F);
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
 fn stamp() {
     LAST_CALLBACK_TICK.store(unsafe { GetTickCount() }, Relaxed);
 }
@@ -150,6 +177,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
     stamp();
     if code >= 0 {
         let s = &*(lparam as *const MSLLHOOKSTRUCT);
+        let started = std::time::Instant::now();
+        let _rec = Defer(move || record(s.time, started));
         if s.flags & LLMHF_INJECTED == 0 {
             if let Some(e) = mouse_event(wparam as u32, s.pt.x, s.pt.y, s.mouse_data) {
                 // try_borrow_mut: never panic inside a hook, a re-entrant call just passes the event on.
@@ -170,6 +199,8 @@ unsafe extern "system" fn key_proc(code: i32, wparam: usize, lparam: isize) -> i
     stamp();
     if code >= 0 {
         let s = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let started = std::time::Instant::now();
+        let _rec = Defer(move || record(s.time, started));
         let handled = should_handle_key(s.flags, s.extra);
         if !handled {
             diag_key(s, wparam, false, false);
@@ -315,9 +346,14 @@ impl Hooks {
                         }
                         if let Some(unseen) = hooks_missed_input(li.time, LAST_CALLBACK_TICK.load(Relaxed)) {
                             let after = after.clone();
+                            let posted = std::time::Instant::now();
                             inner.invoke(Box::new(move || {
+                                let waited = posted.elapsed().as_millis();
+                                let stats = take_stats();
                                 let what = reinstall();
-                                mb_core::log::info(&format!("hooks stopped receiving input ({unseen}ms of input unseen); reinstalling: {what}"));
+                                mb_core::log::info(&format!(
+                                    "hooks stopped receiving input ({unseen}ms of input unseen); reinstalling: {what}; {stats}; hook thread answered after {waited}ms"
+                                ));
                                 if let Some(f) = after.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                                     f(&what);
                                 }
