@@ -90,13 +90,18 @@ fn other(peer: &str) -> &'static str {
 
 /// Fills the transfer window from a snapshot (C# `UpdateView`). `me`: this PC's name with three PCs or more (then
 /// `peer_name` is the other PC's name); `None` with two.
-pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, me: Option<&str>) {
+/// `mine`: who copied the waiting list (None: no list, Some(true): this PC), for the idle hint.
+pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, me: Option<&str>, mine: Option<bool>) {
     let Some(p) = p else {
         ui.set_has_route(false);
         ui.set_name("전송 중인 파일이 없어요".into());
         ui.set_show_bar(false);
         let from = if me.is_some() { "다른 PC" } else { "상대 PC" };
-        ui.set_status(format!("{from}에서 파일을 복사한 뒤, 탐색기에서 우클릭해 가져오세요.").into());
+        ui.set_status(match mine {
+            None => format!("{from}에서 파일을 복사한 뒤, 탐색기에서 우클릭해 가져오세요."),
+            Some(false) => "탐색기에서 우클릭해 가져오세요.".into(),
+            Some(true) => "다른 PC의 탐색기에서 우클릭해 가져가세요.".into(),
+        }.into());
         ui.set_status_kind(0);
         ui.set_can_cancel(false);
         return;
@@ -124,6 +129,15 @@ pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, m
     ui.set_can_cancel(p.state == TransferState::Running);
 }
 
+/// A list size: under 1MB in KB (rounded up, so only an empty file is 0KB), else as transfers show it.
+pub(crate) fn list_size(bytes: i64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{}KB", (bytes.max(0) + 1023) / 1024)
+    } else {
+        TransferProgress::size(bytes)
+    }
+}
+
 /// The copied-file list as a window shows it; `empty` is the summary when nothing waits ("" hides the list).
 pub(crate) fn pending_info(v: Option<&ListView>, empty: &str) -> PendingInfo {
     let Some(v) = v.filter(|v| v.count > 0) else {
@@ -134,9 +148,9 @@ pub(crate) fn pending_info(v: Option<&ListView>, empty: &str) -> PendingInfo {
         _ if v.locked => "전송 중이라 뺄 수 없어요",
         _ => "",
     };
-    let rows: Vec<PendingRow> = v.items.iter().map(|i| PendingRow { name: i.name.as_str().into(), size: TransferProgress::size(i.bytes).into(), folder: i.folder }).collect();
+    let rows: Vec<PendingRow> = v.items.iter().map(|i| PendingRow { name: i.name.as_str().into(), size: list_size(i.bytes).into(), folder: i.folder }).collect();
     PendingInfo {
-        summary: format!("{}에서 복사함 · {}개 · {}", v.from_label, v.count, TransferProgress::size(v.total_bytes)).into(),
+        summary: format!("{}에서 복사함 · {}개 · {}", v.from_label, v.count, list_size(v.total_bytes)).into(),
         note: note.into(),
         rows: ModelRc::new(VecModel::from(rows)),
         more: if v.more > 0 { format!("외 {}개", v.more).into() } else { Default::default() },
@@ -164,6 +178,11 @@ impl PendingShown {
         Some(info)
     }
 
+    /// Who copied the shown list: None = no list, Some(true) = this PC.
+    pub(crate) fn mine(&self) -> Option<bool> {
+        self.0.borrow().clone().flatten().map(|v| v.owner.is_none())
+    }
+
     /// 빼기 on row `i` of the shown list; nothing while it is being sent.
     pub(crate) fn remove(&self, i: i32, remove: &RemoveFn) {
         let shown = self.0.borrow().clone().flatten();
@@ -173,14 +192,16 @@ impl PendingShown {
     }
 }
 
-/// Fills the transfer window's list and hooks its 빼기; returns the refill the 1 s timer calls.
-pub(crate) fn wire_pending(ui: &TransferWindow, list: impl Fn() -> Option<ListView> + 'static, remove: impl Fn(Option<&str>, Guid16, i32) + 'static) -> impl Fn(&TransferWindow) {
+/// Fills the transfer window's list and hooks its 빼기; returns the refill the 1 s timer calls, which tells who
+/// copied the list (`PendingShown::mine`).
+pub(crate) fn wire_pending(ui: &TransferWindow, list: impl Fn() -> Option<ListView> + 'static, remove: impl Fn(Option<&str>, Guid16, i32) + 'static) -> impl Fn(&TransferWindow) -> Option<bool> {
     let shown = std::rc::Rc::new(PendingShown::default());
     let s = shown.clone();
     let fill = std::rc::Rc::new(move |ui: &TransferWindow| {
         if let Some(p) = s.refresh(&list, "") {
             ui.set_pending(p);
         }
+        s.mine()
     });
     fill(ui);
     let (w, f) = (ui.as_weak(), fill.clone());
@@ -213,13 +234,13 @@ pub fn show_transfer(
     ui.global::<Theme>().set_dark(dark());
     let progress = std::rc::Rc::new(progress);
     let me = std::rc::Rc::new(me);
-    fill_transfer(&ui, progress().as_ref(), me.as_deref());
-    let fill_list = wire_pending(&ui, list, remove);
-    let (w, p, m) = (ui.as_weak(), progress.clone(), me.clone());
+    let fill_list = std::rc::Rc::new(wire_pending(&ui, list, remove));
+    fill_transfer(&ui, progress().as_ref(), me.as_deref(), fill_list(&ui));
+    let (w, p, m, l) = (ui.as_weak(), progress.clone(), me.clone(), fill_list.clone());
     ui.on_cancel(move || {
         cancel();
         if let Some(ui) = w.upgrade() {
-            fill_transfer(&ui, p().as_ref(), m.as_deref());
+            fill_transfer(&ui, p().as_ref(), m.as_deref(), l(&ui));
         }
     });
     ui.on_close_window(|| slint::Timer::single_shot(Duration::ZERO, close_transfer));
@@ -228,16 +249,20 @@ pub fn show_transfer(
         slint::Timer::single_shot(Duration::ZERO, close_transfer);
         slint::CloseRequestResponse::HideWindow
     });
-    let timer = slint::Timer::default();
-    let w = ui.as_weak();
-    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
-        if let Some(ui) = w.upgrade() {
-            fill_transfer(&ui, progress().as_ref(), me.as_deref());
-            fill_list(&ui);
-        }
-    });
     let (cx, cy) = mb_win::tray::cursor_pos();
     let (_, _, right, bottom) = mb_win::tray::work_area_at(cx, cy); // near the tray, on the screen in use
+    let timer = slint::Timer::default();
+    let w = ui.as_weak();
+    let height = Cell::new(ui.get_natural_height());
+    timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+        if let Some(ui) = w.upgrade() {
+            fill_transfer(&ui, progress().as_ref(), me.as_deref(), fill_list(&ui));
+            // A list that appears, grows or locks changes the height: keep the bottom above the taskbar.
+            if height.replace(ui.get_natural_height()) != ui.get_natural_height() {
+                after_shown(&ui, move |ui, h, _| fit(ui.window(), h, |w, hh| (right - w - 16, bottom - hh - 16)));
+            }
+        }
+    });
     ui.window().set_position(PhysicalPosition::new(right - 420, bottom - 220));
     if let Err(e) = ui.show() {
         return mb_core::log::error(&format!("transfer window: {e}"));
@@ -344,7 +369,7 @@ mod tests {
     fn route(p: &TransferProgress, me: Option<&str>) -> (String, String, bool) {
         crate::render::offscreen().unwrap();
         let ui = TransferWindow::new().unwrap();
-        fill_transfer(&ui, Some(p), me);
+        fill_transfer(&ui, Some(p), me, None);
         (ui.get_from_name().into(), ui.get_to_name().into(), ui.get_from_host())
     }
 
@@ -390,5 +415,32 @@ mod tests {
         *shown.borrow_mut() = None;
         fill(&ui);
         assert_eq!(ui.get_pending().summary, "");
+    }
+
+    #[test]
+    fn pending_sizes_under_a_megabyte_in_kb() {
+        assert_eq!(list_size(0), "0KB");
+        assert_eq!(list_size(1), "1KB");
+        assert_eq!(list_size(300 * 1024), "300KB");
+        assert_eq!(list_size(150 * 1024 * 1024), "150MB");
+        assert_eq!(list_size(1_073_741_824), "1.0GB");
+    }
+
+    #[test]
+    fn idle_hint_follows_who_copied() {
+        crate::render::offscreen().unwrap();
+        let ui = TransferWindow::new().unwrap();
+        let hint = |mine| {
+            fill_transfer(&ui, None, None, mine);
+            ui.get_status().to_string()
+        };
+        assert_eq!(hint(None), "상대 PC에서 파일을 복사한 뒤, 탐색기에서 우클릭해 가져오세요.");
+        assert_eq!(hint(Some(false)), "탐색기에서 우클릭해 가져오세요.");
+        assert_eq!(hint(Some(true)), "다른 PC의 탐색기에서 우클릭해 가져가세요.");
+        // The list's owner as the transfer window sees it.
+        let fill = wire_pending(&ui, || Some(crate::render::sample_list(1, false)), |_, _, _| {});
+        assert_eq!(fill(&ui), Some(false));
+        let fill = wire_pending(&ui, || Some(ListView { owner: None, ..crate::render::sample_list(1, false) }), |_, _, _| {});
+        assert_eq!(fill(&ui), Some(true));
     }
 }

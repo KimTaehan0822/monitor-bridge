@@ -228,7 +228,7 @@ pub(crate) fn sample_list(n: usize, locked: bool) -> ListView {
     let items = vec![
         item("방송_오프닝_2026.mp4", 1_073_741_824, false),
         item("배경음악_로파이_플레이리스트_2026년_12월_방송용_최종본_진짜최종.wav", 157_286_400, false),
-        item("썸네일 모음", 57_462_965, true),
+        item("썸네일 모음", 307_200, true),
     ];
     ListView { owner: Some("EDIT".into()), from_label: "편집 PC".into(), id: [7; 16], items: items.into_iter().cycle().take(n).collect(), more: 0, count: n as i32, total_bytes: 1_288_490_189, known: true, locked }
 }
@@ -250,8 +250,8 @@ pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
     for (dark, name, p, list) in cases.into_iter().map(|(d, n, p)| (d, n.to_string(), p, None)).chain(with_lists) {
         let ui = TransferWindow::new().map_err(err)?;
         ui.global::<Theme>().set_dark(dark);
-        windows_view::fill_transfer(&ui, p.as_ref(), None);
-        let _ = windows_view::wire_pending(&ui, move || list.clone(), |_, _, _| {});
+        let fill = windows_view::wire_pending(&ui, move || list.clone(), |_, _, _| {});
+        windows_view::fill_transfer(&ui, p.as_ref(), None, fill(&ui));
         let path = dir.join(format!("transfer-{name}.png"));
         snap(&ui, 400, |u| u.get_natural_height(), &path)?;
         out.push(path);
