@@ -643,8 +643,8 @@ impl Settings {
                 return Some(e);
             }
         }
-        // Empty keys are fine: "not used" twice is not a clash.
-        let keys = [&f.lock_key, &f.quick_key, &f.speed_key];
+        // Empty keys are fine: "not used" twice is not a clash. The PC rows' keys count too (the speed key wins).
+        let keys: Vec<&String> = [&f.lock_key, &f.quick_key, &f.speed_key].into_iter().chain(f.pcs.iter().map(|p| &p.hotkey)).collect();
         if f.host && keys.iter().enumerate().any(|(i, k)| !k.is_empty() && keys[i + 1..].contains(k)) {
             return Some(KEY_CLASH.into());
         }
@@ -1696,6 +1696,22 @@ mod tests {
         s.set_key(SPEED_KEY, String::new());
         (s.form.lock_key, s.form.quick_key) = (String::new(), String::new());
         assert_eq!(s.problem(), None); // three unused keys are fine
+        // A PC row's key may not equal those three or another row's key.
+        s.form.pcs.push(PcConfig { name: "편집컴".into(), address: "192.168.0.11".into(), hotkey: String::new() });
+        s.form.pcs[0].hotkey = "F6".into();
+        assert_eq!(s.problem(), None);
+        for clash in [(0, "F6"), (1, "F6"), (2, "F6")] {
+            (s.form.lock_key, s.form.quick_key, s.form.speed_key) = Default::default();
+            let k = [&mut s.form.lock_key, &mut s.form.quick_key, &mut s.form.speed_key];
+            *k[clash.0] = clash.1.into();
+            assert_eq!(s.problem().as_deref(), Some(KEY_CLASH), "{clash:?}");
+        }
+        (s.form.lock_key, s.form.quick_key, s.form.speed_key) = Default::default();
+        s.form.pcs[1].hotkey = "F6".into();
+        assert_eq!(s.problem().as_deref(), Some(KEY_CLASH), "two rows");
+        s.form.pcs[1].hotkey = "F5".into();
+        assert_eq!(s.problem(), None);
+        (s.form.pcs[0].hotkey, s.form.pcs[1].hotkey) = (String::new(), String::new());
         // The warning compares the peer with the value of the mode in use.
         s.form.fast_speed = "0".into();
         assert_eq!(s.speed_warning(Some(0), true), "");
