@@ -6,7 +6,7 @@
 //! arrive on their own threads and `post` their work to it. Slint callbacks also `post`, so the app is never borrowed
 //! twice.
 
-use crate::clipboard_sync::{ClipboardSync, Link, Opener};
+use crate::clipboard_sync::{ClipboardSync, Link, Opener, SpeedEvent};
 use crate::host::{HostService, HostStatus, BUILD};
 use crate::receiver::ReceiverService;
 use crate::settings_view::{self, n0, Outcome, Saved, SettingsLive, ThemeChoice, MAX_FILE_LIMIT_MB};
@@ -157,12 +157,27 @@ pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
 pub fn apply_in_place(cfg: &mut AppConfig, next: &AppConfig) {
     cfg.file_size_limit_mb = next.file_size_limit_mb;
     cfg.file_speed_limit_mbps = next.file_speed_limit_mbps;
+    cfg.file_speed_fast_mbps = next.file_speed_fast_mbps;
+    cfg.speed_hotkey = next.speed_hotkey.clone();
     cfg.auto_start = next.auto_start;
     cfg.hide_receiver_cursor = next.hide_receiver_cursor;
     cfg.stream_deck_plugin = next.stream_deck_plugin;
     cfg.start_locked = next.start_locked;
     cfg.placements = next.placements.clone();
     cfg.theme = next.theme.clone();
+}
+
+/// A speed change from the main PC (or this PC): the new fast state, and whether `cfg` changed and must be saved
+/// (the mode never is: it starts as base on every start).
+pub fn apply_speed(cfg: &mut AppConfig, fast: bool, e: SpeedEvent) -> (bool, bool) {
+    match e {
+        SpeedEvent::Mode(f) => (f, false),
+        SpeedEvent::Values(base, f) => {
+            let changed = (cfg.file_speed_limit_mbps, cfg.file_speed_fast_mbps) != (base, f);
+            (cfg.file_speed_limit_mbps, cfg.file_speed_fast_mbps) = (base, f);
+            (fast, changed)
+        }
+    }
 }
 
 /// The running transfer, or a finished one for a minute so people can see how it ended (C# `VisibleProgress`).
@@ -350,7 +365,10 @@ struct App {
     live: LiveSlot,
     /// Copy limits for the clipboard sync's threads (the config itself stays on this thread).
     limit_mb: Arc<AtomicI32>,
+    /// This PC's speed now: `cfg.speed_for(fast)`, read by transfers.
     speed_mbps: Arc<AtomicI32>,
+    /// Fast mode, the same on every PC (the main PC decides); false on every start.
+    fast: Arc<AtomicBool>,
     pipe: Arc<StreamDeckPipe>,
     stream_deck_work: mpsc::Sender<Box<dyn FnOnce() + Send>>,
     uac: Option<UacLink>,
@@ -422,7 +440,8 @@ impl App {
         let theme = theme_choice(&cfg.theme);
         Ok(App {
             limit_mb: Arc::new(AtomicI32::new(cfg.file_size_limit_mb)),
-            speed_mbps: Arc::new(AtomicI32::new(cfg.file_speed_limit_mbps)),
+            speed_mbps: Arc::new(AtomicI32::new(cfg.speed_for(false))),
+            fast: Arc::new(AtomicBool::new(false)),
             cfg,
             res,
             tray,
@@ -558,6 +577,10 @@ impl App {
         });
         let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
+        // The main PC tells joining receivers these; a receiver's own copy is replaced by the main PC's on joining.
+        clip.send_speed_values(self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
+        clip.set_speed_mode(self.fast.load(SeqCst));
+        clip.on_speed(|e| post(move |app| app.on_speed(e)));
         let cfg = Arc::new(self.cfg.clone());
         let service = if role == Role::Host {
             self.close_uac_link(); // turned into the game PC: its prompts take its own mouse
@@ -569,7 +592,10 @@ impl App {
             let c = clip.clone();
             h.on_message(move |(pc, m)| c.on_message(&pc, m));
             let c = clip.clone();
-            h.on_pc_list(move |list| c.set_pcs(list));
+            h.on_pc_list(move |list| {
+                c.set_pcs(list);
+                c.share_speed(); // a new-build receiver named itself: it takes the main PC's speed mode and values
+            });
             h.on_ripple(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
             h.on_placements_changed(|p| post(move |app| app.on_placements(p)));
             Service::Host(h)
@@ -703,6 +729,23 @@ impl App {
         self.refresh_tooltip();
         if self.theme == ThemeChoice::System {
             windows_view::set_dark(self.theme.is_dark());
+        }
+    }
+
+    /// Applies a speed change (saving new values, never restarting the link) and tells every PC our new speed.
+    fn on_speed(&mut self, e: SpeedEvent) {
+        let (fast, changed) = apply_speed(&mut self.cfg, self.fast.load(SeqCst), e);
+        self.fast.store(fast, SeqCst);
+        if changed {
+            if let Err(e) = save(&self.cfg) {
+                log::error(&format!("speed values not saved: {e}")); // no notice: the main PC's screen is broadcast
+            }
+        }
+        let speed = self.cfg.speed_for(fast);
+        if self.speed_mbps.swap(speed, SeqCst) != speed {
+            if let Some(c) = self.clip() {
+                c.send_settings();
+            }
         }
     }
 
@@ -1001,7 +1044,9 @@ impl App {
         self.theme = s.theme;
         windows_view::set_dark(self.theme.is_dark());
         self.limit_mb.store(next.file_size_limit_mb, SeqCst);
-        self.speed_mbps.store(next.file_speed_limit_mbps, SeqCst);
+        self.speed_mbps.store(next.speed_for(self.fast.load(SeqCst)), SeqCst);
+        let values = (next.file_speed_limit_mbps, next.file_speed_fast_mbps);
+        let values_changed = values != (self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
         if let Some(l) = live(&self.live).filter(|_| same_connection(&self.cfg, &next) && !uac_changed) {
             // Nothing the link depends on changed: apply in place and keep the connection.
             apply_in_place(&mut self.cfg, &next);
@@ -1016,6 +1061,9 @@ impl App {
                 self.notify(&format!("설정을 저장하지 못했어요: {e}"));
             }
             l.clip.send_settings();
+            if values_changed && !l.clip.send_speed_values(values.0, values.1) {
+                self.notify("메인컴과 연결되어 있지 않아서 이 PC에만 적용돼요. 연결되면 메인컴 값으로 맞춰져요.");
+            }
             return;
         }
         if let Err(e) = save(&next) {
@@ -1286,6 +1334,16 @@ mod tests {
     }
 
     #[test]
+    fn speed_events_change_the_mode_or_the_saved_values() {
+        let mut c = AppConfig::default();
+        c.file_speed_limit_mbps = 30;
+        assert_eq!(apply_speed(&mut c, false, SpeedEvent::Mode(true)), (true, false), "the mode is never saved");
+        assert_eq!(apply_speed(&mut c, true, SpeedEvent::Values(10, 90)), (true, true));
+        assert_eq!((c.file_speed_limit_mbps, c.file_speed_fast_mbps, c.speed_for(true)), (10, 90, 90));
+        assert_eq!(apply_speed(&mut c, true, SpeedEvent::Values(10, 90)), (true, false), "same values: no save");
+    }
+
+    #[test]
     fn settings_save_keeps_the_link_like_csharp() {
         let mut a = AppConfig::default();
         a.password = "pw".into();
@@ -1293,6 +1351,8 @@ mod tests {
         let mut b = a.clone();
         b.file_size_limit_mb = 900;
         b.file_speed_limit_mbps = 0;
+        b.file_speed_fast_mbps = 77;
+        b.speed_hotkey = "F9".into();
         b.auto_start = true;
         b.stream_deck_plugin = true;
         b.start_locked = true;

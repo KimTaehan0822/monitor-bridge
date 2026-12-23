@@ -60,6 +60,13 @@ type ConnFn = dyn Fn() -> Vec<Link> + Send + Sync;
 pub type Opener = dyn Fn(&str) -> Result<FileLink, LinkError> + Send + Sync;
 type Callback<T> = OnceLock<Box<dyn Fn(T) + Send + Sync>>;
 
+/// A speed change for the app to apply: the mode (fast or not), or the two values (base, fast) to save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedEvent {
+    Mode(bool),
+    Values(i32, i32),
+}
+
 enum Job {
     Changed,
     /// From that PC: put on our clipboard and pass on to the other PCs.
@@ -108,6 +115,8 @@ struct Routes {
     limit_bytes: Arc<dyn Fn() -> u64 + Send + Sync>,
     speed_mbps: Arc<dyn Fn() -> i32 + Send + Sync>,
     file_q: Sender<FileJob>,
+    /// This PC is a receiver: its one link ("") is the main PC's.
+    receiver: bool,
 }
 
 impl Routes {
@@ -143,12 +152,12 @@ impl Routes {
     /// A link that knows the several-PC messages: the game PC learns it from `PeerName`; a receiver's one link
     /// ("") is to a new game PC once that sent a `PcList` (older ones never do).
     fn is_new(&self, pc: &str, new_build: bool) -> bool {
-        new_build || (pc.is_empty() && !lock(&self.pcs).is_empty())
+        new_build || (self.receiver && pc.is_empty() && !lock(&self.pcs).is_empty())
     }
 
     fn send(self: &Arc<Self>, to: &str, m: Message) {
         // Old builds do not know the file-list messages: they only go to links that said they are new.
-        let new_only = matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. });
+        let new_only = matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. } | Message::SpeedValues { .. } | Message::SpeedMode { .. });
         if to == EVERY_PC {
             for (id, c, new_build) in self.links() {
                 if !new_only || self.is_new(&id, new_build) {
@@ -339,6 +348,9 @@ pub struct ClipboardSync {
     /// The links seen by the last `check_links`.
     known: Mutex<Vec<(String, Arc<PeerConnection>)>>,
     notify: Arc<dyn Fn(&str) + Send + Sync>,
+    /// (fast, base, fast value) as the main PC last set them; it tells joining receivers.
+    speed: Mutex<(bool, i32, i32)>,
+    on_speed: Callback<SpeedEvent>,
     _watch: Option<Box<dyn Send + Sync>>,
 }
 
@@ -383,6 +395,8 @@ impl ClipboardSync {
             limit_bytes: limit_bytes.clone(),
             speed_mbps: speed_mbps.clone(),
             file_q: file_q.clone(),
+            // The other PC of a receiver is the 메인컴 (tray_app `peer_name`).
+            receiver: peer_name == "메인컴",
         });
         // FileTransfer runs these under its lock: none of them calls back into it, none waits on the network
         // except `send_bulk` on its own sender thread.
@@ -449,7 +463,7 @@ impl ClipboardSync {
                 None
             }
         };
-        ClipboardSync { inner, jobs, file_q, known: Mutex::new(Vec::new()), notify, _watch: watch }
+        ClipboardSync { inner, jobs, file_q, known: Mutex::new(Vec::new()), notify, speed: Mutex::new((false, 0, 0)), on_speed: OnceLock::new(), _watch: watch }
     }
 
     /// Messages from the PC `from` (its link's pc_id), on that link's network thread.
@@ -496,8 +510,96 @@ impl ClipboardSync {
             m if is_file_message(&m) => {
                 let _ = self.file_q.send(FileJob::Msg(from.into(), m));
             }
+            Message::SpeedMode { .. } | Message::SpeedValues { .. } => self.on_speed_message(from, m),
             _ => {}
         }
+    }
+
+    // ---- speed modes: the main PC decides, every new-build PC follows ----
+
+    /// A receiver takes speed changes only from the main PC; the main PC takes a receiver's, applies it and sends
+    /// it to every new-build PC (back to the sender too, as its confirmation).
+    fn on_speed_message(&self, from: &str, m: Message) {
+        let routes = &self.inner.routes;
+        if routes.receiver != from.is_empty() {
+            return;
+        }
+        let e = match m {
+            Message::SpeedMode { fast } => SpeedEvent::Mode(fast),
+            Message::SpeedValues { base_mbps, fast_mbps } => SpeedEvent::Values(base_mbps, fast_mbps),
+            _ => return,
+        };
+        self.apply_speed(e);
+        if !routes.receiver {
+            routes.send(EVERY_PC, m);
+        }
+    }
+
+    fn apply_speed(&self, e: SpeedEvent) {
+        {
+            let mut s = lock(&self.speed);
+            match e {
+                SpeedEvent::Mode(f) => s.0 = f,
+                SpeedEvent::Values(b, f) => (s.1, s.2) = (b, f),
+            }
+        }
+        if let Some(cb) = self.on_speed.get() {
+            cb(e);
+        }
+    }
+
+    /// A receiver linked to a new-build main PC: its changes go there and come back from it to every PC.
+    fn via_main(&self) -> bool {
+        let r = &self.inner.routes;
+        r.receiver && r.main("").is_some() && r.is_new("", false)
+    }
+
+    /// Fast or base mode, from this PC (transfer window, tray, hotkey, Stream Deck). The desired state, not a
+    /// toggle. Applied through `on_speed`: at once on the main PC or a receiver without one, else when the main
+    /// PC sends it back.
+    pub fn set_speed_mode(&self, fast: bool) {
+        let m = Message::SpeedMode { fast };
+        if self.via_main() {
+            return self.inner.routes.send("", m);
+        }
+        self.apply_speed(SpeedEvent::Mode(fast));
+        if !self.inner.routes.receiver {
+            self.inner.routes.send(EVERY_PC, m);
+        }
+    }
+
+    /// The two values saved in this PC's settings (the app applied them here already; clamped to 0..=1000 as the
+    /// decoder takes them). False on a receiver without a new-build main PC: they stay on this PC.
+    pub fn send_speed_values(&self, base: i32, fast: i32) -> bool {
+        let clamp = |v: i32| v.clamp(0, crate::settings_view::MAX_SPEED_MBPS);
+        let (base, fast) = (clamp(base), clamp(fast));
+        let m = Message::SpeedValues { base_mbps: base, fast_mbps: fast };
+        if self.via_main() {
+            self.inner.routes.send("", m);
+            return true;
+        }
+        {
+            let mut s = lock(&self.speed);
+            (s.1, s.2) = (base, fast);
+        }
+        if self.inner.routes.receiver {
+            return false;
+        }
+        self.inner.routes.send(EVERY_PC, m);
+        true
+    }
+
+    /// The main PC, when its PC list changes (a new-build receiver just named itself): every new-build PC gets the
+    /// values and the mode.
+    pub fn share_speed(&self) {
+        let (fast, base, fast_mbps) = *lock(&self.speed);
+        self.inner.routes.send(EVERY_PC, Message::SpeedValues { base_mbps: base, fast_mbps });
+        self.inner.routes.send(EVERY_PC, Message::SpeedMode { fast });
+    }
+
+    /// Speed changes for the app to apply (on the thread that got them).
+    pub fn on_speed(&self, cb: impl Fn(SpeedEvent) + Send + Sync + 'static) {
+        let _ = self.on_speed.set(Box::new(cb));
     }
 
     /// The main PC's name: the PC list's first entry (a receiver hears it in `PcList`).
@@ -565,6 +667,11 @@ impl ClipboardSync {
         };
         for pc in &gone {
             let _ = self.file_q.send(FileJob::Dropped(pc.clone()));
+        }
+        // A receiver away from its main PC forgets the PC list, so an older main PC it links to next is not taken
+        // for a new build (`is_new`).
+        if self.inner.routes.receiver && gone.iter().any(|pc| pc.is_empty()) && !now.iter().any(|(id, _, _)| id.is_empty()) {
+            self.set_pcs(Vec::new());
         }
         for (pc, c, _) in &new {
             self.settings_to(c);
@@ -1271,6 +1378,152 @@ mod tests {
         let start = Instant::now();
         mine.run(|_| {}); // returns once the other end hangs up
         assert!(start.elapsed() < Duration::from_secs(10), "closed at once, not by the idle timer");
+    }
+
+    // ---- speed modes ----
+
+    type Events = Arc<Mutex<Vec<SpeedEvent>>>;
+
+    /// What the app does with a speed event: records it, and on a mode change sets this PC's speed (`base` or
+    /// `fast`) and tells every PC again (`send_settings`).
+    fn follow_speed(s: &Side, base: i32, fast: i32) -> Events {
+        let (events, speed, me): (Events, _, _) = (Arc::default(), s.speed.clone(), Arc::downgrade(&s.sync));
+        let e = events.clone();
+        s.speed.store(base, SeqCst);
+        s.sync.on_speed(move |ev| {
+            e.lock().unwrap().push(ev);
+            if let SpeedEvent::Mode(f) = ev {
+                speed.store(if f { fast } else { base }, SeqCst);
+                if let Some(me) = me.upgrade() {
+                    me.send_settings();
+                }
+            }
+        });
+        events
+    }
+
+    fn events_are(what: &str, e: &Events, want: &[SpeedEvent]) {
+        wait_for(what, || (e.lock().unwrap().as_slice() == want).then_some(()));
+    }
+
+    /// The main PC and two new-build receivers that have its PC list.
+    fn three_new() -> (Side, Side, Side) {
+        let (game, rx1, rx2) = (side("서브컴퓨터"), side("메인컴"), side("메인컴"));
+        connect(&game, "RX1", &rx1, true);
+        connect(&game, "RX2", &rx2, true);
+        for s in [&game, &rx1, &rx2] {
+            s.sync.set_pcs(pcs());
+        }
+        (game, rx1, rx2)
+    }
+
+    fn is_speed(m: &Message) -> bool {
+        matches!(m, Message::SpeedMode { .. } | Message::SpeedValues { .. })
+    }
+
+    #[test]
+    fn receiver_mode_change_reaches_every_pc() {
+        let (game, rx1, rx2) = three_new();
+        let e: Vec<Events> = [&game, &rx1, &rx2].map(|s| follow_speed(s, 10, 100)).into();
+        rx1.sync.set_speed_mode(true);
+        for (e, who) in e.iter().zip(["main PC", "the receiver that asked", "the other receiver"]) {
+            events_are(who, e, &[SpeedEvent::Mode(true)]);
+        }
+        // A desired state, not a toggle: asking again changes nothing.
+        rx2.sync.set_speed_mode(true);
+        events_are("the main PC again", &e[0], &[SpeedEvent::Mode(true), SpeedEvent::Mode(true)]);
+        events_are("rx1 again", &e[1], &[SpeedEvent::Mode(true), SpeedEvent::Mode(true)]);
+    }
+
+    #[test]
+    fn values_saved_on_a_receiver_reach_every_pc() {
+        let (game, rx1, rx2) = three_new();
+        let e: Vec<Events> = [&game, &rx1, &rx2].map(|s| follow_speed(s, 10, 100)).into();
+        assert!(rx2.sync.send_speed_values(20, 5000), "went to the main PC");
+        for e in &e {
+            events_are("values", e, &[SpeedEvent::Values(20, 1000)]); // clamped to what the decoder takes
+        }
+        // Saved on the main PC: to every receiver; the main PC applied it itself already.
+        assert!(game.sync.send_speed_values(-3, 40));
+        events_are("rx1", &e[1], &[SpeedEvent::Values(20, 1000), SpeedEvent::Values(0, 40)]);
+        events_are("rx2", &e[2], &[SpeedEvent::Values(20, 1000), SpeedEvent::Values(0, 40)]);
+        assert_eq!(*e[0].lock().unwrap(), [SpeedEvent::Values(20, 1000)]);
+    }
+
+    #[test]
+    fn new_receiver_gets_mode_and_values_on_join() {
+        let game = side("서브컴퓨터");
+        game.sync.send_speed_values(30, 90);
+        game.sync.set_speed_mode(true);
+        let rx = side("메인컴");
+        let e = follow_speed(&rx, 1, 2);
+        connect(&game, "RX1", &rx, true);
+        rx.sync.set_pcs(pcs());
+        game.sync.share_speed(); // as the main PC does when it sends a new PC list
+        events_are("join", &e, &[SpeedEvent::Values(30, 90), SpeedEvent::Mode(true)]);
+    }
+
+    #[test]
+    fn old_build_link_gets_no_speed_messages() {
+        let (game, old, new) = (side("서브컴퓨터"), side("메인컴"), side("메인컴"));
+        connect(&game, "OLD", &old, false);
+        connect(&game, "NEW", &new, true);
+        new.sync.set_pcs(pcs());
+        let e = follow_speed(&new, 1, 2);
+        game.sync.set_pcs(pcs());
+        assert!(!game.sync.inner.routes.is_new("", false), "the main PC has no unnamed new-build link");
+        game.sync.send_speed_values(5, 6);
+        game.sync.set_speed_mode(true);
+        game.sync.share_speed();
+        events_are("new build", &e, &[SpeedEvent::Values(5, 6), SpeedEvent::Mode(true), SpeedEvent::Values(5, 6), SpeedEvent::Mode(true)]);
+        thread::sleep(Duration::from_millis(300));
+        assert!(!old.got.lock().unwrap().iter().any(is_speed));
+        // A receiver of an older main PC (no PC list) applies its own change and sends nothing.
+        let (old_main, rx) = (side("서브컴퓨터"), side("메인컴"));
+        connect(&old_main, "RX", &rx, false);
+        let e = follow_speed(&rx, 1, 2);
+        rx.sync.set_speed_mode(true);
+        events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
+        assert!(!rx.sync.send_speed_values(3, 4), "stays on this PC");
+        thread::sleep(Duration::from_millis(300));
+        assert!(!old_main.got.lock().unwrap().iter().any(is_speed));
+    }
+
+    #[test]
+    fn disconnected_receiver_applies_locally() {
+        let rx = side("메인컴");
+        rx.sync.set_pcs(pcs()); // heard a list before
+        let e = follow_speed(&rx, 1, 2);
+        rx.sync.set_speed_mode(true);
+        events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
+        assert_eq!(rx.speed.load(SeqCst), 2);
+        assert!(!rx.sync.send_speed_values(3, 4), "the app shows the not-connected notice");
+    }
+
+    #[test]
+    fn receiver_forgets_the_pc_list_when_the_main_pc_drops() {
+        let (_game, rx1, _rx2) = three_new();
+        assert!(rx1.sync.main_name().is_some());
+        let (_, c, _) = rx1.slot.lock().unwrap().pop().unwrap();
+        c.close();
+        assert!(rx1.sync.check_links());
+        assert_eq!(rx1.sync.main_name(), None, "an older main PC it reconnects to is not taken for a new build");
+        let e = follow_speed(&rx1, 1, 2);
+        rx1.sync.set_speed_mode(true);
+        events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
+    }
+
+    #[test]
+    fn mode_change_resends_peer_speed() {
+        let (game, rx1, _rx2) = three_new();
+        for s in [&game, &rx1] {
+            follow_speed(s, 10, 100);
+            s.sync.send_settings();
+        }
+        wait_for("base speeds", || (rx1.sync.peer_speed_mbps() == Some(10) && game.sync.peer_speed_mbps() == Some(10)).then_some(()));
+        rx1.sync.set_speed_mode(true);
+        wait_for("rx1 hears the main PC's fast speed", || (rx1.sync.peer_speed_mbps() == Some(100)).then_some(()));
+        wait_for("the main PC hears rx1's fast speed", || (game.sync.peer_speed_mbps() == Some(100)).then_some(()));
     }
 
     /// Kills the C# peer when the test ends, even by a failed assert.
