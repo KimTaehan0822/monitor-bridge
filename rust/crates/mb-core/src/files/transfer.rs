@@ -11,7 +11,7 @@ use super::progress::{TransferProgress, TransferState};
 use super::receiver::{FileReceiver, STAGING_FOLDER_NAME};
 use super::tracker::{now_ms, TransferTracker};
 use crate::log;
-use crate::protocol::messages::{Guid16, Message};
+use crate::protocol::messages::{FileItem, Guid16, Message, MAX_ITEMS};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::collections::{HashMap, VecDeque};
@@ -66,6 +66,24 @@ impl FileListOffer {
     }
 }
 
+/// The copied-file list to show: this PC's or the latest of another PC.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListView {
+    /// None = this PC copied; Some(pc) = that PC did (Some("") = the main PC seen from a sub PC).
+    pub owner: Option<String>,
+    pub from_label: String,
+    pub id: Guid16,
+    /// At most `MAX_ITEMS`; `more` counts the rest.
+    pub items: Vec<FileItem>,
+    pub more: i32,
+    pub count: i32,
+    pub total_bytes: i64,
+    /// false = an old build copied: counts only, no items.
+    pub known: bool,
+    /// Being sent or waiting to be: no removing.
+    pub locked: bool,
+}
+
 /// Sends a message to a PC by its pc_id.
 pub type SendFn = dyn Fn(&str, Message) + Send + Sync;
 pub type SendBulkFn = dyn Fn(&str, Message) -> io::Result<()> + Send + Sync;
@@ -112,11 +130,17 @@ struct State {
     offer_id: Guid16,
     offer_paths: Option<Vec<PathBuf>>,
     offer_msg: Option<FileListOffer>,
+    /// One per offered path, in the same order.
+    offer_items: Vec<FileItem>,
     /// To which PC, which offer.
     sending: Option<(String, Guid16, Arc<AtomicBool>)>,
     // Receiver side.
     /// The latest offer of any PC, with that PC.
     pending: Option<(String, FileListOffer)>,
+    /// The top items of `pending` with the count past `MAX_ITEMS`; None until they come (old builds never send them).
+    pending_items: Option<(Vec<FileItem>, i32)>,
+    /// Our copy changed after `pending` did: `list_view` shows ours.
+    mine_newer: bool,
     /// Asked that PC for that offer; its files have not started coming yet.
     requested: Option<(String, Guid16)>,
     requested_folder: PathBuf,
@@ -248,8 +272,11 @@ impl FileTransfer {
             offer_id: NO_ID,
             offer_paths: None,
             offer_msg: None,
+            offer_items: Vec::new(),
             sending: None,
             pending: None,
+            pending_items: None,
+            mine_newer: false,
             requested: None,
             requested_folder: PathBuf::new(),
             rx: None,
@@ -373,24 +400,22 @@ impl FileTransfer {
         let me = self.clone();
         // Sizing a big folder walks the disk; keep it off the clipboard (UI) thread.
         std::thread::spawn(move || {
-            let (entries, total) = FileBundle::plan(&copy);
-            let id = new_id();
+            let mut any = false;
+            let items: Vec<FileItem> = copy
+                .iter()
+                .map(|p| {
+                    let one = std::slice::from_ref(p);
+                    let (entries, bytes) = FileBundle::plan(one);
+                    any |= !entries.is_empty();
+                    FileItem { name: name_of(one), bytes, folder: p.is_dir() }
+                })
+                .collect();
             let mut s = me.st();
             if seq != s.offer_seq {
                 return; // a newer copy won
             }
-            if entries.is_empty() {
-                s.offer_id = NO_ID;
-                s.offer_paths = None;
-                s.offer_msg = None;
-            } else {
-                s.offer_id = id;
-                s.offer_msg = Some(FileListOffer { id, count: copy.len() as i32, total_bytes: total, first_name: name_of(&copy) });
-                s.offer_paths = Some(copy);
-            }
             // Sent under the same lock as the check, so a late offer can never overtake a newer copy.
-            let msg = s.offer_msg.clone().unwrap_or_else(FileListOffer::empty);
-            (me.inner.cb.send)(EVERY_PC, msg.to_message());
+            me.set_offer(&mut s, if any { copy } else { Vec::new() }, items);
         });
     }
 
@@ -398,17 +423,109 @@ impl FileTransfer {
     pub fn withdraw(&self) {
         let mut s = self.st();
         s.offer_seq += 1;
-        s.offer_id = NO_ID;
-        s.offer_paths = None;
-        s.offer_msg = None;
-        (self.inner.cb.send)(EVERY_PC, FileListOffer::empty().to_message());
+        self.set_offer(&mut s, Vec::new(), Vec::new());
+    }
+
+    /// Caller holds the lock. Replaces what is on offer (nothing when `paths` is empty) under a new id and tells every PC.
+    fn set_offer(&self, s: &mut State, paths: Vec<PathBuf>, items: Vec<FileItem>) {
+        if paths.is_empty() {
+            s.offer_id = NO_ID;
+            s.offer_paths = None;
+            s.offer_msg = None;
+            s.offer_items = Vec::new();
+        } else {
+            let id = new_id();
+            let total_bytes = items.iter().map(|i| i.bytes).sum();
+            s.offer_id = id;
+            s.offer_msg = Some(FileListOffer { id, count: paths.len() as i32, total_bytes, first_name: name_of(&paths) });
+            s.offer_paths = Some(paths);
+            s.offer_items = items;
+        }
+        s.mine_newer = true;
+        self.announce(s, EVERY_PC);
+    }
+
+    /// Caller holds the lock. The offer (or that there is none), then its items right behind it.
+    fn announce(&self, s: &State, to: &str) {
+        let send = &self.inner.cb.send;
+        send(to, s.offer_msg.clone().unwrap_or_else(FileListOffer::empty).to_message());
+        if s.offer_msg.is_some() {
+            let (items, more) = top_items(&s.offer_items);
+            send(to, Message::FileListItems { from_pc_id: String::new(), id: s.offer_id, items, more });
+        }
     }
 
     /// On (re)connect: tell that PC (`EVERY_PC`: all) what is on offer, or that nothing is, so it never keeps a
     /// stale list. The same id is re-sent, so a request already on its way still matches.
     pub fn reannounce(&self, to: &str) {
         let s = self.st();
-        (self.inner.cb.send)(to, s.offer_msg.clone().unwrap_or_else(FileListOffer::empty).to_message());
+        self.announce(&s, to);
+    }
+
+    /// Our offer is being sent or waits to be.
+    fn offer_locked(s: &State) -> bool {
+        let id = s.offer_id;
+        s.sending.as_ref().is_some_and(|(_, i, _)| *i == id) || s.waiting.iter().any(|w| matches!(w, Waiting::Send { id: i, .. } if *i == id))
+    }
+
+    /// Caller holds the lock. Takes one item off our list and offers the rest under a new id; stale or locked asks are ignored.
+    fn remove_mine(&self, s: &mut State, id: Guid16, index: i32) {
+        let len = s.offer_paths.as_ref().map_or(0, Vec::len);
+        if id == NO_ID || id != s.offer_id || Self::offer_locked(s) || index < 0 || index as usize >= len {
+            log::info(&format!("file list remove ignored (index {index})"));
+            return;
+        }
+        let mut paths = s.offer_paths.clone().unwrap_or_default();
+        let mut items = std::mem::take(&mut s.offer_items);
+        paths.remove(index as usize);
+        if (index as usize) < items.len() {
+            items.remove(index as usize);
+        }
+        self.set_offer(s, paths, items);
+    }
+
+    /// The person removes an item from a list. `owner` None = ours; else that PC (which owns the list) is asked.
+    pub fn remove_item(&self, owner: Option<&str>, id: Guid16, index: i32) {
+        match owner {
+            None => self.remove_mine(&mut self.st(), id, index),
+            Some(pc) => (self.inner.cb.send)(pc, Message::FileListRemove { owner_pc_id: pc.to_string(), id, index }),
+        }
+    }
+
+    /// The list to show: ours if it changed last, else the latest of another PC.
+    pub fn list_view(&self) -> Option<ListView> {
+        let s = self.st();
+        let mine = s.offer_msg.as_ref().filter(|_| s.mine_newer || s.pending.is_none());
+        if let Some(o) = mine {
+            let (items, more) = top_items(&s.offer_items);
+            return Some(ListView {
+                owner: None,
+                from_label: "이 PC".into(),
+                id: o.id,
+                items,
+                more,
+                count: o.count,
+                total_bytes: o.total_bytes,
+                known: true,
+                locked: Self::offer_locked(&s),
+            });
+        }
+        let (pc, o) = s.pending.as_ref()?;
+        let fetching = s.requested_is(pc, o.id)
+            || s.rx_is(pc, o.id)
+            || s.waiting.iter().any(|w| matches!(w, Waiting::Fetch { from, id, .. } if from == pc && *id == o.id));
+        let (items, more) = s.pending_items.clone().unwrap_or_default();
+        Some(ListView {
+            owner: Some(pc.clone()),
+            from_label: self.peer_label(pc),
+            id: o.id,
+            items,
+            more,
+            count: o.count,
+            total_bytes: o.total_bytes,
+            known: s.pending_items.is_some(),
+            locked: fetching,
+        })
     }
 
     /// Caller holds the lock (passes the state in).
@@ -697,12 +814,24 @@ impl FileTransfer {
         let cb = &self.inner.cb;
         match m {
             Message::FileListOffer { id, count, total_bytes, first_name } => {
+                let same = s.pending.as_ref().is_some_and(|(pc, p)| pc == from && p.id == id);
                 if count > 0 {
                     s.pending = Some((from.to_string(), FileListOffer { id, count, total_bytes, first_name }));
+                    s.mine_newer = false;
                 } else if s.pending.as_ref().is_some_and(|(pc, _)| pc == from) {
                     s.pending = None; // that PC copied something else; another PC's offer stays
                 }
+                if !same || count <= 0 {
+                    s.pending_items = None; // a re-announce of the same list keeps its items
+                }
             }
+            Message::FileListItems { from_pc_id, id, items, more } => {
+                let owner = if from_pc_id.is_empty() { from } else { from_pc_id.as_str() };
+                if s.pending.as_ref().is_some_and(|(pc, p)| pc == owner && p.id == id) {
+                    s.pending_items = Some((items, more));
+                }
+            }
+            Message::FileListRemove { id, index, .. } => self.remove_mine(s, id, index),
             Message::FileRequest(id) => {
                 let sending_to_it = s.sending.as_ref().is_some_and(|(to, _, _)| to == from);
                 match s.offer_paths.clone() {
@@ -833,6 +962,12 @@ impl FileTransfer {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&self.inner.staging_record)?;
         writeln!(f, "{}", staging.display())
     }
+}
+
+/// The first `MAX_ITEMS` items and how many are left out.
+fn top_items(all: &[FileItem]) -> (Vec<FileItem>, i32) {
+    let n = all.len().min(MAX_ITEMS);
+    (all[..n].to_vec(), (all.len() - n) as i32)
 }
 
 fn set_or_clear(map: &mut HashMap<String, i32>, pc: &str, v: Option<i32>) {
@@ -1420,11 +1555,11 @@ mod tests {
         t.reannounce(P);
         assert_eq!(rig.replies(), vec![empty_offer()]);
         t.offer(&[rig.source("a.txt", 10)]);
-        rig.wait_for(|| (rig.replies().len() >= 2).then_some(()));
-        let offer = rig.replies()[1].clone();
+        rig.wait_for(|| (rig.replies().len() >= 3).then_some(()));
+        let sent = rig.replies()[1..3].to_vec(); // the offer and its items
         rig.sh.replies.lock().unwrap().clear();
         t.reannounce(P);
-        assert_eq!(rig.replies(), vec![offer]); // same id: a request already on its way still matches
+        assert_eq!(rig.replies(), sent); // same id: a request already on its way still matches; the list comes back too
     }
 
     #[test]
@@ -1497,6 +1632,176 @@ mod tests {
         t.on_disconnected(P);
         t.on_disconnected(P);
         assert_eq!(rig.notices().iter().filter(|n| n.contains("연결이 끊겨서")).count(), 1);
+    }
+
+    // ---- copied-file list ----
+
+    fn list_msgs(rig: &Rig) -> Vec<Message> {
+        rig.replies().into_iter().filter(|m| matches!(m, Message::FileListOffer { .. } | Message::FileListItems { .. })).collect()
+    }
+
+    fn items_of(m: &Message) -> (Guid16, Vec<FileItem>, i32) {
+        match m {
+            Message::FileListItems { from_pc_id, id, items, more } if from_pc_id.is_empty() => (*id, items.clone(), *more),
+            other => panic!("not items: {other:?}"),
+        }
+    }
+
+    /// Offers these files and waits until the list went out; then forgets the messages sent so far.
+    fn offered(rig: &Rig, t: &FileTransfer, names: &[&str]) -> Guid16 {
+        let paths: Vec<PathBuf> = names.iter().map(|n| rig.source(n, 10)).collect();
+        t.offer(&paths);
+        let id = rig.wait_for(|| rig.replies().iter().find(|m| matches!(m, Message::FileListItems { .. })).map(|m| items_of(m).0));
+        rig.sh.replies.lock().unwrap().clear();
+        id
+    }
+
+    fn remove(id: Guid16, index: i32) -> Message {
+        Message::FileListRemove { owner_pc_id: String::new(), id, index }
+    }
+
+    #[test]
+    fn offer_sends_items_right_after_the_offer() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let dir = rig.folder("src").join("dirx");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("in.bin"), [0u8; 7]).unwrap();
+        t.offer(&[rig.source("a.txt", 10), dir.clone()]);
+        rig.wait_for(|| (list_msgs(&rig).len() == 2).then_some(()));
+        let m = list_msgs(&rig);
+        assert!(matches!(m[0], Message::FileListOffer { count: 2, total_bytes: 17, .. }));
+        let (id, items, more) = items_of(&m[1]);
+        assert_eq!(id, t.list_view().unwrap().id);
+        assert_eq!(
+            items,
+            vec![FileItem { name: "a.txt".into(), bytes: 10, folder: false }, FileItem { name: "dirx".into(), bytes: 7, folder: true }]
+        );
+        assert_eq!(more, 0);
+
+        rig.sh.replies.lock().unwrap().clear();
+        let many: Vec<PathBuf> = (0..201).map(|i| rig.source(&format!("m{i}.txt"), 1)).collect();
+        t.offer(&many);
+        rig.wait_for(|| (list_msgs(&rig).len() == 2).then_some(()));
+        let (_, items, more) = items_of(&list_msgs(&rig)[1]);
+        assert_eq!((items.len(), more), (200, 1));
+        let v = t.list_view().unwrap();
+        assert_eq!((v.owner, v.from_label.as_str(), v.count, v.known, v.locked), (None, "이 PC", 201, true, false));
+    }
+
+    #[test]
+    fn remove_reoffers_the_rest_with_a_new_id() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let id = offered(&rig, &t, &["a.txt", "b.txt", "c.txt"]);
+        t.on_message(P, remove(id, 1));
+        let m = list_msgs(&rig);
+        assert_eq!(m.len(), 2);
+        let Message::FileListOffer { id: new, count, total_bytes, .. } = m[0].clone() else { panic!() };
+        assert_eq!((count, total_bytes), (2, 20));
+        assert_ne!(new, id);
+        let (iid, items, _) = items_of(&m[1]);
+        assert_eq!(iid, new);
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["a.txt", "c.txt"]);
+        // The PC that copied can remove too.
+        t.remove_item(None, new, 0);
+        let (_, items, _) = items_of(list_msgs(&rig).last().unwrap());
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["c.txt"]);
+    }
+
+    #[test]
+    fn remove_with_an_old_id_or_bad_index_is_ignored() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let id = offered(&rig, &t, &["a.txt", "b.txt", "c.txt"]);
+        t.on_message(P, remove(gid(9), 0));
+        t.on_message(P, remove(id, -1));
+        t.on_message(P, remove(id, 3));
+        assert!(rig.replies().is_empty());
+        assert_eq!(t.list_view().unwrap().items.len(), 3);
+    }
+
+    #[test]
+    fn remove_while_sending_or_waiting_is_ignored_and_view_is_locked() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let src = rig.source("big.bin", CHUNK_SIZE * 3);
+        t.offer(&[src, rig.source("b.txt", 10)]);
+        let id = rig.wait_for(|| rig.replies().iter().find(|m| matches!(m, Message::FileListItems { .. })).map(|m| items_of(m).0));
+        rig.sh.replies.lock().unwrap().clear();
+        rig.sh.hold_chunk2.store(true, Ordering::SeqCst);
+        t.on_message(P, Message::FileRequest(id));
+        t.on_message(Q, Message::FileRequest(id)); // waits behind P's
+        assert!(t.list_view().unwrap().locked);
+        t.on_message(P, remove(id, 0));
+        t.remove_item(None, id, 1);
+        assert!(list_msgs(&rig).is_empty());
+        rig.sh.hold_chunk2.store(false, Ordering::SeqCst);
+        rig.wait_end();
+    }
+
+    #[test]
+    fn removing_the_last_item_clears_the_offer() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let id = offered(&rig, &t, &["a.txt"]);
+        t.on_message(P, remove(id, 0));
+        assert_eq!(list_msgs(&rig), vec![empty_offer()]);
+        assert!(t.list_view().is_none());
+    }
+
+    #[test]
+    fn remove_item_of_another_pc_asks_that_pc() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        t.remove_item(Some(P), gid(3), 2);
+        assert!(rig.sent_to(P, Message::FileListRemove { owner_pc_id: P.into(), id: gid(3), index: 2 }));
+    }
+
+    #[test]
+    fn pending_items_follow_their_offer() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let item = FileItem { name: "a.txt".into(), bytes: 3, folder: false };
+        let items = |from: &str, id| Message::FileListItems { from_pc_id: from.into(), id, items: vec![item.clone()], more: 0 };
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        t.on_message(P, items("", gid(2))); // another list: not this one's
+        assert!(!t.list_view().unwrap().known);
+        t.on_message(P, items("", gid(1)));
+        let v = t.list_view().unwrap();
+        assert_eq!((v.owner.as_deref(), v.id, v.known, v.items.clone(), v.from_label.as_str()), (Some(P), gid(1), true, vec![item.clone()], "메인컴"));
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt")); // re-announced on reconnect: same list
+        assert!(t.list_view().unwrap().known);
+        t.on_message(P, Message::FileListOffer { id: gid(2), count: 4, total_bytes: 70, first_name: "big".into() });
+        let v = t.list_view().unwrap();
+        assert_eq!((v.known, v.count, v.total_bytes), (false, 4, 70));
+        // A list relayed by the main PC names the PC that copied.
+        t.on_message(P, items(Q, gid(2)));
+        assert!(!t.list_view().unwrap().known);
+        t.on_message(P, items(P, gid(2)));
+        assert!(t.list_view().unwrap().known);
+    }
+
+    #[test]
+    fn old_build_offer_shows_counts_only() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        t.on_message(P, Message::FileListOffer { id: gid(1), count: 5, total_bytes: 99, first_name: "x 외 4개".into() });
+        let v = t.list_view().unwrap();
+        assert_eq!((v.known, v.count, v.total_bytes, v.items.len(), v.locked), (false, 5, 99, 0, false));
+    }
+
+    #[test]
+    fn the_newest_list_is_shown() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        offered(&rig, &t, &["mine.txt"]);
+        assert_eq!(t.list_view().unwrap().owner, None);
+        t.on_message(P, offer_msg(gid(2), 3, "b.txt"));
+        assert_eq!(t.list_view().unwrap().owner.as_deref(), Some(P));
+        t.withdraw();
+        assert_eq!(t.list_view().unwrap().owner.as_deref(), Some(P));
     }
 
     #[test]

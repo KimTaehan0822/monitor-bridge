@@ -141,14 +141,20 @@ impl Routes {
     }
 
     fn send(self: &Arc<Self>, to: &str, m: Message) {
+        // Old builds do not know the file-list messages: they only go to links that said they are new.
+        let new_only = matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. });
         if to == EVERY_PC {
-            for (_, c, _) in self.links() {
-                let _ = c.send(m.clone());
+            for (_, c, new_build) in self.links() {
+                if new_build || !new_only {
+                    let _ = c.send(m.clone());
+                }
             }
         } else if let Some(l) = self.direct(to) {
             let _ = l.send(m);
-        } else if let Some(c) = self.main(to) {
-            let _ = c.send(m);
+        } else if let Some((_, c, new_build)) = self.links().into_iter().find(|(id, _, _)| id == to) {
+            if new_build || !new_only {
+                let _ = c.send(m);
+            }
         } else if matches!(m, Message::FileRequest(_)) && self.opener.is_some() {
             self.open_and_send(to, m);
         }
