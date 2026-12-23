@@ -83,6 +83,11 @@ pub fn status_text(role: Role, s: HostStatus, pcs: (usize, usize)) -> String {
     }
 }
 
+/// The tray tooltip's status line, with the fast-transfer mark while it is on.
+pub fn tooltip_status(status: &str, fast: bool) -> String {
+    if fast { format!("{status} · 빠른 전송") } else { status.to_string() }
+}
+
 /// The menu's top line (UI design doc "트레이 메뉴").
 pub fn menu_status(role: Role, s: HostStatus, pcs: (usize, usize)) -> String {
     if let Some(t) = pcs_connected(role, s, pcs) {
@@ -100,12 +105,13 @@ pub enum Action {
     RestartAsAdmin,
     ShowTransfer,
     CancelTransfer,
+    ToggleSpeed,
     Settings,
     Exit,
 }
 
 /// (text, enabled, line before, action) for each item, in order (C# menu items; cancel only while running).
-pub fn menu_items(admin: bool, progress: Option<&TransferProgress>) -> Vec<(String, bool, bool, Action)> {
+pub fn menu_items(admin: bool, progress: Option<&TransferProgress>, fast: bool) -> Vec<(String, bool, bool, Action)> {
     let running = progress.is_some_and(|p| p.state == TransferState::Running);
     let mut v = Vec::new();
     if !admin {
@@ -113,6 +119,7 @@ pub fn menu_items(admin: bool, progress: Option<&TransferProgress>) -> Vec<(Stri
     }
     v.push(("파일 전송 보기".into(), true, !admin, Action::ShowTransfer));
     v.push(("파일 전송 취소".into(), running, false, Action::CancelTransfer));
+    v.push((if fast { "빠른 전송 끄기" } else { "빠른 전송 켜기" }.into(), true, false, Action::ToggleSpeed));
     v.push(("설정".into(), true, true, Action::Settings));
     v.push(("종료".into(), true, false, Action::Exit));
     v
@@ -299,7 +306,7 @@ pub(crate) fn menu_close_due(foreground_moved: bool, clicked_outside: bool, sinc
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, pcs: (usize, usize), admin: bool, info: Vec<String>, progress: Option<&TransferProgress>) -> Vec<Action> {
+pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatus, pcs: (usize, usize), admin: bool, info: Vec<String>, progress: Option<&TransferProgress>, fast: bool) -> Vec<Action> {
     let theme = ui.global::<Theme>();
     theme.set_dark(dark);
     ui.set_dot(match status {
@@ -310,7 +317,11 @@ pub(crate) fn fill_menu(ui: &TrayMenu, dark: bool, role: Role, status: HostStatu
     ui.set_status(menu_status(role, status, pcs).into());
     ui.set_info(ModelRc::new(VecModel::from(info.into_iter().map(Into::into).collect::<Vec<slint::SharedString>>())));
     ui.set_admin_line(if admin { "" } else { mb_win::admin::TRAY_LINE }.into());
-    let items = menu_items(admin, progress);
+    set_menu_items(ui, menu_items(admin, progress, fast))
+}
+
+/// Puts the items in the menu; returns what each one does.
+fn set_menu_items(ui: &TrayMenu, items: Vec<(String, bool, bool, Action)>) -> Vec<Action> {
     let actions = items.iter().map(|i| i.3).collect();
     let model: Vec<MenuItem> = items.into_iter().map(|(t, e, l, _)| MenuItem { text: t.into(), enabled: e, line_before: l }).collect();
     ui.set_items(ModelRc::new(VecModel::from(model)));
@@ -504,6 +515,7 @@ impl App {
             self.update_stream_deck(); // a new Monitor Bridge brings a new plugin
         }
         windows_view::set_dark(self.theme.is_dark());
+        windows_view::set_speed(false, self.speed_mbps.load(SeqCst));
 
         self.tray.on_left_click(|| post(|app| app.on_left_click()));
         self.tray.on_double_click(|| post(|app| app.show_settings()));
@@ -717,7 +729,7 @@ impl App {
 
     fn refresh_tooltip(&self) {
         let p = self.visible_progress().map(|p| p.describe());
-        self.tray.set_tooltip(&TransferProgress::tooltip(&self.status_text, p.as_deref()));
+        self.tray.set_tooltip(&TransferProgress::tooltip(&tooltip_status(&self.status_text, self.fast.load(SeqCst)), p.as_deref()));
     }
 
     fn set_status(&mut self, s: HostStatus) {
@@ -766,6 +778,13 @@ impl App {
             if let Some(c) = self.clip() {
                 c.send_settings();
             }
+        }
+        // Only windows the person opened follow; nothing opens by itself (the main PC's screen is broadcast).
+        windows_view::set_speed(fast, speed);
+        self.refresh_tooltip();
+        let progress = self.clip().and_then(|c| c.progress());
+        if let Some((ui, actions)) = &mut self.menu {
+            *actions = set_menu_items(ui, menu_items(mb_win::admin::is_elevated(), progress.as_ref(), fast));
         }
     }
 
@@ -861,6 +880,12 @@ impl App {
                     l.clip.remove_item(owner, id, i);
                 }
             },
+            // The switch shows the change once it comes back through on_speed (a receiver asks the main PC).
+            |fast| post(move |app| {
+                if let Some(c) = app.clip() {
+                    c.set_speed_mode(fast);
+                }
+            }),
         );
     }
 
@@ -879,11 +904,11 @@ impl App {
             self.peer_build.build(),
             self.cfg.file_size_limit_mb,
             clip.as_ref().and_then(|c| c.peer_limit_mb()),
-            self.cfg.file_speed_limit_mbps,
+            self.speed_mbps.load(SeqCst),
             clip.as_ref().and_then(|c| c.peer_speed_mbps()),
         );
         let progress = clip.and_then(|c| c.progress());
-        let actions = fill_menu(&ui, self.theme.is_dark(), self.cfg.role, self.status, self.pc_counts(), admin, info, progress.as_ref());
+        let actions = fill_menu(&ui, self.theme.is_dark(), self.cfg.role, self.status, self.pc_counts(), admin, info, progress.as_ref(), self.fast.load(SeqCst));
         ui.on_activate(|i| post(move |app| app.menu_action(i as usize)));
         self.menu_id += 1;
         let id = self.menu_id;
@@ -971,6 +996,7 @@ impl App {
                     c.cancel_all();
                 }
             }
+            Some(Action::ToggleSpeed) => self.toggle_speed(),
             Some(Action::Settings) => self.show_settings(),
             Some(Action::Exit) => self.exit(),
             None => {}
@@ -994,11 +1020,12 @@ impl App {
         let clip = self.clip();
         let main_name = clip.as_ref().and_then(|c| c.main_name()).unwrap_or_else(|| "메인컴".into());
         let (c1, c2, c3, c4, c5) = (clip.clone(), clip.clone(), clip.clone(), clip.clone(), clip);
-        let (vis, slot) = (self.visible.clone(), self.live.clone());
+        let (vis, slot, fast) = (self.visible.clone(), self.live.clone(), self.fast.clone());
         let (h, h2) = (host.clone(), host.clone());
         let live_view = SettingsLive {
             peer_limit_mb: Box::new(move || c1.as_ref().and_then(|c| c.peer_limit_mb())),
             peer_speed_mbps: Box::new(move || c2.as_ref().and_then(|c| c.peer_speed_mbps())),
+            fast: Box::new(move || fast.load(SeqCst)),
             progress: Box::new(move || vis.borrow_mut().pick(c3.as_ref().and_then(|c| c.progress()), Instant::now())),
             connected: Box::new(move || live(&slot).and_then(|l| l.service.connection()).is_some()),
             capturing: Box::new(move |on| {
@@ -1075,6 +1102,7 @@ impl App {
         let values_changed = keep_unchanged_speed(&mut next, self.settings_speed, &self.cfg);
         let values = (next.file_speed_limit_mbps, next.file_speed_fast_mbps);
         self.speed_mbps.store(next.speed_for(self.fast.load(SeqCst)), SeqCst);
+        windows_view::set_speed(self.fast.load(SeqCst), next.speed_for(self.fast.load(SeqCst)));
         if let Some(l) = live(&self.live).filter(|_| same_connection(&self.cfg, &next) && !uac_changed) {
             // Nothing the link depends on changed: apply in place and keep the connection.
             apply_in_place(&mut self.cfg, &next);
@@ -1333,19 +1361,28 @@ mod tests {
 
     #[test]
     fn menu_items_enabled_like_csharp() {
-        let texts = |admin, p: Option<&TransferProgress>| menu_items(admin, p).into_iter().map(|(t, e, _, _)| (t, e)).collect::<Vec<_>>();
+        let texts = |admin, p: Option<&TransferProgress>| menu_items(admin, p, false).into_iter().map(|(t, e, _, _)| (t, e)).collect::<Vec<_>>();
         let on = |t: &str| (t.to_string(), true);
         // Cancel only while a transfer runs; viewing always works.
-        assert_eq!(texts(true, None), vec![on("파일 전송 보기"), ("파일 전송 취소".into(), false), on("설정"), on("종료")]);
-        assert_eq!(texts(true, Some(&p(TransferState::Running))), vec![on("파일 전송 보기"), on("파일 전송 취소"), on("설정"), on("종료")]);
+        assert_eq!(texts(true, None), vec![on("파일 전송 보기"), ("파일 전송 취소".into(), false), on("빠른 전송 켜기"), on("설정"), on("종료")]);
+        assert_eq!(texts(true, Some(&p(TransferState::Running))), vec![on("파일 전송 보기"), on("파일 전송 취소"), on("빠른 전송 켜기"), on("설정"), on("종료")]);
         for s in [TransferState::Done, TransferState::Failed, TransferState::Cancelled] {
             assert!(!texts(true, Some(&p(s)))[1].1);
         }
         // Without admin rights the restart item comes first (C# adminRestart).
-        let items = menu_items(false, None);
+        let items = menu_items(false, None, false);
         assert_eq!((items[0].0.as_str(), items[0].1, items[0].3), ("관리자 권한으로 다시 켜기", true, Action::RestartAsAdmin));
-        assert_eq!(items.iter().map(|i| i.3).collect::<Vec<_>>(), [Action::RestartAsAdmin, Action::ShowTransfer, Action::CancelTransfer, Action::Settings, Action::Exit]);
-        assert!(items[3].2, "a line before 설정, like the C# separator");
+        assert_eq!(items.iter().map(|i| i.3).collect::<Vec<_>>(), [Action::RestartAsAdmin, Action::ShowTransfer, Action::CancelTransfer, Action::ToggleSpeed, Action::Settings, Action::Exit]);
+        assert!(items[4].2, "a line before 설정, like the C# separator");
+    }
+
+    #[test]
+    fn speed_item_and_tooltip_follow_the_mode() {
+        let item = |fast| menu_items(true, None, fast).into_iter().find(|i| i.3 == Action::ToggleSpeed).map(|i| (i.0, i.1));
+        assert_eq!(item(false), Some(("빠른 전송 켜기".into(), true)));
+        assert_eq!(item(true), Some(("빠른 전송 끄기".into(), true)));
+        assert_eq!(tooltip_status("Monitor Bridge (메인컴) - 연결됨", true), "Monitor Bridge (메인컴) - 연결됨 · 빠른 전송");
+        assert_eq!(tooltip_status("Monitor Bridge (메인컴) - 연결됨", false), "Monitor Bridge (메인컴) - 연결됨");
     }
 
     #[test]

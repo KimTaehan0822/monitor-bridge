@@ -214,7 +214,7 @@ fn preview_menu(log_path: &Path) -> std::io::Result<()> {
     tray_app::select_backend().map_err(|e| std::io::Error::other(e.to_string()))?;
     let ui = ui::TrayMenu::new().map_err(|e| std::io::Error::other(e.to_string()))?;
     let info = tray_app::info_lines(host::BUILD, None, 500, None, 0, None);
-    tray_app::fill_menu(&ui, true, Role::Host, host::HostStatus::Connected, (1, 1), mb_win::admin::is_elevated(), info, None);
+    tray_app::fill_menu(&ui, true, Role::Host, host::HostStatus::Connected, (1, 1), mb_win::admin::is_elevated(), info, None, false);
     let (_, _, r, b) = mb_win::tray::work_area_at(0, 0);
     let at = (r - 60, b + 20);
     tray_app::show_menu(&ui, at.0, at.1);

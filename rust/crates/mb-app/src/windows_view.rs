@@ -14,6 +14,8 @@ use std::time::Duration;
 
 thread_local! {
     static DARK: Cell<bool> = const { Cell::new(true) };
+    /// (fast, this PC's speed now) for the transfer window's switch; the tray sets it on every change.
+    static SPEED: Cell<(bool, i32)> = const { Cell::new((false, 0)) };
     static TRANSFER: RefCell<Option<(TransferWindow, slint::Timer)>> = const { RefCell::new(None) };
     static PASTE: RefCell<Option<PasteConfirmWindow>> = const { RefCell::new(None) };
 }
@@ -43,6 +45,22 @@ pub fn set_dark(dark: bool) {
             apply_theme(&ui.global::<Theme>(), ui.window(), dark);
         }
     });
+}
+
+/// The speed mode and this PC's speed now; an open transfer window follows.
+pub fn set_speed(fast: bool, mbps: i32) {
+    SPEED.set((fast, mbps));
+    TRANSFER.with(|t| {
+        if let Some((ui, _)) = t.borrow().as_ref() {
+            fill_speed(ui, fast, mbps);
+        }
+    });
+}
+
+/// The transfer window's `기본 | 빠른 전송` switch and the speed next to it.
+pub(crate) fn fill_speed(ui: &TransferWindow, fast: bool, mbps: i32) {
+    ui.set_speed_index(fast as i32);
+    ui.set_speed_text(TransferProgress::speed_text(mbps).into());
 }
 
 pub(crate) fn dark() -> bool {
@@ -221,6 +239,7 @@ pub fn show_transfer(
     me: Option<String>,
     list: impl Fn() -> Option<ListView> + 'static,
     remove: impl Fn(Option<&str>, Guid16, i32) + 'static,
+    speed_mode: impl Fn(bool) + 'static,
 ) {
     let open = TRANSFER.with(|t| t.borrow().as_ref().and_then(|(ui, _)| hwnd(ui.window())));
     if let Some(h) = open {
@@ -236,6 +255,9 @@ pub fn show_transfer(
     let me = std::rc::Rc::new(me);
     let fill_list = std::rc::Rc::new(wire_pending(&ui, list, remove));
     fill_transfer(&ui, progress().as_ref(), me.as_deref(), fill_list(&ui));
+    let (fast, mbps) = SPEED.get();
+    fill_speed(&ui, fast, mbps);
+    ui.on_speed_mode(speed_mode);
     let (w, p, m, l) = (ui.as_weak(), progress.clone(), me.clone(), fill_list.clone());
     ui.on_cancel(move || {
         cancel();
@@ -257,8 +279,11 @@ pub fn show_transfer(
     timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
         if let Some(ui) = w.upgrade() {
             fill_transfer(&ui, progress().as_ref(), me.as_deref(), fill_list(&ui));
+            let (fast, mbps) = SPEED.get();
+            fill_speed(&ui, fast, mbps); // also undoes a click the main PC never answered
             // A list that appears, grows or locks changes the height: keep the bottom above the taskbar.
-            if height.replace(ui.get_natural_height()) != ui.get_natural_height() {
+            // Not while minimized: the stored height stays, so the refit happens once it is restored.
+            if !ui.window().is_minimized() && height.replace(ui.get_natural_height()) != ui.get_natural_height() {
                 after_shown(&ui, move |ui, h, _| fit(ui.window(), h, |w, hh| (right - w - 16, bottom - hh - 16)));
             }
         }
@@ -350,7 +375,7 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
 
 /// `--preview-windows`: the transfer window and a paste question (answer ignored), as the tray opens them.
 pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
-    show_transfer(|| None, || false, None, || None, |_, _, _| {});
+    show_transfer(|| None, || false, None, || None, |_, _, _| {}, |_| {});
     let (tx, _rx) = mpsc::channel();
     open_paste("서브컴퓨터", offer, folder, tx);
 }
@@ -442,5 +467,20 @@ mod tests {
         assert_eq!(fill(&ui), Some(false));
         let fill = wire_pending(&ui, || Some(ListView { owner: None, ..crate::render::sample_list(1, false) }), |_, _, _| {});
         assert_eq!(fill(&ui), Some(true));
+    }
+
+    #[test]
+    fn speed_switch_shows_the_mode_and_its_value() {
+        crate::render::offscreen().unwrap();
+        let ui = TransferWindow::new().unwrap();
+        fill_speed(&ui, false, 30);
+        assert_eq!((ui.get_speed_index(), ui.get_speed_text().as_str()), (0, "30MB/s"));
+        fill_speed(&ui, true, 0);
+        assert_eq!((ui.get_speed_index(), ui.get_speed_text().as_str()), (1, "제한 없음"));
+        let asked = std::rc::Rc::new(Cell::new(None));
+        let a = asked.clone();
+        ui.on_speed_mode(move |fast| a.set(Some(fast)));
+        ui.invoke_speed_mode(false);
+        assert_eq!(asked.get(), Some(false));
     }
 }

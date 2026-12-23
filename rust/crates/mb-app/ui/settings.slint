@@ -51,6 +51,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> start-locked;
     in-out property <string> file-limit;
     in-out property <string> speed;
+    in-out property <string> fast-speed;
     in-out property <bool> guide-open;
     in-out property <int> theme; // 0 dark, 1 light, 2 follow Windows
     in-out property <bool> hide-cursor;
@@ -64,8 +65,11 @@ export component SettingsWindow inherits Window {
     in property <string> quick-key;
     in property <string> lock-message;
     in property <string> quick-message;
+    in property <string> speed-key;
+    in property <string> speed-message;
     in property <string> limit-warn;
     in property <string> speed-warn;
+    in property <string> fast-warn;
     in property <string> transfer-text: "전송 중인 파일이 없어요";
     in property <bool> transfer-bad;
     in property <bool> transfer-active;
@@ -106,7 +110,7 @@ export component SettingsWindow inherits Window {
     callback restart-admin();
     callback quit-app(); // "종료": ends Monitor Bridge, nothing saved
     callback open-update();
-    callback hotkey-key(int, string, bool, bool, bool) -> bool; // 0 lock, 1 quick, 2 + n the PC table's row n
+    callback hotkey-key(int, string, bool, bool, bool) -> bool; // 0 lock, 1 quick, -1 speed, 2 + n the PC table's row n
     callback hotkey-clear(int);
     callback capturing(bool);
     callback canvas-press(float, float, float, float, float);
@@ -283,6 +287,18 @@ export component SettingsWindow inherits Window {
                                     }
                                     SecondaryButton { text: "지우기"; clicked => { root.hotkey-clear(1); } }
                                 }
+                                if show-host: SettingRow {
+                                    label: "전송 속도 바꾸기 키";
+                                    hint: "기본 속도와 빠른 전송 속도를 번갈아 바꿉니다. 모든 PC에 적용됩니다";
+                                    HotkeyBox {
+                                        label: "전송 속도 바꾸기 키";
+                                        value: speed-key;
+                                        message: speed-message;
+                                        key(t, c, a, s) => { root.hotkey-key(-1, t, c, a, s) }
+                                        capturing(on) => { root.capturing(on); }
+                                    }
+                                    SecondaryButton { text: "지우기"; clicked => { root.hotkey-clear(-1); } }
+                                }
                                 if show-host: Note { text: "키를 비워 두면 그 기능은 쓰지 않아요."; }
                                 if show-host: Rectangle { height: 4px; }
                                 if show-host: SettingRow {
@@ -313,18 +329,32 @@ export component SettingsWindow inherits Window {
                                     Unit { text: "MB까지 상대 PC로 보냅니다 (최대 100,000MB)"; }
                                 }
                                 SettingRow {
-                                    label: "파일 전송 속도";
+                                    label: "기본 속도";
                                     warn: speed-warn;
                                     TextField {
-                                        label: "파일 전송 속도";
+                                        label: "기본 속도";
                                         width: 80px;
                                         input-type: InputType.number;
                                         text <=> root.speed;
                                         edited => { root.changed(); }
                                         finished => { root.numbers-finished(); }
                                     }
-                                    Unit { text: "MB/s까지 보냅니다 (0 = 제한 없음)"; }
+                                    Unit { text: "MB/s까지 보냅니다"; }
                                 }
+                                SettingRow {
+                                    label: "빠른 전송 속도";
+                                    warn: fast-warn;
+                                    TextField {
+                                        label: "빠른 전송 속도";
+                                        width: 80px;
+                                        input-type: InputType.number;
+                                        text <=> root.fast-speed;
+                                        edited => { root.changed(); }
+                                        finished => { root.numbers-finished(); }
+                                    }
+                                    Unit { text: "MB/s까지 보냅니다"; }
+                                }
+                                Note { text: "어느 PC에서 바꿔도 모든 PC에 적용돼요. 0은 제한 없음."; }
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     Details {

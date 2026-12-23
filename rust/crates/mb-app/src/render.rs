@@ -90,6 +90,7 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
     cfg.pcs = vec![PcConfig { name: "서브컴퓨터".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
     cfg.file_size_limit_mb = 80_000;
     cfg.quick_switch_hotkey = String::new();
+    (cfg.file_speed_fast_mbps, cfg.speed_hotkey) = (0, "Ctrl+F11".into());
     cfg.role = if receiver { Role::Receiver } else { Role::Host };
     let progress = TransferProgress {
         sending: false,
@@ -234,13 +235,20 @@ pub(crate) fn sample_list(n: usize, locked: bool) -> ListView {
 }
 
 /// `transfer-<dark|light>.png` (a running transfer), `transfer-idle-dark.png`, `transfer-failed-light.png`, and with
-/// a copied-file list `transfer-<list|locked|old|many>-<dark|light>.png`.
+/// a copied-file list `transfer-<list|locked|old|many>-<dark|light>.png`; `-fast-` ones are in fast transfer.
 pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     offscreen()?;
     let mut failed = sample_transfer();
     failed.state = TransferState::Failed;
-    let cases = [(true, "dark", Some(sample_transfer())), (false, "light", Some(sample_transfer())), (true, "idle-dark", None), (false, "failed-light", Some(failed))];
+    let cases = [
+        (true, "dark", Some(sample_transfer())),
+        (false, "light", Some(sample_transfer())),
+        (true, "idle-dark", None),
+        (false, "failed-light", Some(failed)),
+        (true, "fast-dark", Some(sample_transfer())),
+        (false, "fast-light", Some(sample_transfer())),
+    ];
     let mut many = sample_list(200, false);
     (many.count, many.more) = (391, 191);
     let old = ListView { known: false, items: Vec::new(), ..sample_list(3, false) };
@@ -252,6 +260,8 @@ pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
         ui.global::<Theme>().set_dark(dark);
         let fill = windows_view::wire_pending(&ui, move || list.clone(), |_, _, _| {});
         windows_view::fill_transfer(&ui, p.as_ref(), None, fill(&ui));
+        let fast = name.starts_with("fast");
+        windows_view::fill_speed(&ui, fast, if fast { 0 } else { 30 });
         let path = dir.join(format!("transfer-{name}.png"));
         snap(&ui, 400, |u| u.get_natural_height(), &path)?;
         out.push(path);
@@ -288,11 +298,12 @@ pub fn render_tray_menu(dir: &Path) -> io::Result<Vec<PathBuf>> {
         (true, "problems-dark", Role::Receiver, HostStatus::Locked, (0, 0), false, tray_app::info_lines("0.8.0", Some("0.7.0"), 500, Some(80_000), 30, Some(10)), Some(sample_transfer())),
         (false, "waiting-light", Role::Receiver, HostStatus::Disconnected, (0, 0), true, tray_app::info_lines("0.8.0", None, 500, None, 30, None), None),
         (true, "three-dark", Role::Host, HostStatus::Connected, (2, 3), true, same(), None),
+        (false, "fast-light", Role::Host, HostStatus::Connected, (1, 1), true, tray_app::info_lines("0.8.0", Some("0.8.0"), 500, Some(500), 0, Some(0)), None),
     ];
     let mut out = Vec::new();
     for (dark, name, role, status, pcs, admin, info, p) in cases {
         let ui = TrayMenu::new().map_err(err)?;
-        tray_app::fill_menu(&ui, dark, role, status, pcs, admin, info, p.as_ref());
+        tray_app::fill_menu(&ui, dark, role, status, pcs, admin, info, p.as_ref(), name.starts_with("fast"));
         ui.set_current(if admin { 0 } else { 1 }); // the first item under the mouse, as it looks when pointed at
         let path = dir.join(format!("tray-menu-{name}.png"));
         snap(&ui, 300, |u| u.get_natural_height(), &path)?;
@@ -361,7 +372,7 @@ mod tests {
         let keep = std::env::var_os("MB_RENDER_DIR");
         let dir = keep.clone().map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("mb-render-small-{}", std::process::id())));
         let t = render_transfer(&dir).unwrap();
-        assert_eq!(t.len(), 12);
+        assert_eq!(t.len(), 14);
         assert!(t.iter().all(|f| png_size(f).0 == 400 && png_size(f).1 > 100));
         let c = render_confirm(&dir).unwrap();
         assert!(c.iter().all(|f| png_size(f).0 == 420 && png_size(f).1 > 100));

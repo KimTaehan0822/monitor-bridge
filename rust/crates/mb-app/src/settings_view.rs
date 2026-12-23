@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FILE_LIMIT_MB: i32 = 100_000;
 pub const MAX_SPEED_MBPS: i32 = 1_000;
+/// The hotkey box number of "전송 속도 바꾸기 키" (0 lock, 1 quick switch, 2 + n the PC table's row n).
+pub(crate) const SPEED_KEY: i32 = -1;
+pub(crate) const KEY_CLASH: &str = "단축키가 겹쳐요. 서로 다른 키로 정해 주세요.";
 const FULL: &str = "메인컴 말고 3대까지 연결할 수 있어요.";
 const NOT_FOUND: &str = "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.";
 const NO_PENDING: &str = "복사한 파일이 없어요. 파일을 복사(Ctrl+C)하면 여기에 보여요.";
@@ -64,6 +67,8 @@ impl ThemeChoice {
 pub struct SettingsLive {
     pub peer_limit_mb: Box<dyn Fn() -> Option<i32>>,
     pub peer_speed_mbps: Box<dyn Fn() -> Option<i32>>,
+    /// Fast transfer is on now (`App.fast`): the speed warning compares the value of the mode in use.
+    pub fast: Box<dyn Fn() -> bool>,
     pub progress: Box<dyn Fn() -> Option<TransferProgress>>,
     pub connected: Box<dyn Fn() -> bool>,
     /// True while a hotkey box waits for a key: the game PC must not act on its own hotkeys then.
@@ -96,6 +101,7 @@ impl Default for SettingsLive {
         Self {
             peer_limit_mb: Box::new(|| None),
             peer_speed_mbps: Box::new(|| None),
+            fast: Box::new(|| false),
             progress: Box::new(|| None),
             connected: Box::new(|| false),
             capturing: Box::new(|_| {}),
@@ -150,9 +156,11 @@ struct Form {
     hide_cursor: bool,
     lock_key: String,
     quick_key: String,
+    speed_key: String,
     start_locked: bool,
     file_limit: String,
     speed: String,
+    fast_speed: String,
     auto_start: bool,
     stream_deck: bool,
     uac_helper: bool,
@@ -438,9 +446,11 @@ impl Settings {
             hide_cursor: cfg.hide_receiver_cursor,
             lock_key: cfg.lock_hotkey.clone(),
             quick_key: cfg.quick_switch_hotkey.clone(),
+            speed_key: cfg.speed_hotkey.clone(),
             start_locked: cfg.start_locked,
             file_limit: cfg.file_size_limit_mb.clamp(1, MAX_FILE_LIMIT_MB).to_string(),
             speed: cfg.file_speed_limit_mbps.clamp(0, MAX_SPEED_MBPS).to_string(),
+            fast_speed: cfg.file_speed_fast_mbps.clamp(0, MAX_SPEED_MBPS).to_string(),
             auto_start: cfg.auto_start,
             stream_deck: cfg.stream_deck_plugin,
             uac_helper: live.uac_helper,
@@ -464,6 +474,7 @@ impl Settings {
         match which {
             0 => self.form.lock_key = key,
             1 => self.form.quick_key = key,
+            SPEED_KEY => self.form.speed_key = key,
             n => {
                 if let Some(p) = self.form.pcs.get_mut((n - 2) as usize) {
                     p.hotkey = key;
@@ -588,11 +599,16 @@ impl Settings {
         num(&self.form.speed, 0, MAX_SPEED_MBPS, &self.original.speed)
     }
 
+    fn fast_speed(&self) -> i32 {
+        num(&self.form.fast_speed, 0, MAX_SPEED_MBPS, &self.original.fast_speed)
+    }
+
     /// Writes numbers back as the window will keep them (after Enter or leaving the box).
     fn normalize_numbers(&mut self) {
         self.form.port = self.port().to_string();
         self.form.file_limit = self.limit().to_string();
         self.form.speed = self.speed().to_string();
+        self.form.fast_speed = self.fast_speed().to_string();
     }
 
     fn visible(&self) -> Visible {
@@ -627,9 +643,10 @@ impl Settings {
                 return Some(e);
             }
         }
-        // Both empty is fine: "not used" twice is not a clash.
-        if f.host && !f.lock_key.is_empty() && f.lock_key == f.quick_key {
-            return Some("가두기 키와 빠른 전환 키를 다르게 정해 주세요.".into());
+        // Empty keys are fine: "not used" twice is not a clash.
+        let keys = [&f.lock_key, &f.quick_key, &f.speed_key];
+        if f.host && keys.iter().enumerate().any(|(i, k)| !k.is_empty() && keys[i + 1..].contains(k)) {
+            return Some(KEY_CLASH.into());
         }
         if f.host && self.canvas.as_ref().is_some_and(|c| c.has_overlap()) {
             return Some("모니터가 겹쳐 있어요. 빨간 테두리 모니터를 옆으로 옮겨 주세요.".into());
@@ -649,8 +666,8 @@ impl Settings {
         }
     }
 
-    fn speed_warning(&self, peer: Option<i32>) -> String {
-        let own = self.speed();
+    fn speed_warning(&self, peer: Option<i32>, fast: bool) -> String {
+        let own = if fast { self.fast_speed() } else { self.speed() };
         match peer {
             Some(p) if p != own => format!(
                 "상대 PC 설정은 {}, 실제 전송 속도는 {}예요.",
@@ -679,8 +696,10 @@ impl Settings {
         c.hide_receiver_cursor = f.hide_cursor;
         c.lock_hotkey = f.lock_key.clone();
         c.quick_switch_hotkey = f.quick_key.clone();
+        c.speed_hotkey = f.speed_key.clone();
         c.file_size_limit_mb = self.limit();
         c.file_speed_limit_mbps = self.speed();
+        c.file_speed_fast_mbps = self.fast_speed();
         c.auto_start = f.auto_start;
         c.stream_deck_plugin = f.stream_deck;
         c.start_locked = f.start_locked;
@@ -747,6 +766,7 @@ fn read_form(ui: &SettingsWindow, f: &mut Form) {
     f.start_locked = ui.get_start_locked();
     f.file_limit = ui.get_file_limit().into();
     f.speed = ui.get_speed().into();
+    f.fast_speed = ui.get_fast_speed().into();
     f.theme = ThemeChoice::from_index(ui.get_theme());
     f.hide_cursor = ui.get_hide_cursor();
     f.stream_deck = ui.get_stream_deck();
@@ -764,6 +784,7 @@ fn write_form(ui: &SettingsWindow, f: &Form) {
     ui.set_start_locked(f.start_locked);
     ui.set_file_limit(f.file_limit.as_str().into());
     ui.set_speed(f.speed.as_str().into());
+    ui.set_fast_speed(f.fast_speed.as_str().into());
     ui.set_theme(f.theme.index());
     ui.set_hide_cursor(f.hide_cursor);
     ui.set_stream_deck(f.stream_deck);
@@ -795,6 +816,7 @@ fn refresh(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     ui.set_show_receiver(v.hide_cursor && v.uac);
     ui.set_lock_key(pretty(&st.form.lock_key).into());
     ui.set_quick_key(pretty(&st.form.quick_key).into());
+    ui.set_speed_key(pretty(&st.form.speed_key).into());
     ui.set_error(st.problem().unwrap_or_default().into());
     ui.set_dirty(st.dirty());
     ui.set_admin_text(if live.is_admin { String::new() } else { mb_win::admin::settings(if st.form.host { Role::Host } else { Role::Receiver }) }.into());
@@ -827,7 +849,9 @@ fn sync_rows(ui: &SettingsWindow, rows: Vec<PcRow>) {
 /// Values that change while the window is open (C# `UpdateLive`, once a second).
 fn refresh_live(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     ui.set_limit_warn(st.limit_warning((live.peer_limit_mb)()).into());
-    ui.set_speed_warn(st.speed_warning((live.peer_speed_mbps)()).into());
+    let (peer, fast) = ((live.peer_speed_mbps)(), (live.fast)());
+    ui.set_speed_warn(if fast { String::new() } else { st.speed_warning(peer, false) }.into());
+    ui.set_fast_warn(if fast { st.speed_warning(peer, true) } else { String::new() }.into());
     let p = (live.progress)();
     ui.set_transfer_active(p.is_some());
     ui.set_transfer_bad(p.as_ref().is_some_and(|p| p.state == TransferState::Failed));
@@ -905,6 +929,7 @@ impl View {
             let set_msg = |m: &str| match which {
                 0 => ui.set_lock_message(m.into()),
                 1 => ui.set_quick_message(m.into()),
+                SPEED_KEY => ui.set_speed_message(m.into()),
                 n => {
                     s.borrow_mut().pc_msg = (!m.is_empty()).then(|| ((n - 2) as usize, m.to_string()));
                     sync_rows(&ui, s.borrow().rows(&(l.pc_statuses)()));
@@ -941,6 +966,7 @@ impl View {
                 let ui = w.unwrap();
                 ui.set_lock_message("".into());
                 ui.set_quick_message("".into());
+                ui.set_speed_message("".into());
                 if s.borrow_mut().pc_msg.take().is_some() {
                     sync_rows(&ui, s.borrow().rows(&(l.pc_statuses)()));
                 }
@@ -1505,6 +1531,7 @@ mod tests {
         f.start_locked = true;
         f.file_limit = "8".into();
         f.speed = "9".into();
+        f.fast_speed = "90".into();
         f.auto_start = true;
         f.stream_deck = true;
         f.uac_helper = true;
@@ -1521,8 +1548,10 @@ mod tests {
         v.ui.set_port("".into());
         v.ui.set_file_limit("".into());
         v.ui.set_speed("x".into());
+        v.ui.set_fast_speed("".into());
         v.ui.invoke_numbers_finished();
         assert_eq!((v.ui.get_port().as_str(), v.ui.get_file_limit().as_str(), v.ui.get_speed().as_str()), ("24850", "800", "30"));
+        assert_eq!(v.ui.get_fast_speed().as_str(), "0");
         v.ui.set_port("".into()); // still being typed when 저장 is pressed
         v.ui.invoke_changed();
         v.ui.invoke_save();
@@ -1567,7 +1596,7 @@ mod tests {
         s.form.password = "12345678".into();
         s.form.lock_key = "Scroll".into();
         s.form.quick_key = "Scroll".into();
-        assert_eq!(s.problem().as_deref(), Some("가두기 키와 빠른 전환 키를 다르게 정해 주세요."));
+        assert_eq!(s.problem().as_deref(), Some(KEY_CLASH));
         s.form.lock_key = "".into();
         s.form.quick_key = "".into();
         assert_eq!(s.problem(), None); // both unused is fine
@@ -1581,9 +1610,9 @@ mod tests {
         assert_eq!(s.limit_warning(Some(80_000)), "상대 PC 한도는 80,000MB예요. 작은 쪽(500MB)까지만 보낼 수 있어요.");
         assert_eq!(s.limit_warning(Some(500)), "");
         assert_eq!(s.limit_warning(None), "");
-        assert_eq!(s.speed_warning(Some(10)), "상대 PC 설정은 10MB/s, 실제 전송 속도는 10MB/s예요.");
-        assert_eq!(s.speed_warning(Some(0)), "상대 PC 설정은 제한 없음, 실제 전송 속도는 30MB/s예요.");
-        assert_eq!(s.speed_warning(Some(30)), "");
+        assert_eq!(s.speed_warning(Some(10), false), "상대 PC 설정은 10MB/s, 실제 전송 속도는 10MB/s예요.");
+        assert_eq!(s.speed_warning(Some(0), false), "상대 PC 설정은 제한 없음, 실제 전송 속도는 30MB/s예요.");
+        assert_eq!(s.speed_warning(Some(30), false), "");
     }
 
     #[test]
@@ -1645,6 +1674,42 @@ mod tests {
         assert_eq!(st, [("연결됨".into(), 1, 1), ("-".into(), 0, 2), ("응답 없음".into(), 0, 3)]);
         let map: Vec<_> = s.map_pcs(&(live.pc_statuses)()).into_iter().map(|m| (m.name.to_string(), m.connected)).collect();
         assert_eq!(map, [("거실".into(), true), ("편집컴".into(), false), ("채팅컴".into(), false)]);
+    }
+
+    #[test]
+    fn speed_values_and_key_save_and_clash() {
+        let mut s = Settings::new(&with(|c| (c.file_speed_fast_mbps, c.speed_hotkey) = (80, "Ctrl+F11".into())), &host_live());
+        assert_eq!((s.form.fast_speed.as_str(), s.form.speed_key.as_str()), ("80", "Ctrl+F11"));
+        s.form.speed = "20".into();
+        s.form.fast_speed = "5000".into();
+        s.set_key(SPEED_KEY, "F9".into());
+        let n = s.save().unwrap().config;
+        assert_eq!((n.file_speed_limit_mbps, n.file_speed_fast_mbps, n.speed_hotkey.as_str()), (20, MAX_SPEED_MBPS, "F9"));
+        // Any two of the lock, quick-switch and speed keys that are set and equal block saving.
+        for (lock, quick) in [("F9", ""), ("", "F9"), ("F8", "F8")] {
+            (s.form.lock_key, s.form.quick_key) = (lock.into(), quick.into());
+            assert_eq!(s.problem().as_deref(), Some(KEY_CLASH), "{lock} {quick}");
+            assert!(s.save().is_none());
+        }
+        (s.form.lock_key, s.form.quick_key) = ("F8".into(), "F7".into());
+        assert_eq!(s.problem(), None);
+        s.set_key(SPEED_KEY, String::new());
+        (s.form.lock_key, s.form.quick_key) = (String::new(), String::new());
+        assert_eq!(s.problem(), None); // three unused keys are fine
+        // The warning compares the peer with the value of the mode in use.
+        s.form.fast_speed = "0".into();
+        assert_eq!(s.speed_warning(Some(0), true), "");
+        assert_eq!(s.speed_warning(Some(0), false), "상대 PC 설정은 제한 없음, 실제 전송 속도는 20MB/s예요.");
+    }
+
+    #[test]
+    fn speed_key_shows_in_the_window_and_clears() {
+        let v = view(&with(|c| c.speed_hotkey = "F9".into()), host_live());
+        assert_eq!(v.ui.get_speed_key().as_str(), "F9");
+        v.ui.invoke_hotkey_clear(SPEED_KEY);
+        assert_eq!(v.ui.get_speed_key().as_str(), "");
+        v.ui.invoke_save();
+        assert_eq!(saved(&v).config.speed_hotkey, "");
     }
 
     #[test]
