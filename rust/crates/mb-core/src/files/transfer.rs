@@ -814,15 +814,19 @@ impl FileTransfer {
         let cb = &self.inner.cb;
         match m {
             Message::FileListOffer { id, count, total_bytes, first_name } => {
-                let same = s.pending.as_ref().is_some_and(|(pc, p)| pc == from && p.id == id);
+                let key = |s: &State| s.pending.as_ref().map(|(pc, p)| (pc.clone(), p.id));
+                let before = key(s);
                 if count > 0 {
                     s.pending = Some((from.to_string(), FileListOffer { id, count, total_bytes, first_name }));
-                    s.mine_newer = false;
                 } else if s.pending.as_ref().is_some_and(|(pc, _)| pc == from) {
                     s.pending = None; // that PC copied something else; another PC's offer stays
                 }
-                if !same || count <= 0 {
-                    s.pending_items = None; // a re-announce of the same list keeps its items
+                // A re-announce of the same list keeps its items and does not count as newer than ours.
+                if key(s) != before {
+                    s.pending_items = None;
+                    if s.pending.is_some() {
+                        s.mine_newer = false;
+                    }
                 }
             }
             Message::FileListItems { from_pc_id, id, items, more } => {
@@ -1802,6 +1806,28 @@ mod tests {
         assert_eq!(t.list_view().unwrap().owner.as_deref(), Some(P));
         t.withdraw();
         assert_eq!(t.list_view().unwrap().owner.as_deref(), Some(P));
+    }
+
+    #[test]
+    fn another_pcs_empty_offer_keeps_the_items() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let item = FileItem { name: "a.txt".into(), bytes: 3, folder: false };
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        t.on_message(P, Message::FileListItems { from_pc_id: String::new(), id: gid(1), items: vec![item.clone()], more: 0 });
+        t.on_message(Q, empty_offer()); // Q withdrew or re-announced nothing
+        let v = t.list_view().unwrap();
+        assert_eq!((v.known, v.items), (true, vec![item]));
+    }
+
+    #[test]
+    fn a_re_announced_older_list_does_not_hide_ours() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        offered(&rig, &t, &["mine.txt"]);
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt")); // P re-announces the same list
+        assert_eq!(t.list_view().unwrap().owner, None);
     }
 
     #[test]
