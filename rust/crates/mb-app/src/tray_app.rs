@@ -6,7 +6,7 @@
 //! arrive on their own threads and `post` their work to it. Slint callbacks also `post`, so the app is never borrowed
 //! twice.
 
-use crate::clipboard_sync::{ClipboardSync, Link, Opener, SpeedEvent};
+use crate::clipboard_sync::{ClipboardSync, KeptHere, Link, Opener, SpeedEvent};
 use crate::host::{HostService, HostStatus, BUILD};
 use crate::receiver::ReceiverService;
 use crate::settings_view::{self, n0, Outcome, Saved, SettingsLive, ThemeChoice, MAX_FILE_LIMIT_MB};
@@ -607,7 +607,7 @@ impl App {
         let clip = Arc::new(ClipboardSync::new(role == Role::Receiver, conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
         // The main PC tells joining receivers these; a receiver's own copy is replaced by the main PC's on joining.
-        clip.send_speed_values(self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
+        let _ = clip.send_speed_values(self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
         clip.set_speed_mode(self.fast.load(SeqCst));
         clip.on_speed(|e| post(move |app| app.on_speed(e)));
         let cfg = Arc::new(self.cfg.clone());
@@ -1120,8 +1120,10 @@ impl App {
                 self.notify(&format!("설정을 저장하지 못했어요: {e}"));
             }
             l.clip.send_settings();
-            if values_changed && !l.clip.send_speed_values(values.0, values.1) {
-                self.notify("메인컴과 연결되어 있지 않아서 이 PC에만 적용돼요. 연결되면 메인컴 값으로 맞춰져요.");
+            match values_changed.then(|| l.clip.send_speed_values(values.0, values.1)) {
+                Some(Err(KeptHere::NoMain)) => self.notify("메인컴과 연결되어 있지 않아서 이 PC에만 적용돼요. 연결되면 메인컴 값으로 맞춰져요."),
+                Some(Err(KeptHere::OldMain)) => self.notify("메인컴이 예전 버전이라 이 PC에만 적용돼요."),
+                _ => {}
             }
             return;
         }

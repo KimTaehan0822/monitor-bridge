@@ -60,6 +60,15 @@ type ConnFn = dyn Fn() -> Vec<Link> + Send + Sync;
 pub type Opener = dyn Fn(&str) -> Result<FileLink, LinkError> + Send + Sync;
 type Callback<T> = OnceLock<Box<dyn Fn(T) + Send + Sync>>;
 
+/// Why a receiver's speed values stayed on this PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptHere {
+    /// No link to the main PC.
+    NoMain,
+    /// The main PC is an older build (no speed messages).
+    OldMain,
+}
+
 /// A speed change for the app to apply: the mode (fast or not), or the two values (base, fast) to save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeedEvent {
@@ -577,24 +586,24 @@ impl ClipboardSync {
     }
 
     /// The two values saved in this PC's settings (the app applied them here already; clamped to 0..=1000 as the
-    /// decoder takes them). False on a receiver without a new-build main PC: they stay on this PC.
-    pub fn send_speed_values(&self, base: i32, fast: i32) -> bool {
+    /// decoder takes them). Err on a receiver without a new-build main PC: they stay on this PC.
+    pub fn send_speed_values(&self, base: i32, fast: i32) -> Result<(), KeptHere> {
         let clamp = |v: i32| v.clamp(0, crate::settings_view::MAX_SPEED_MBPS);
         let (base, fast) = (clamp(base), clamp(fast));
         let m = Message::SpeedValues { base_mbps: base, fast_mbps: fast };
         if self.via_main() {
             self.inner.routes.send("", m);
-            return true;
+            return Ok(());
         }
         {
             let mut s = lock(&self.speed);
             (s.1, s.2) = (base, fast);
         }
         if self.inner.routes.receiver {
-            return false;
+            return Err(if self.inner.routes.main("").is_some() { KeptHere::OldMain } else { KeptHere::NoMain });
         }
         self.inner.routes.send(EVERY_PC, m);
-        true
+        Ok(())
     }
 
     /// The main PC, when its PC list changes (a new-build receiver just named itself): every new-build PC gets the
@@ -610,7 +619,7 @@ impl ClipboardSync {
     /// main PC (it started with them).
     pub fn queue_speed_values(&self, base: i32, fast: i32) {
         if self.via_main() {
-            self.send_speed_values(base, fast);
+            let _ = self.send_speed_values(base, fast);
         } else if self.inner.routes.receiver {
             *lock(&self.pending_values) = Some((base, fast));
         }
@@ -641,7 +650,7 @@ impl ClipboardSync {
         if first {
             let pending = lock(&self.pending_values).take();
             if let Some((base, fast)) = pending {
-                self.send_speed_values(base, fast);
+                let _ = self.send_speed_values(base, fast);
             }
         }
     }
@@ -1478,12 +1487,12 @@ mod tests {
     fn values_saved_on_a_receiver_reach_every_pc() {
         let (game, rx1, rx2) = three_new();
         let e: Vec<Events> = [&game, &rx1, &rx2].map(|s| follow_speed(s, 10, 100)).into();
-        assert!(rx2.sync.send_speed_values(20, 5000), "went to the main PC");
+        assert_eq!(rx2.sync.send_speed_values(20, 5000), Ok(()), "went to the main PC");
         for e in &e {
             events_are("values", e, &[SpeedEvent::Values(20, 1000)]); // clamped to what the decoder takes
         }
         // Saved on the main PC: to every receiver; the main PC applied it itself already.
-        assert!(game.sync.send_speed_values(-3, 40));
+        assert_eq!(game.sync.send_speed_values(-3, 40), Ok(()));
         events_are("rx1", &e[1], &[SpeedEvent::Values(20, 1000), SpeedEvent::Values(0, 40)]);
         events_are("rx2", &e[2], &[SpeedEvent::Values(20, 1000), SpeedEvent::Values(0, 40)]);
         assert_eq!(*e[0].lock().unwrap(), [SpeedEvent::Values(20, 1000)]);
@@ -1492,7 +1501,7 @@ mod tests {
     #[test]
     fn new_receiver_gets_mode_and_values_on_join() {
         let game = side("서브컴퓨터");
-        game.sync.send_speed_values(30, 90);
+        let _ = game.sync.send_speed_values(30, 90);
         game.sync.set_speed_mode(true);
         let rx = side("메인컴");
         let e = follow_speed(&rx, 1, 2);
@@ -1511,7 +1520,7 @@ mod tests {
         let e = follow_speed(&new, 1, 2);
         game.sync.set_pcs(pcs());
         assert!(!game.sync.inner.routes.is_new("", false), "the main PC has no unnamed new-build link");
-        game.sync.send_speed_values(5, 6);
+        let _ = game.sync.send_speed_values(5, 6);
         game.sync.set_speed_mode(true);
         game.sync.share_speed();
         events_are("new build", &e, &[SpeedEvent::Values(5, 6), SpeedEvent::Mode(true), SpeedEvent::Values(5, 6), SpeedEvent::Mode(true)]);
@@ -1523,7 +1532,7 @@ mod tests {
         let e = follow_speed(&rx, 1, 2);
         rx.sync.set_speed_mode(true);
         events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
-        assert!(!rx.sync.send_speed_values(3, 4), "stays on this PC");
+        assert_eq!(rx.sync.send_speed_values(3, 4), Err(KeptHere::OldMain), "stays on this PC");
         thread::sleep(Duration::from_millis(300));
         assert!(!old_main.got.lock().unwrap().iter().any(is_speed));
     }
@@ -1536,7 +1545,7 @@ mod tests {
         rx.sync.set_speed_mode(true);
         events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
         assert_eq!(rx.speed.load(SeqCst), 2);
-        assert!(!rx.sync.send_speed_values(3, 4), "the app shows the not-connected notice");
+        assert_eq!(rx.sync.send_speed_values(3, 4), Err(KeptHere::NoMain), "the app shows the not-connected notice");
     }
 
     #[test]
@@ -1554,7 +1563,7 @@ mod tests {
         let e = follow_speed(&rx1, 1, 2);
         rx1.sync.set_speed_mode(true);
         events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
-        assert!(!rx1.sync.send_speed_values(3, 4));
+        assert_eq!(rx1.sync.send_speed_values(3, 4), Err(KeptHere::OldMain));
         copy_files(&rx1, &["a.txt"]);
         wait_for("the older main PC has the offer", || offer_of(&old_main));
         thread::sleep(Duration::from_millis(300));
