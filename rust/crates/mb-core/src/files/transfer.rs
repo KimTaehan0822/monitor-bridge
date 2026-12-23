@@ -141,6 +141,8 @@ struct State {
     pending_items: Option<(Vec<FileItem>, i32)>,
     /// Our copy changed after `pending` did: `list_view` shows ours.
     mine_newer: bool,
+    /// The last offer id each PC sent: the same id again is a re-announce (reconnect, settings saved), not a newer list.
+    seen_offers: HashMap<String, Guid16>,
     /// Asked that PC for that offer; its files have not started coming yet.
     requested: Option<(String, Guid16)>,
     requested_folder: PathBuf,
@@ -277,6 +279,7 @@ impl FileTransfer {
             pending: None,
             pending_items: None,
             mine_newer: false,
+            seen_offers: HashMap::new(),
             requested: None,
             requested_folder: PathBuf::new(),
             rx: None,
@@ -816,6 +819,15 @@ impl FileTransfer {
             Message::FileListOffer { id, count, total_bytes, first_name } => {
                 let key = |s: &State| s.pending.as_ref().map(|(pc, p)| (pc.clone(), p.id));
                 let before = key(s);
+                let again = count > 0 && s.seen_offers.insert(from.to_string(), id) == Some(id);
+                if again {
+                    // Shown again only where nothing else is; it never replaces a newer list or hides ours.
+                    if s.pending.is_none() {
+                        s.pending = Some((from.to_string(), FileListOffer { id, count, total_bytes, first_name }));
+                        s.pending_items = None;
+                    }
+                    return Ok(());
+                }
                 if count > 0 {
                     s.pending = Some((from.to_string(), FileListOffer { id, count, total_bytes, first_name }));
                 } else if s.pending.as_ref().is_some_and(|(pc, _)| pc == from) {
@@ -1828,6 +1840,22 @@ mod tests {
         offered(&rig, &t, &["mine.txt"]);
         t.on_message(P, offer_msg(gid(1), 3, "a.txt")); // P re-announces the same list
         assert_eq!(t.list_view().unwrap().owner, None);
+    }
+
+    #[test]
+    fn a_re_announced_seen_offer_is_not_newer() {
+        let rig = Rig::new();
+        let t = rig.new_t();
+        let shown = |t: &FileTransfer| t.list_view().map(|v| (v.owner, v.id));
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt"));
+        t.on_message(Q, offer_msg(gid(2), 3, "b.txt"));
+        t.on_message(P, offer_msg(gid(1), 3, "a.txt")); // P re-announces (reconnect, settings saved)
+        assert_eq!(shown(&t), Some((Some(Q.into()), gid(2))));
+        offered(&rig, &t, &["mine.txt"]);
+        t.on_message(Q, offer_msg(gid(2), 3, "b.txt"));
+        assert_eq!(shown(&t).unwrap().0, None, "a re-announce does not hide ours");
+        t.on_message(P, offer_msg(gid(3), 3, "c.txt"));
+        assert_eq!(shown(&t), Some((Some(P.into()), gid(3))));
     }
 
     #[test]
