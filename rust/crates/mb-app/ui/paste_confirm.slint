@@ -5,6 +5,8 @@ import { PrimaryButton, SecondaryButton } from "widgets.slint";
 
 export component PasteConfirmWindow inherits Window {
     title: "Monitor Bridge";
+    in property <image> app-icon;
+    icon: app-icon;
     width: 420px;
     always-on-top: true;
     background: Theme.bg;

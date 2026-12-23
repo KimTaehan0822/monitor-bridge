@@ -38,6 +38,14 @@ pub(crate) fn apply_theme(theme: &Theme, w: &slint::Window, dark: bool) {
 }
 
 /// The theme for the small windows (the tray sets it at start and when settings are saved); open ones follow.
+/// The exe's picture for a window's title bar (winit does not take it from the exe).
+pub fn app_icon() -> slint::Image {
+    use mb_win::tray::icons;
+    const S: u32 = 64;
+    let px = icons::render(S, icons::TEAL, false);
+    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(&px, S, S))
+}
+
 pub fn set_dark(dark: bool) {
     DARK.set(dark);
     TRANSFER.with(|t| {
@@ -250,6 +258,7 @@ pub fn show_transfer(
         Ok(ui) => ui,
         Err(e) => return mb_core::log::error(&format!("transfer window: {e}")),
     };
+    ui.set_app_icon(app_icon());
     ui.global::<Theme>().set_dark(dark());
     let progress = std::rc::Rc::new(progress);
     let me = std::rc::Rc::new(me);
@@ -331,6 +340,7 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
         Ok(ui) => ui,
         Err(e) => return mb_core::log::error(&format!("paste window: {e}")), // tx dropped: the answer is no
     };
+    ui.set_app_icon(app_icon());
     ui.global::<Theme>().set_dark(dark());
     fill_paste(&ui, peer, offer, folder);
     let tx = std::rc::Rc::new(RefCell::new(Some(tx)));
@@ -390,6 +400,15 @@ mod tests {
     use super::*;
     use mb_core::files::progress::TransferState;
     use slint::Model;
+
+    #[test]
+    fn windows_get_the_app_icon() {
+        let i = app_icon();
+        assert_eq!((i.size().width, i.size().height), (64, 64));
+        let ui = TransferWindow::new().unwrap();
+        ui.set_app_icon(i);
+        assert_eq!(ui.get_app_icon().size().width, 64);
+    }
 
     fn route(p: &TransferProgress, me: Option<&str>) -> (String, String, bool) {
         crate::render::offscreen().unwrap();

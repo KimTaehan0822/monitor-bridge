@@ -30,6 +30,8 @@ component Unit inherits Text {
 
 export component SettingsWindow inherits Window {
     title: "Monitor Bridge 설정";
+    in property <image> app-icon;
+    icon: app-icon;
     preferred-width: 780px;
     preferred-height: 660px;
     min-width: 700px;

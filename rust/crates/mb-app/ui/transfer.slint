@@ -24,6 +24,8 @@ export component PcChip inherits Rectangle {
 
 export component TransferWindow inherits Window {
     title: "Monitor Bridge - 파일 전송";
+    in property <image> app-icon;
+    icon: app-icon;
     width: 400px;
     background: Theme.bg;
     default-font-family: "Pretendard";

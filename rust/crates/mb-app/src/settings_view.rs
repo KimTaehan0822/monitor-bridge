@@ -869,6 +869,7 @@ fn refresh_live(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
 impl View {
     pub(crate) fn new(cfg: &AppConfig, live: SettingsLive) -> Result<View, slint::PlatformError> {
         let ui = SettingsWindow::new()?;
+        ui.set_app_icon(crate::windows_view::app_icon());
         let state = Rc::new(RefCell::new(Settings::new(cfg, &live)));
         let live = Rc::new(live);
         let outcome = Rc::new(RefCell::new(None));
