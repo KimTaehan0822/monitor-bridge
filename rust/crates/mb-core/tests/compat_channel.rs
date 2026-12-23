@@ -2,7 +2,7 @@
 
 use mb_core::net::peer_connection::PeerConnection;
 use mb_core::net::secure_channel::{AuthError, SecureChannel, MAX_FRAME};
-use mb_core::protocol::messages::{Message, PcEntry};
+use mb_core::protocol::messages::{FileItem, Message, PcEntry};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
@@ -191,7 +191,7 @@ fn rust_peer_connection_talks_to_csharp_peer_connection() {
     run.join().unwrap();
 }
 
-/// The C# side skips types 26-31 and stays connected: it echoes the `Key`s sent after them.
+/// The C# side skips types 26-33 and stays connected: it echoes the `Key`s sent after them.
 #[test]
 fn compat_old_peer_ignores_new_messages() {
     let (_child, mut out) = spawn_peer(&["serve", "0", "pw"], false);
@@ -214,6 +214,8 @@ fn compat_old_peer_ignores_new_messages() {
         Message::RelayedOffer { from_pc_id: pc(), id: [7; 16], count: 1, total_bytes: 2, first_name: "a.txt".into() },
         Message::LinkHello { pc_id: pc(), build: "0.8.0".into() },
         Message::PeerName { pc_id: pc() },
+        Message::FileListItems { from_pc_id: pc(), id: [7; 16], items: vec![FileItem { name: "a.txt".into(), bytes: 2, folder: false }], more: 0 },
+        Message::FileListRemove { owner_pc_id: pc(), id: [7; 16], index: 0 },
     ] {
         conn.send(m).unwrap();
     }

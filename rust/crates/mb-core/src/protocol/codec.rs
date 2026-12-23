@@ -1,6 +1,6 @@
 //! Binary wire format: one type byte, then the fields in declaration order (C# `MessageCodec`).
 
-use super::messages::{HotkeyConfig as HkConfig, HotkeyRequest as HkRequest, Message, MouseButtonKind, PcEntry};
+use super::messages::{HotkeyConfig as HkConfig, HotkeyRequest as HkRequest, FileItem, Message, MouseButtonKind, PcEntry, MAX_ITEMS};
 use super::wire::{Reader, Writer};
 pub use super::wire::DecodeError;
 use crate::layout::monitor_info::MonitorInfo;
@@ -57,6 +57,13 @@ pub fn encode(m: &Message) -> Vec<u8> {
         }
         LinkHello { pc_id, build } => { w.u8(30); w.string(pc_id); w.string(build); }
         PeerName { pc_id } => { w.u8(31); w.string(pc_id); }
+        FileListItems { from_pc_id, id, items, more } => {
+            w.u8(32); w.string(from_pc_id); w.raw(id);
+            w.i32(items.len() as i32);
+            for i in items { w.string(&i.name); w.i64(i.bytes); w.bool(i.folder); }
+            w.i32(*more);
+        }
+        FileListRemove { owner_pc_id, id, index } => { w.u8(33); w.string(owner_pc_id); w.raw(id); w.i32(*index); }
         Unknown(t) => w.u8(*t),
     }
     w.0
@@ -97,6 +104,13 @@ pub fn decode(data: &[u8]) -> Result<Message, DecodeError> {
         29 => RelayedOffer { from_pc_id: r.string()?, id: r.guid()?, count: r.i32()?, total_bytes: r.i64()?, first_name: r.string()? },
         30 => LinkHello { pc_id: r.string()?, build: r.string()? },
         31 => PeerName { pc_id: r.string()? },
+        32 => {
+            let (from_pc_id, id, items) = (r.string()?, r.guid()?, read_items(&mut r)?);
+            let more = r.i32()?;
+            if more < 0 { return Err(DecodeError::Invalid("Bad item count")); }
+            FileListItems { from_pc_id, id, items, more }
+        }
+        33 => FileListRemove { owner_pc_id: r.string()?, id: r.guid()?, index: r.i32()? },
         // A newer build: skip it instead of dropping the link (and with it mouse and keyboard).
         t => Unknown(t),
     })
@@ -129,6 +143,12 @@ fn read_pcs(r: &mut Reader) -> Result<Vec<PcEntry>, DecodeError> {
     // The game PC and up to 3 receivers today; 8 leaves room.
     if !(0..=8).contains(&n) { return Err(DecodeError::Invalid("Bad PC count")); }
     (0..n).map(|_| Ok(PcEntry { pc_id: r.string()?, name: r.string()?, hotkey: r.string()?, address: r.string()? })).collect()
+}
+
+fn read_items(r: &mut Reader) -> Result<Vec<FileItem>, DecodeError> {
+    let n = r.i32()?;
+    if !(0..=MAX_ITEMS as i32).contains(&n) { return Err(DecodeError::Invalid("Bad item count")); }
+    (0..n).map(|_| Ok(FileItem { name: r.string()?, bytes: r.i64()?, folder: r.bool()? })).collect()
 }
 
 #[cfg(test)]
@@ -181,6 +201,13 @@ mod tests {
             RelayedOffer { from_pc_id: "stream".into(), id: ID, count: 3, total_bytes: 74_732_929_434, first_name: "녹화.mkv".into() },
             LinkHello { pc_id: "stream".into(), build: "0.8.0".into() },
             PeerName { pc_id: "stream".into() },
+            FileListItems {
+                from_pc_id: "RX1".into(),
+                id: ID,
+                items: vec![FileItem { name: "a.mp4".into(), bytes: 5, folder: false }, FileItem { name: "썸네일".into(), bytes: 0, folder: true }],
+                more: 3,
+            },
+            FileListRemove { owner_pc_id: String::new(), id: ID, index: 1 },
         ]
     }
 
@@ -198,6 +225,17 @@ mod tests {
         assert_eq!(encode(&offer), want);
         assert_eq!(encode(&Message::LinkHello { pc_id: s(), build: "b".into() }), [30, 1, b'a', 1, b'b']);
         assert_eq!(encode(&Message::PeerName { pc_id: s() }), [31, 1, b'a']);
+    }
+
+    #[test]
+    fn items_count_over_200_is_refused() {
+        let item = FileItem { name: "a".into(), bytes: 1, folder: false };
+        let list = |n| Message::FileListItems { from_pc_id: String::new(), id: ID, items: vec![item.clone(); n], more: 0 };
+        assert_eq!(decode(&encode(&list(MAX_ITEMS))).unwrap(), list(MAX_ITEMS));
+        assert_eq!(decode(&encode(&list(201))), Err(DecodeError::Invalid("Bad item count")));
+        let head = [&[32, 0][..], &ID].concat();
+        assert!(decode(&[&head[..], &[0xff; 4]].concat()).is_err());
+        assert!(decode(&[&head[..], &[0; 4], &[0xff; 4]].concat()).is_err()); // more < 0
     }
 
     #[test]

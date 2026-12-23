@@ -5,6 +5,9 @@ use crate::layout::monitor_info::MonitorInfo;
 /// A C# `Guid.ToByteArray()` as it goes on the wire; never interpreted.
 pub type Guid16 = [u8; 16];
 
+/// Most items one `FileListItems` carries; the rest are only counted in `more`.
+pub const MAX_ITEMS: usize = 200;
+
 /// C# `MouseButtonKind`: the byte value is the wire value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,6 +60,10 @@ pub enum Message {
     LinkHello { pc_id: String, build: String },
     /// New-build receiver names itself to the game PC, before `Hello`.
     PeerName { pc_id: String },
+    /// The items of a pending `FileListOffer`/`RelayedOffer`; `from_pc_id` is who copied them.
+    FileListItems { from_pc_id: String, id: Guid16, items: Vec<FileItem>, more: i32 },
+    /// Take item `index` off the pending list (the file itself stays).
+    FileListRemove { owner_pc_id: String, id: Guid16, index: i32 },
     /// A type number from a newer build; decoded and ignored so the link stays up.
     Unknown(u8),
 }
@@ -65,6 +72,14 @@ pub enum Message {
 pub struct HotkeyConfig {
     pub lock: String,
     pub quick: String,
+}
+
+/// One top-level file or folder of a pending list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileItem {
+    pub name: String,
+    pub bytes: i64,
+    pub folder: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
