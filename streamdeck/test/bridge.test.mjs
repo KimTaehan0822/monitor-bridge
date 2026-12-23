@@ -27,12 +27,16 @@ test('reads state lines, sends presses, reports a drop and reconnects', async ()
 
 	let got = nextState(bridge)
 	sockets[0].write('{"connected":true,"locked":true,"active":"stream"}\n')
-	assert.deepEqual(await got, { connected: true, locked: true, active: 'stream', pcs: [], activeId: '', activeName: '' })
+	assert.deepEqual(await got, { connected: true, locked: true, active: 'stream', pcs: [], activeId: '', activeName: '', fast: false })
 
 	let received = ''
 	sockets[0].on('data', (d) => { received += d })
 	bridge.press('quick')
 	await until(() => received === '{"press":"quick"}\n')
+
+	received = ''
+	bridge.press('speed')
+	await until(() => received === '{"press":"speed"}\n')
 
 	received = ''
 	bridge.press('goto', 'RX1')

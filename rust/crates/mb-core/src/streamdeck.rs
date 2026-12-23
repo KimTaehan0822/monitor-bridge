@@ -11,13 +11,15 @@ pub struct BridgeState {
     pub pcs: Vec<(String, String)>,
     /// From `ActivePc`; empty with an older game PC.
     pub active_pc_id: String,
+    /// The file transfer speed mode is fast (the same on every PC).
+    pub fast: bool,
 }
 
 impl BridgeState {
-    pub const OFFLINE: BridgeState = BridgeState { connected: false, locked: false, remote: false, pcs: Vec::new(), active_pc_id: String::new() };
+    pub const OFFLINE: BridgeState = BridgeState { connected: false, locked: false, remote: false, pcs: Vec::new(), active_pc_id: String::new(), fast: false };
 
     /// One JSON line for the plugin. The first three keys are the old ones, unchanged (older plugins read only them):
-    /// `{"connected":..,"locked":..,"active":"game"|"stream","pcs":[{"id":..,"name":..}],"activeId":..,"activeName":..}`.
+    /// `{"connected":..,"locked":..,"active":"game"|"stream","pcs":[{"id":..,"name":..}],"activeId":..,"activeName":..,"fast":..}`.
     pub fn to_json_line(&self) -> String {
         let q = |s: &str| serde_json::Value::from(s).to_string();
         // "stream" = the cursor is not on the game PC (the list's first PC); without a list, as before.
@@ -28,32 +30,35 @@ impl BridgeState {
         let pcs: Vec<String> = self.pcs.iter().map(|(id, name)| format!("{{\"id\":{},\"name\":{}}}", q(id), q(name))).collect();
         let active_name = self.pcs.iter().find(|p| p.0 == self.active_pc_id).map_or("", |p| p.1.as_str());
         format!(
-            "{{\"connected\":{},\"locked\":{},\"active\":\"{}\",\"pcs\":[{}],\"activeId\":{},\"activeName\":{}}}\n",
+            "{{\"connected\":{},\"locked\":{},\"active\":\"{}\",\"pcs\":[{}],\"activeId\":{},\"activeName\":{},\"fast\":{}}}\n",
             self.connected,
             self.locked,
             if stream { "stream" } else { "game" },
             pcs.join(","),
             q(&self.active_pc_id),
-            q(active_name)
+            q(active_name),
+            self.fast
         )
     }
 }
 
-/// A Stream Deck button: lock, quick switch, or "PC로 이동" to one PC.
+/// A Stream Deck button: lock, quick switch, "PC로 이동" to one PC, or "전송 속도".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Press {
     Lock,
     Quick,
     Goto(String),
+    Speed,
 }
 
-/// `{"press":"lock"|"quick"}` or `{"press":"goto","pc":"<pc_id>"}`; None for anything else (never panics).
+/// `{"press":"lock"|"quick"|"speed"}` or `{"press":"goto","pc":"<pc_id>"}`; None for anything else (never panics).
 pub fn parse_press(line: &str) -> Option<Press> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let o = v.as_object()?;
     match o.get("press")?.as_str()? {
         "quick" => Some(Press::Quick),
         "lock" => Some(Press::Lock),
+        "speed" => Some(Press::Speed),
         "goto" => o.get("pc")?.as_str().filter(|p| !p.is_empty()).map(|p| Press::Goto(p.into())),
         _ => None,
     }
@@ -77,14 +82,14 @@ mod tests {
 
     #[test]
     fn offline_is_all_false() {
-        assert_eq!(BridgeState::OFFLINE, BridgeState { connected: false, locked: false, remote: false, pcs: vec![], active_pc_id: String::new() });
+        assert_eq!(BridgeState::OFFLINE, BridgeState { connected: false, locked: false, remote: false, pcs: vec![], active_pc_id: String::new(), fast: false });
     }
 
     #[test]
     fn bridge_state_json_keeps_old_keys() {
         let pcs = vec![("GAME".to_string(), "메인컴".to_string()), ("RX1".to_string(), "송출 \"1\"".to_string()), ("RX2".to_string(), "편집".to_string())];
         // Cursor on another receiver: this PC's PeerState says not here, but it is not on the game PC either.
-        let s = BridgeState { connected: true, locked: true, remote: false, pcs: pcs.clone(), active_pc_id: "RX2".into() };
+        let s = BridgeState { connected: true, locked: true, remote: false, pcs: pcs.clone(), active_pc_id: "RX2".into(), fast: false };
         let line = s.to_json_line();
         assert!(line.starts_with("{\"connected\":true,\"locked\":true,\"active\":\"stream\","), "{line}");
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -107,6 +112,17 @@ mod tests {
     }
 
     #[test]
+    fn json_line_ends_with_fast() {
+        let pcs = vec![("GAME".to_string(), "메인컴".to_string())];
+        let s = BridgeState { connected: true, locked: false, remote: false, pcs, active_pc_id: "GAME".into(), fast: true };
+        assert_eq!(
+            s.to_json_line(),
+            "{\"connected\":true,\"locked\":false,\"active\":\"game\",\"pcs\":[{\"id\":\"GAME\",\"name\":\"메인컴\"}],\"activeId\":\"GAME\",\"activeName\":\"메인컴\",\"fast\":true}\n"
+        );
+        assert!(BridgeState::OFFLINE.to_json_line().ends_with(",\"fast\":false}\n"));
+    }
+
+    #[test]
     fn parse_press_goto() {
         assert_eq!(parse_press("{\"press\":\"goto\",\"pc\":\"RX1\"}"), Some(Press::Goto("RX1".into())));
         assert_eq!(parse_press("{\"press\":\"goto\"}"), None);
@@ -119,6 +135,7 @@ mod tests {
         for (line, expected) in [
             ("{\"press\":\"quick\"}", Some(Press::Quick)),
             ("{\"press\":\"lock\"}", Some(Press::Lock)),
+            ("{\"press\":\"speed\"}", Some(Press::Speed)),
             ("{\"press\":\"x\"}", None),
             ("not json", None),
             ("", None),

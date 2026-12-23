@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { parseState, titleFor, viewFor } from '../dist/view.js'
 
-const none = { pcs: [], activeId: '', activeName: '' }
+const none = { pcs: [], activeId: '', activeName: '', fast: false }
 const on = (locked, active) => ({ connected: true, locked, active, ...none })
 const pcs = [{ id: 'GAME', name: '게임컴' }, { id: 'RX1', name: '편집' }]
-const at = (activeId) => ({ connected: true, locked: false, active: 'stream', pcs, activeId, activeName: '편집' })
+const at = (activeId) => ({ connected: true, locked: false, active: 'stream', pcs, activeId, activeName: '편집', fast: false })
 
 // Online keys pick a manifest state and carry no image, so each state's own (or user-set) image and title show.
 test('lock button: state 1 when locked', () => {
@@ -71,4 +72,21 @@ test('goto button title is the chosen PC name, the saved one while it is not in 
 	assert.equal(titleFor('goto', { ...at('GAME'), connected: false }, 'RX1', '편집'), '편집')
 	assert.equal(titleFor('goto', at('GAME'), 'RX9'), undefined)
 	assert.equal(titleFor('goto', at('GAME'), undefined, '편집'), undefined)
+})
+
+test('speed button: state 1 while fast, grey when offline, titles from the manifest', () => {
+	assert.deepEqual(viewFor('speed', { ...on(false, 'game'), fast: true }), { state: 1 })
+	assert.deepEqual(viewFor('speed', on(true, 'stream')), { state: 0 })
+	assert.deepEqual(viewFor('speed', null), { state: 0, image: 'imgs/offline-speed.svg' })
+	assert.equal(titleFor('speed', { ...at('RX1'), fast: true }), undefined)
+	const manifest = JSON.parse(readFileSync(new URL('../com.haeunga0822.monitor-bridge.sdPlugin/manifest.json', import.meta.url), 'utf8'))
+	const speed = manifest.Actions.find((a) => a.UUID === 'com.haeunga0822.monitor-bridge.speed')
+	assert.equal(speed.Name, '전송 속도')
+	assert.deepEqual(speed.States.map((st) => st.Title), ['기본', '빠른 전송'])
+})
+
+test('parseState reads the speed mode; an older Monitor Bridge has none', () => {
+	assert.equal(parseState('{"connected":true,"locked":false,"active":"game","fast":true}').fast, true)
+	assert.equal(parseState('{"connected":true,"locked":false,"active":"game","fast":"yes"}').fast, false)
+	assert.equal(parseState('{"connected":true,"locked":false,"active":"game"}').fast, false)
 })

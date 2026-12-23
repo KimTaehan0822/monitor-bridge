@@ -94,6 +94,30 @@
 					"TitleAlignment": "bottom"
 				}
 			]
+		},
+		{
+			"Name": "전송 속도",
+			"UUID": "com.haeunga0822.monitor-bridge.speed",
+			"Icon": "imgs/action-speed",
+			"Tooltip": "파일 전송 속도를 기본과 빠른 전송으로 바꿉니다(모든 PC에 함께 적용)",
+			"Controllers": [
+				"Keypad"
+			],
+			"DisableAutomaticStates": true,
+			"States": [
+				{
+					"Name": "기본",
+					"Image": "imgs/speed-off",
+					"Title": "기본",
+					"TitleAlignment": "bottom"
+				},
+				{
+					"Name": "빠른 전송",
+					"Image": "imgs/speed-on",
+					"Title": "빠른 전송",
+					"TitleAlignment": "bottom"
+				}
+			]
 		}
 	]
 }

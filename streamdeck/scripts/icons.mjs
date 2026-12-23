@@ -34,7 +34,17 @@ function single(c, { filled = false, outline = WHITE, box = KEY_BOX } = {}) {
 		`<polygon points="${CURSOR}" fill="${c}" stroke="${outline}" stroke-width="1.2" stroke-linejoin="round"/></svg>\n`
 }
 
+// "전송 속도": a lightning bolt, outlined for base, filled for fast.
+function bolt(c, { filled = false, box = KEY_BOX } = {}) {
+	return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}">` +
+		`<polygon points="19,3 8,18 15,18 12,29 24,13 17,13" fill="${filled ? c : 'none'}" stroke="${c}" stroke-width="2.4" stroke-linejoin="round"/></svg>\n`
+}
+
 const files = {
+	'speed-off': bolt(TEAL),
+	'speed-on': bolt(AMBER, { filled: true }),
+	'offline-speed': bolt(GREY),
+	'action-speed': bolt(WHITE, { filled: true, box: FULL_BOX }),
 	'goto-off': single(TEAL),
 	'goto-on': single(TEAL, { filled: true }),
 	'offline-goto': single(GREY),

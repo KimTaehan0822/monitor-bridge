@@ -492,6 +492,7 @@ impl App {
     fn start(&mut self) {
         let slot = self.live.clone();
         self.pipe.on_press(move |press| match (live(&slot).map(|l| l.service), press) {
+            (_, Press::Speed) => post(|app| app.toggle_speed()),
             (Some(Service::Host(h)), Press::Goto(pc)) => h.switch_from_stream_deck(pc),
             (Some(Service::Host(h)), p) => h.press_from_stream_deck(p == Press::Quick),
             (Some(Service::Receiver(r)), Press::Goto(pc)) => r.request_switch(pc),
@@ -614,6 +615,7 @@ impl App {
             });
             h.on_ripple(|(x, y)| post(move |_| windows_view::ripple_at(x, y)));
             h.on_placements_changed(|p| post(move |app| app.on_placements(p)));
+            h.on_speed_key(|()| post(|app| app.toggle_speed()));
             Service::Host(h)
         } else {
             self.sync_uac_link();
@@ -752,6 +754,7 @@ impl App {
     fn on_speed(&mut self, e: SpeedEvent) {
         let (fast, changed) = apply_speed(&mut self.cfg, self.fast.load(SeqCst), e);
         self.fast.store(fast, SeqCst);
+        self.pipe.set_fast(fast);
         if changed {
             if let Err(e) = save(&self.cfg) {
                 log::error(&format!("speed values not saved: {e}")); // no notice: the main PC's screen is broadcast
@@ -762,6 +765,13 @@ impl App {
             if let Some(c) = self.clip() {
                 c.send_settings();
             }
+        }
+    }
+
+    /// The speed key or the Stream Deck "전송 속도" key: a receiver asks the main PC, which changes every PC.
+    fn toggle_speed(&mut self) {
+        if let Some(c) = self.clip() {
+            c.set_speed_mode(!self.fast.load(SeqCst));
         }
     }
 
@@ -1071,7 +1081,10 @@ impl App {
                 mb_win::cursor_hider::restore(); // turned off while hidden: show it now
             }
             match &l.service {
-                Service::Host(h) => h.apply_layout(Some(next.placements.clone())),
+                Service::Host(h) => {
+                    h.apply_layout(Some(next.placements.clone()));
+                    h.set_speed_key(&next.speed_hotkey);
+                }
                 Service::Receiver(r) => r.set_hide_cursor(next.hide_receiver_cursor),
             }
             if let Err(e) = save(&self.cfg) {

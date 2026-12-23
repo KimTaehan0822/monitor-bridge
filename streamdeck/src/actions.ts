@@ -49,7 +49,7 @@ export class BridgeAction extends SingletonAction<Settings> {
 		const v = viewFor(this.kind, s, pcId)
 		a.setState(v.state).catch(fail)
 		a.setImage(v.image).catch(fail)
-		if (this.kind !== 'lock') a.setTitle(titleFor(this.kind, s, pcId, pcName)).catch(fail)
+		if (this.kind === 'quick' || this.kind === 'goto') a.setTitle(titleFor(this.kind, s, pcId, pcName)).catch(fail)
 	}
 
 	private sendPcs(s: State | null): void {

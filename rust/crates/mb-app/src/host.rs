@@ -177,6 +177,7 @@ struct Shared {
     on_pc_list: Callback<Vec<PcEntry>>,
     on_ripple: Callback<(i32, i32)>,
     on_placements_changed: Callback<Vec<Placement>>,
+    on_speed_key: Callback<()>,
 }
 
 fn fire<T>(cb: &Callback<T>, v: T) {
@@ -423,6 +424,8 @@ struct HookState {
     router: InputRouter,
     lock: Option<(Hotkey, HotkeyMatcher)>,
     quick: Option<(Hotkey, HotkeyMatcher)>,
+    /// The speed mode key (`SpeedHotkey`): only the app acts on it.
+    speed: Option<(Hotkey, HotkeyMatcher)>,
     /// (PC index, its key) for each PC with a key of its own.
     pc_keys: Vec<(usize, Hotkey, HotkeyMatcher)>,
     /// (PC index, pc_id, link) of every named link, in table order: this thread's own copy, so input never waits on a lock.
@@ -481,6 +484,7 @@ impl HookState {
     fn reset_keys(&mut self) {
         reset(&mut self.lock);
         reset(&mut self.quick);
+        reset(&mut self.speed);
         for (_, _, m) in &mut self.pc_keys {
             m.reset();
         }
@@ -530,6 +534,7 @@ impl HookState {
         let hit = |k: &mut Option<(Hotkey, HotkeyMatcher)>, suspended: bool| !suspended && k.as_mut().is_some_and(|(_, m)| m.on_key(vk, e.down));
         let lock_hit = hit(&mut self.lock, self.keys_suspended);
         let quick_hit = hit(&mut self.quick, self.keys_suspended);
+        let speed_hit = hit(&mut self.speed, self.keys_suspended);
         let mut pc_hit = None;
         if !self.keys_suspended {
             for (i, _, m) in &mut self.pc_keys {
@@ -544,6 +549,12 @@ impl HookState {
         }
         if quick_hit {
             self.press_quick();
+            return true;
+        }
+        if speed_hit {
+            // The app sends the change over the network: after this hook callback returns.
+            let sh = self.sh.clone();
+            self.hooks.invoke(Box::new(move || fire(&sh.on_speed_key, ())));
             return true;
         }
         if let Some(i) = pc_hit {
@@ -651,7 +662,7 @@ impl HookState {
             let linked = self.links.iter().filter_map(|(i, pc, _)| Some((pc.clone(), slots.get(*i)?.peer.name.clone())));
             std::iter::once((self.sh.pc_id.clone(), self.sh.cfg.own_name())).chain(linked).collect()
         };
-        let s = BridgeState { connected, locked, remote, pcs, active_pc_id: active.to_string() };
+        let s = BridgeState { connected, locked, remote, pcs, active_pc_id: active.to_string(), fast: false }; // the pipe adds the mode
         self.last_state = Some(s.clone());
         self.last_active = active.to_string();
         let locked = s.locked;
@@ -879,6 +890,7 @@ impl HostService {
             on_pc_list: OnceLock::new(),
             on_ripple: OnceLock::new(),
             on_placements_changed: OnceLock::new(),
+            on_speed_key: OnceLock::new(),
         };
         HostService { sh: Arc::new(sh), factory: Mutex::new(Some(hooks)) }
     }
@@ -912,6 +924,11 @@ impl HostService {
         let _ = self.sh.on_placements_changed.set(Box::new(cb));
     }
 
+    /// The speed mode key was pressed here (runs on the hook thread after the key: keep it short).
+    pub fn on_speed_key(&self, cb: impl Fn(()) + Send + Sync + 'static) {
+        let _ = self.sh.on_speed_key.set(Box::new(cb));
+    }
+
     /// Installs the hooks and starts one connect loop per peer. Only the first call does anything.
     pub fn start(&self, locked: bool) {
         let Some(factory) = lock(&self.factory).take() else { return };
@@ -936,6 +953,7 @@ impl HostService {
             let st = HookState {
                 lock: key(&sh.cfg.lock_hotkey),
                 quick: key(&sh.cfg.quick_switch_hotkey),
+                speed: key(&sh.cfg.speed_hotkey),
                 pc_keys,
                 router: InputRouter::new(layout, &sh.pc_id, vp(x, y)),
                 last_active: sh.pc_id.clone(),
@@ -1060,6 +1078,12 @@ impl HostService {
                 s.reset_keys(); // key-ups during the capture were not tracked
             })
         });
+    }
+
+    /// The speed key changed in a save that keeps the links (`""`: none).
+    pub fn set_speed_key(&self, key: &str) {
+        let k = Hotkey::parse(key).map(|k| (k, HotkeyMatcher::new(k)));
+        self.sh.invoke(move || with_state(|s| s.speed = k));
     }
 
     /// A Stream Deck button on this PC: same as the stream PC relaying our hotkey.
@@ -1638,6 +1662,33 @@ pub(crate) mod tests {
         r2.hang_up();
         let two = list(&[("RX1", "하나"), ("RX3", "셋")]);
         wait_until("RX2 gone from the list", 15, || last().is_some_and(|s| s.pcs == two && s.active_pc_id == "RX1"));
+        fx.host.stop();
+    }
+
+    #[test]
+    fn speed_key_calls_the_app_and_stays_here() {
+        let (r1, _r2, _r3, fx) = three();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = n.clone();
+        fx.host.on_speed_key(move |()| {
+            c.fetch_add(1, SeqCst);
+        });
+        fx.host.set_speed_key("F9");
+        quick(&fx); // the cursor (and so the keys) on RX1
+        assert!(fx.hooks.key(0x78, 0x43, true), "speed key is swallowed");
+        fx.hooks.key(0x78, 0x43, false);
+        fx.hooks.run(|| ()); // the callback runs after the hook returns
+        assert_eq!(n.load(SeqCst), 1);
+        fx.hooks.key(0x41, 0x1E, true);
+        fx.hooks.key(0x41, 0x1E, false);
+        r1.wait("the A key", |m| matches!(m, Message::Key { vk: 0x41, down: false, .. }));
+        assert!(!r1.has(|m| matches!(m, Message::Key { vk: 0x78, .. })), "speed key leaked to RX1");
+        // Cleared: F9 is an ordinary key again.
+        fx.host.set_speed_key("");
+        fx.hooks.key(0x78, 0x43, true);
+        fx.hooks.key(0x78, 0x43, false);
+        r1.wait("F9 as a key", |m| matches!(m, Message::Key { vk: 0x78, down: false, .. }));
+        assert_eq!(n.load(SeqCst), 1);
         fx.host.stop();
     }
 

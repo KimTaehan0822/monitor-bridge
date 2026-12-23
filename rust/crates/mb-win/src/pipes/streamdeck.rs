@@ -62,10 +62,22 @@ impl StreamDeckPipe {
     }
 
     /// Never blocks: each client has its own write queue.
+    /// The services' states carry no speed mode: the one set by `set_fast` is kept.
     pub fn publish(&self, state: &BridgeState) {
-        let line = state.to_json_line();
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.last = state.clone();
+        inner.last = BridgeState { fast: inner.last.fast, ..state.clone() };
+        Self::send_last(&inner);
+    }
+
+    /// The file transfer speed mode changed.
+    pub fn set_fast(&self, fast: bool) {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last.fast = fast;
+        Self::send_last(&inner);
+    }
+
+    fn send_last(inner: &Inner) {
+        let line = inner.last.to_json_line();
         for c in &inner.clients {
             c.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(line.clone());
             c.signal.set();
@@ -337,10 +349,25 @@ mod tests {
         });
         let mut c = connect(&name);
         line(&c);
-        c.write_all(b"not json\n{\"press\":\"quick\"}\n{\"press\":\"lock\"}\n{\"press\":\"goto\",\"pc\":\"RX1\"}\n").unwrap();
+        c.write_all(b"not json\n{\"press\":\"quick\"}\n{\"press\":\"lock\"}\n{\"press\":\"goto\",\"pc\":\"RX1\"}\n{\"press\":\"speed\"}\n").unwrap();
         assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Quick));
         assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Lock));
         assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Goto("RX1".into())));
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Press::Speed));
+    }
+
+    #[test]
+    fn speed_mode_is_sent_and_kept_across_publishes() {
+        let (p, name) = server();
+        let c = connect(&name);
+        assert!(line(&c).contains("\"fast\":false"));
+        p.set_fast(true);
+        assert!(line(&c).contains("\"fast\":true"));
+        // The services know nothing of the speed: their states keep the mode.
+        p.publish(&BridgeState { connected: true, locked: true, remote: false, ..BridgeState::OFFLINE });
+        let l = line(&c);
+        assert!(l.contains("\"locked\":true") && l.contains("\"fast\":true"), "{l}");
+        assert!(line(&connect(&name)).contains("\"fast\":true"));
     }
 
     #[test]
