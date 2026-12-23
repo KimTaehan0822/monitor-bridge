@@ -688,6 +688,15 @@ impl ClipboardSync {
         self.inner.files.reannounce(EVERY_PC);
     }
 
+    /// Tells every PC our new speed limit only (a speed mode or value change): no `Hello` and no re-announced
+    /// offer, which would make another PC's older list look newer.
+    pub fn send_speed(&self) {
+        let m = Message::PeerSpeed { mbps: (self.inner.routes.speed_mbps)() };
+        for (_, c, _) in self.inner.routes.links() {
+            let _ = c.send(m.clone());
+        }
+    }
+
     /// Call every second: a link that went away ends that PC's transfers (with a notice); a new one gets our
     /// settings and file offer, which the other PC forgot when its link dropped. True when the links changed.
     pub fn check_links(&self) -> bool {
@@ -1415,7 +1424,7 @@ mod tests {
     type Events = Arc<Mutex<Vec<SpeedEvent>>>;
 
     /// What the app does with a speed event: records it, and on a mode change sets this PC's speed (`base` or
-    /// `fast`) and tells every PC again (`send_settings`).
+    /// `fast`) and tells every PC the new speed (`send_speed`).
     fn follow_speed(s: &Side, base: i32, fast: i32) -> Events {
         let (events, speed, me): (Events, _, _) = (Arc::default(), s.speed.clone(), Arc::downgrade(&s.sync));
         let e = events.clone();
@@ -1425,7 +1434,7 @@ mod tests {
             if let SpeedEvent::Mode(f) = ev {
                 speed.store(if f { fast } else { base }, SeqCst);
                 if let Some(me) = me.upgrade() {
-                    me.send_settings();
+                    me.send_speed();
                 }
             }
         });
@@ -1602,6 +1611,27 @@ mod tests {
         rx1.sync.set_speed_mode(true);
         wait_for("rx1 hears the main PC's fast speed", || (rx1.sync.peer_speed_mbps() == Some(100)).then_some(()));
         wait_for("the main PC hears rx1's fast speed", || (game.sync.peer_speed_mbps() == Some(100)).then_some(()));
+    }
+
+    #[test]
+    fn speed_change_sends_no_offer_or_hello() {
+        let (game, rx1, rx2) = three_new();
+        for s in [&game, &rx1, &rx2] {
+            follow_speed(s, 10, 100);
+        }
+        wait_for("links settled", || (rx2.sync.peer_speed_mbps().is_some()).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        for s in [&game, &rx1, &rx2] {
+            s.got.lock().unwrap().clear();
+        }
+        rx1.sync.set_speed_mode(true);
+        wait_for("rx2 hears the fast speed", || (rx2.sync.peer_speed_mbps() == Some(100)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        for s in [&game, &rx1, &rx2] {
+            let got = s.got.lock().unwrap();
+            assert!(!got.iter().any(|m| matches!(m, Message::FileListOffer { .. } | Message::Hello { .. })), "{got:?}");
+            assert!(got.iter().any(|m| matches!(m, Message::PeerSpeed { mbps: 100 })));
+        }
     }
 
     /// Kills the C# peer when the test ends, even by a failed assert.

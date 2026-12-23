@@ -776,7 +776,7 @@ impl App {
         let speed = self.cfg.speed_for(fast);
         if self.speed_mbps.swap(speed, SeqCst) != speed {
             if let Some(c) = self.clip() {
-                c.send_settings();
+                c.send_speed();
             }
         }
         // Only windows the person opened follow; nothing opens by itself (the main PC's screen is broadcast).
