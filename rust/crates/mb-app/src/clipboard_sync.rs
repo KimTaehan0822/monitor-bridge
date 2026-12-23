@@ -16,6 +16,7 @@ use mb_win::clipboard::{self, ClipContent};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
@@ -117,6 +118,8 @@ struct Routes {
     file_q: Sender<FileJob>,
     /// This PC is a receiver: its one link ("") is the main PC's.
     receiver: bool,
+    /// A receiver's main-PC link is a new build: it sent a `PcList` since the link came up.
+    main_new: AtomicBool,
 }
 
 impl Routes {
@@ -152,7 +155,7 @@ impl Routes {
     /// A link that knows the several-PC messages: the game PC learns it from `PeerName`; a receiver's one link
     /// ("") is to a new game PC once that sent a `PcList` (older ones never do).
     fn is_new(&self, pc: &str, new_build: bool) -> bool {
-        new_build || (self.receiver && pc.is_empty() && !lock(&self.pcs).is_empty())
+        new_build || (self.receiver && pc.is_empty() && self.main_new.load(Ordering::SeqCst))
     }
 
     fn send(self: &Arc<Self>, to: &str, m: Message) {
@@ -350,6 +353,8 @@ pub struct ClipboardSync {
     notify: Arc<dyn Fn(&str) + Send + Sync>,
     /// (fast, base, fast value) as the main PC last set them; it tells joining receivers.
     speed: Mutex<(bool, i32, i32)>,
+    /// A receiver's values for the main PC once it links (`queue_speed_values`).
+    pending_values: Mutex<Option<(i32, i32)>>,
     on_speed: Callback<SpeedEvent>,
     _watch: Option<Box<dyn Send + Sync>>,
 }
@@ -358,7 +363,10 @@ impl ClipboardSync {
     /// `peer_name`: "메인컴" or "서브컴퓨터", the other PC as people call it in notices (with two PCs).
     /// `limit_bytes` and `speed_mbps` are read when used, so a saved setting applies at once.
     /// `opener`: on a receiver, opens file links to other receivers; None on the game PC.
+    /// `receiver`: this PC is a receiver (its one link is the main PC's).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        receiver: bool,
         conn: Box<ConnFn>,
         limit_bytes: Box<dyn Fn() -> u64 + Send + Sync>,
         speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
@@ -366,12 +374,13 @@ impl ClipboardSync {
         notify: Box<dyn Fn(&str) + Send + Sync>,
         opener: Option<Box<Opener>>,
     ) -> ClipboardSync {
-        Self::build(Arc::new(WinClipboard), conn, limit_bytes, speed_mbps, peer_name, notify, opener, None)
+        Self::build(receiver, Arc::new(WinClipboard), conn, limit_bytes, speed_mbps, peer_name, notify, opener, None)
     }
 
     /// `staging_record`: where FileTransfer notes receiving folders (None = the real `%AppData%` one).
     #[allow(clippy::too_many_arguments)]
     fn build(
+        receiver: bool,
         port: Arc<dyn ClipboardPort>,
         conn: Box<ConnFn>,
         limit_bytes: Box<dyn Fn() -> u64 + Send + Sync>,
@@ -395,8 +404,8 @@ impl ClipboardSync {
             limit_bytes: limit_bytes.clone(),
             speed_mbps: speed_mbps.clone(),
             file_q: file_q.clone(),
-            // The other PC of a receiver is the 메인컴 (tray_app `peer_name`).
-            receiver: peer_name == "메인컴",
+            receiver,
+            main_new: AtomicBool::new(false),
         });
         // FileTransfer runs these under its lock: none of them calls back into it, none waits on the network
         // except `send_bulk` on its own sender thread.
@@ -463,7 +472,7 @@ impl ClipboardSync {
                 None
             }
         };
-        ClipboardSync { inner, jobs, file_q, known: Mutex::new(Vec::new()), notify, speed: Mutex::new((false, 0, 0)), on_speed: OnceLock::new(), _watch: watch }
+        ClipboardSync { inner, jobs, file_q, known: Mutex::new(Vec::new()), notify, speed: Mutex::new((false, 0, 0)), pending_values: Mutex::new(None), on_speed: OnceLock::new(), _watch: watch }
     }
 
     /// Messages from the PC `from` (its link's pc_id), on that link's network thread.
@@ -597,6 +606,17 @@ impl ClipboardSync {
         self.inner.routes.send(EVERY_PC, Message::SpeedMode { fast });
     }
 
+    /// A receiver's values saved with new connection settings (the link restarts): sent to the main PC once it
+    /// says it is a new build (its first `PcList`), so they are not lost to the main PC's on joining. No-op on the
+    /// main PC (it started with them).
+    pub fn queue_speed_values(&self, base: i32, fast: i32) {
+        if self.via_main() {
+            self.send_speed_values(base, fast);
+        } else if self.inner.routes.receiver {
+            *lock(&self.pending_values) = Some((base, fast));
+        }
+    }
+
     /// Speed changes for the app to apply (on the thread that got them).
     pub fn on_speed(&self, cb: impl Fn(SpeedEvent) + Send + Sync + 'static) {
         let _ = self.on_speed.set(Box::new(cb));
@@ -609,7 +629,12 @@ impl ClipboardSync {
 
     /// The game PC's PC list (from `PcList` on a receiver; what it sends, on the game PC).
     pub fn set_pcs(&self, pcs: Vec<PcEntry>) {
-        *lock(&self.inner.routes.pcs) = pcs;
+        let routes = &self.inner.routes;
+        let first = routes.receiver && !pcs.is_empty() && !routes.main_new.swap(true, Ordering::SeqCst);
+        *lock(&routes.pcs) = pcs;
+        if let Some((base, fast)) = lock(&self.pending_values).take().filter(|_| first) {
+            self.send_speed_values(base, fast);
+        }
     }
 
     /// A receiver's `PcList`: an offer relayed from a PC no longer in it (gone offline) can't be fetched, so it is
@@ -668,10 +693,10 @@ impl ClipboardSync {
         for pc in &gone {
             let _ = self.file_q.send(FileJob::Dropped(pc.clone()));
         }
-        // A receiver away from its main PC forgets the PC list, so an older main PC it links to next is not taken
-        // for a new build (`is_new`).
+        // An older main PC it links to next is not taken for a new build (`is_new`); the PC list stays, so other
+        // receivers' files can still be fetched during a short outage.
         if self.inner.routes.receiver && gone.iter().any(|pc| pc.is_empty()) && !now.iter().any(|(id, _, _)| id.is_empty()) {
-            self.set_pcs(Vec::new());
+            self.inner.routes.main_new.store(false, Ordering::SeqCst);
         }
         for (pc, c, _) in &new {
             self.settings_to(c);
@@ -882,6 +907,7 @@ mod tests {
         let (clip, slot, notices, speed, dir) = (Arc::new(FakeClip::default()), Arc::new(Mutex::new(Vec::<Link>::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicI32::new(0)), temp_dir("side"));
         let (s, n, sp) = (slot.clone(), notices.clone(), speed.clone());
         let sync = ClipboardSync::build(
+            peer_name == "메인컴", // a receiver calls the other PC 메인컴
             clip.clone(),
             Box::new(move || s.lock().unwrap().clone()),
             Box::new(|| 1 << 30),
@@ -1501,16 +1527,44 @@ mod tests {
     }
 
     #[test]
-    fn receiver_forgets_the_pc_list_when_the_main_pc_drops() {
+    fn receiver_keeps_the_pc_list_but_an_older_main_pc_gets_no_new_messages() {
         let (_game, rx1, _rx2) = three_new();
-        assert!(rx1.sync.main_name().is_some());
         let (_, c, _) = rx1.slot.lock().unwrap().pop().unwrap();
         c.close();
         assert!(rx1.sync.check_links());
-        assert_eq!(rx1.sync.main_name(), None, "an older main PC it reconnects to is not taken for a new build");
+        // A short main-PC outage: other receivers' files can still be fetched, and named.
+        assert_eq!(rx1.sync.inner.routes.address("RX2").as_deref(), Some("10.0.0.8"));
+        assert_eq!(rx1.sync.pc_name("RX2").as_deref(), Some("채팅 PC"));
+        // An older main PC links next: no speed or list messages for it.
+        let old_main = side("서브컴퓨터");
+        connect(&old_main, "RX1", &rx1, false);
         let e = follow_speed(&rx1, 1, 2);
         rx1.sync.set_speed_mode(true);
         events_are("applied here", &e, &[SpeedEvent::Mode(true)]);
+        assert!(!rx1.sync.send_speed_values(3, 4));
+        copy_files(&rx1, &["a.txt"]);
+        wait_for("the older main PC has the offer", || offer_of(&old_main));
+        thread::sleep(Duration::from_millis(300));
+        assert!(!old_main.got.lock().unwrap().iter().any(|m| is_speed(m) || matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. })));
+    }
+
+    #[test]
+    fn values_saved_while_reconnecting_reach_the_main_pc_once() {
+        let (game, rx) = (side("서브컴퓨터"), side("메인컴"));
+        rx.sync.queue_speed_values(7, 70); // saved with new connection settings: the link restarts
+        let (ge, re) = (follow_speed(&game, 1, 2), follow_speed(&rx, 1, 2));
+        connect(&game, "RX1", &rx, true);
+        rx.sync.on_pc_list(pcs()); // the main PC's list: now it is a new build
+        events_are("the main PC adopts them", &ge, &[SpeedEvent::Values(7, 70)]);
+        events_are("and sends them back", &re, &[SpeedEvent::Values(7, 70)]);
+        rx.sync.on_pc_list(pcs());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(ge.lock().unwrap().len(), 1, "sent once");
+        // The main PC ignores the call: it applied its own values already.
+        game.sync.queue_speed_values(9, 9);
+        game.sync.set_pcs(pcs());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(re.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -180,6 +180,19 @@ pub fn apply_speed(cfg: &mut AppConfig, fast: bool, e: SpeedEvent) -> (bool, boo
     }
 }
 
+/// A settings save keeps each speed value as it is now unless it was changed in the window (`opened`: the values
+/// when it opened), so a window left open does not undo another PC's change. True when one was changed in it.
+pub fn keep_unchanged_speed(next: &mut AppConfig, opened: (i32, i32), now: &AppConfig) -> bool {
+    let changed = (next.file_speed_limit_mbps, next.file_speed_fast_mbps) != opened;
+    if next.file_speed_limit_mbps == opened.0 {
+        next.file_speed_limit_mbps = now.file_speed_limit_mbps;
+    }
+    if next.file_speed_fast_mbps == opened.1 {
+        next.file_speed_fast_mbps = now.file_speed_fast_mbps;
+    }
+    changed
+}
+
 /// The running transfer, or a finished one for a minute so people can see how it ended (C# `VisibleProgress`).
 #[derive(Default)]
 pub struct VisibleProgress {
@@ -369,6 +382,8 @@ struct App {
     speed_mbps: Arc<AtomicI32>,
     /// Fast mode, the same on every PC (the main PC decides); false on every start.
     fast: Arc<AtomicBool>,
+    /// The two speed values when the settings window opened.
+    settings_speed: (i32, i32),
     pipe: Arc<StreamDeckPipe>,
     stream_deck_work: mpsc::Sender<Box<dyn FnOnce() + Send>>,
     uac: Option<UacLink>,
@@ -442,6 +457,7 @@ impl App {
             limit_mb: Arc::new(AtomicI32::new(cfg.file_size_limit_mb)),
             speed_mbps: Arc::new(AtomicI32::new(cfg.speed_for(false))),
             fast: Arc::new(AtomicBool::new(false)),
+            settings_speed: (0, 0),
             cfg,
             res,
             tray,
@@ -575,7 +591,7 @@ impl App {
             let (port, password, enhanced) = (self.cfg.file_port_in_use(), self.cfg.password.clone(), self.cfg.enhanced_security);
             Box::new(move |address: &str| crate::links::open(address, port, &password, enhanced)) as Box<Opener>
         });
-        let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
+        let clip = Arc::new(ClipboardSync::new(role == Role::Receiver, conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
         // The main PC tells joining receivers these; a receiver's own copy is replaced by the main PC's on joining.
         clip.send_speed_values(self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
@@ -957,6 +973,7 @@ impl App {
             s.focus();
             return;
         }
+        self.settings_speed = (self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
         let host = self.host();
         let receiver_running = matches!(live(&self.live).map(|l| l.service), Some(Service::Receiver(_)));
         let pc_id = mb_win::monitors::computer_name();
@@ -1044,9 +1061,9 @@ impl App {
         self.theme = s.theme;
         windows_view::set_dark(self.theme.is_dark());
         self.limit_mb.store(next.file_size_limit_mb, SeqCst);
-        self.speed_mbps.store(next.speed_for(self.fast.load(SeqCst)), SeqCst);
+        let values_changed = keep_unchanged_speed(&mut next, self.settings_speed, &self.cfg);
         let values = (next.file_speed_limit_mbps, next.file_speed_fast_mbps);
-        let values_changed = values != (self.cfg.file_speed_limit_mbps, self.cfg.file_speed_fast_mbps);
+        self.speed_mbps.store(next.speed_for(self.fast.load(SeqCst)), SeqCst);
         if let Some(l) = live(&self.live).filter(|_| same_connection(&self.cfg, &next) && !uac_changed) {
             // Nothing the link depends on changed: apply in place and keep the connection.
             apply_in_place(&mut self.cfg, &next);
@@ -1072,6 +1089,9 @@ impl App {
         self.stop_services();
         self.cfg = next;
         self.start_services();
+        if let Some(c) = self.clip().filter(|_| values_changed) {
+            c.queue_speed_values(values.0, values.1); // a receiver's go to the main PC once it links
+        }
     }
 
     // ---- Stream Deck plugin ----
@@ -1341,6 +1361,19 @@ mod tests {
         assert_eq!(apply_speed(&mut c, true, SpeedEvent::Values(10, 90)), (true, true));
         assert_eq!((c.file_speed_limit_mbps, c.file_speed_fast_mbps, c.speed_for(true)), (10, 90, 90));
         assert_eq!(apply_speed(&mut c, true, SpeedEvent::Values(10, 90)), (true, false), "same values: no save");
+    }
+
+    #[test]
+    fn a_settings_save_sends_speed_values_only_when_they_were_changed_in_it() {
+        let mut now = AppConfig::default();
+        (now.file_speed_limit_mbps, now.file_speed_fast_mbps) = (20, 200); // another PC changed them meanwhile
+        let mut next = AppConfig::default();
+        (next.file_speed_limit_mbps, next.file_speed_fast_mbps) = (10, 100); // the window still shows these
+        assert!(!keep_unchanged_speed(&mut next, (10, 100), &now), "not changed in the window");
+        assert_eq!((next.file_speed_limit_mbps, next.file_speed_fast_mbps), (20, 200), "the current values stay");
+        next.file_speed_fast_mbps = 150;
+        assert!(keep_unchanged_speed(&mut next, (10, 100), &now));
+        assert_eq!((next.file_speed_limit_mbps, next.file_speed_fast_mbps), (20, 150));
     }
 
     #[test]
