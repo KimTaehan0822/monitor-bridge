@@ -158,6 +158,8 @@ pub fn same_connection(a: &AppConfig, b: &AppConfig) -> bool {
         && a.enhanced_security == b.enhanced_security
         && a.lock_hotkey == b.lock_hotkey
         && a.quick_switch_hotkey == b.quick_switch_hotkey
+        && a.pc_name == b.pc_name
+        && a.file_port == b.file_port
 }
 
 /// The fields a save applies without restarting (C# `ShowSettings` in-place branch, plus the theme).
@@ -1456,6 +1458,9 @@ mod tests {
             |c: &mut AppConfig| c.enhanced_security = true,
             |c: &mut AppConfig| c.lock_hotkey = "F1".into(),
             |c: &mut AppConfig| c.quick_switch_hotkey = "F2".into(),
+            // the name goes out in the PC list and discovery replies, the file port is a listener: restart for both
+            |c: &mut AppConfig| c.pc_name = "게임컴".into(),
+            |c: &mut AppConfig| c.file_port = 40000,
         ] {
             let mut c = a.clone();
             change(&mut c);
