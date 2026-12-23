@@ -78,7 +78,7 @@ export component PcTable inherits VerticalLayout {
                     }
                     name := TextField {
                         label: "이름";
-                        placeholder: "예: 송출컴";
+                        placeholder: "예: 서브컴퓨터";
                         text: r.name;
                         edited => { root.edited(i, self.text, address.text); }
                         accepted => { root.accepted(); }

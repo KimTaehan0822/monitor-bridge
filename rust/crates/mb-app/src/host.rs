@@ -365,7 +365,7 @@ fn connect_loop(sh: Arc<Shared>, idx: usize, peer: Peer, stop: mpsc::Receiver<()
                 if !auth_warned {
                     (sh.notify)(&match sh.pc_name(idx) {
                         Some(n) => format!("{n}: 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요."),
-                        None => "송출컴과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.".into(),
+                        None => "서브컴퓨터와 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.".into(),
                     });
                 }
                 auth_warned = true;
@@ -649,7 +649,7 @@ impl HookState {
         let pcs = {
             let slots = lock(&self.sh.slots);
             let linked = self.links.iter().filter_map(|(i, pc, _)| Some((pc.clone(), slots.get(*i)?.peer.name.clone())));
-            std::iter::once((self.sh.pc_id.clone(), "게임컴".to_string())).chain(linked).collect()
+            std::iter::once((self.sh.pc_id.clone(), self.sh.cfg.own_name())).chain(linked).collect()
         };
         let s = BridgeState { connected, locked, remote, pcs, active_pc_id: active.to_string() };
         self.last_state = Some(s.clone());
@@ -1220,7 +1220,7 @@ pub(crate) mod tests {
 
     fn start_host(port: u16, password: &str, enhanced: bool) -> Fx {
         // The port is in the address, so this also covers `Peer::endpoint`; `cfg.port` stays the default.
-        start_host_pcs(vec![pc("송출컴", port, "")], password, enhanced)
+        start_host_pcs(vec![pc("서브컴퓨터", port, "")], password, enhanced)
     }
 
     fn start_host_pcs(pcs: Vec<PcConfig>, password: &str, enhanced: bool) -> Fx {
@@ -1393,8 +1393,8 @@ pub(crate) mod tests {
         conn
     }
 
-    const WRONG_PASSWORD: &str = "송출컴과 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.";
-    const PEER_ENHANCED: &str = "송출컴에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요.";
+    const WRONG_PASSWORD: &str = "서브컴퓨터와 비밀번호가 달라서 연결하지 못했어요. 설정을 확인해 주세요.";
+    const PEER_ENHANCED: &str = "서브컴퓨터에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요.";
 
     #[test]
     fn connects_and_sends_hotkey_config() {
@@ -1628,7 +1628,7 @@ pub(crate) mod tests {
         fx.host.on_bridge_state(move |st| s.lock().unwrap().push(st));
         let game = mb_win::monitors::computer_name();
         let list = |ids: &[(&str, &str)]| -> Vec<(String, String)> {
-            std::iter::once((game.clone(), "게임컴".to_string())).chain(ids.iter().map(|(i, n)| (i.to_string(), n.to_string()))).collect()
+            std::iter::once((game.clone(), "메인컴".to_string())).chain(ids.iter().map(|(i, n)| (i.to_string(), n.to_string()))).collect()
         };
         let last = || states.lock().unwrap().last().cloned();
         quick(&fx);
@@ -1805,7 +1805,7 @@ pub(crate) mod tests {
         let game = mb_win::monitors::computer_name();
         // Each PC with the host part of the address the game PC dials (receivers link to each other there).
         let entry = |id: &str, name: &str, hotkey: &str, address: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: hotkey.into(), address: address.into() };
-        let full = vec![entry(&game, "게임컴", "", ""), entry("OLD", "옛PC", "", "127.0.0.1"), entry("NEW", "새PC", "Ctrl+Alt+D2", "127.0.0.1")];
+        let full = vec![entry(&game, "메인컴", "", ""), entry("OLD", "옛PC", "", "127.0.0.1"), entry("NEW", "새PC", "Ctrl+Alt+D2", "127.0.0.1")];
         new.wait("the full PC list", |m| *m == Message::PcList(full.clone()));
         thread::sleep(Duration::from_millis(300));
         assert!(!old.has(|m| matches!(m, Message::PcList(_))));
@@ -1826,7 +1826,7 @@ pub(crate) mod tests {
     #[test]
     fn one_old_receiver_gets_no_old_build_notice() {
         let old = FakeRx::start("OLD", false);
-        let fx = start_host_pcs(vec![pc("송출컴", old.port, "")], "pw", false);
+        let fx = start_host_pcs(vec![pc("서브컴퓨터", old.port, "")], "pw", false);
         wait_all_in_layout(&fx, &["OLD"]);
         old.wait("Hello reached the game PC (it answers with ActivePc)", |m| matches!(m, Message::ActivePc { .. }));
         thread::sleep(Duration::from_millis(300));

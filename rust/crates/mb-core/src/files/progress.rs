@@ -116,7 +116,7 @@ mod tests {
     use super::*;
 
     fn p(sending: bool, done: i64, elapsed: i64, state: TransferState) -> TransferProgress {
-        TransferProgress { sending, peer_name: "송출컴".into(), name: "a.mkv".into(), total: 10 << 30, done, elapsed_ms: elapsed, state }
+        TransferProgress { sending, peer_name: "서브컴퓨터".into(), name: "a.mkv".into(), total: 10 << 30, done, elapsed_ms: elapsed, state }
     }
     use TransferState::*;
 
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn describe_small_total_uses_mb() {
-        let t = TransferProgress { sending: false, peer_name: "게임컴".into(), name: "b.zip".into(), total: 420 << 20, done: 210 << 20, elapsed_ms: 10_000, state: Running };
+        let t = TransferProgress { sending: false, peer_name: "메인컴".into(), name: "b.zip".into(), total: 420 << 20, done: 210 << 20, elapsed_ms: 10_000, state: Running };
         assert_eq!(t.describe(), "파일 받는 중 50% · 210/420MB · 21MB/s · 약 1분 남음");
     }
 

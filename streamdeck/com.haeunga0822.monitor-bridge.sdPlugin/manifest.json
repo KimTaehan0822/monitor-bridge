@@ -59,15 +59,15 @@
 			"DisableAutomaticStates": true,
 			"States": [
 				{
-					"Name": "게임컴",
+					"Name": "메인컴",
 					"Image": "imgs/game",
-					"Title": "게임컴",
+					"Title": "메인컴",
 					"TitleAlignment": "bottom"
 				},
 				{
-					"Name": "송출컴",
+					"Name": "서브컴퓨터",
 					"Image": "imgs/stream",
-					"Title": "송출컴",
+					"Title": "서브컴퓨터",
 					"TitleAlignment": "bottom"
 				}
 			]

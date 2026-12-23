@@ -43,6 +43,7 @@ export component SettingsWindow inherits Window {
     // Edited values.
     in-out property <int> role; // 0 game PC, 1 stream PC
     in-out property <string> port;
+    in-out property <string> file-port; // empty = the port + 1
     in-out property <string> password;
     in-out property <bool> show-password;
     in-out property <bool> enhanced;
@@ -72,6 +73,8 @@ export component SettingsWindow inherits Window {
     in property <string> stream-deck-hint;
     in property <string> admin-text;
     in property <string> local-addresses;
+    in-out property <string> pc-name; // this PC's own name as typed; empty = the role's word
+    in property <string> main-name: "메인컴"; // a receiver: the main PC's name from its PC list
     in property <string> import-hint;
     in property <string> version-text;
     in property <string> update-text;
@@ -91,7 +94,7 @@ export component SettingsWindow inherits Window {
     in property <bool> finding;
     in property <bool> can-add: true;
     in property <string> add-note;
-    in property <[MapPc]> map-pcs: [{ name: "송출컴", pc: 1, connected: false }];
+    in property <[MapPc]> map-pcs: [{ name: "서브컴퓨터", pc: 1, connected: false }];
 
     callback changed();
     callback numbers-finished();
@@ -113,7 +116,7 @@ export component SettingsWindow inherits Window {
     callback pc-add-found(int);
     callback find-done(); // Rust: the search thread's answer is ready
 
-    property <string> receiver-only: "이 메뉴는 게임컴 설정 창에서 정해요.";
+    property <string> receiver-only: "이 메뉴는 메인컴 설정 창에서 정해요.";
 
     keys := FocusScope {
         focus-on-click: false;
@@ -125,9 +128,9 @@ export component SettingsWindow inherits Window {
 
         VerticalLayout {
             ConnectionMap {
-                left-name: "게임컴";
+                left-name: role == 0 ? (pc-name != "" ? pc-name : "메인컴") : main-name;
                 left-color: Theme.host-pc;
-                pcs: role == 0 ? root.map-pcs : [{ name: "이 PC", pc: 1, connected: root.connected }];
+                pcs: role == 0 ? root.map-pcs : [{ name: pc-name != "" ? pc-name : "서브컴퓨터", pc: 1, connected: root.connected }];
             }
 
             HorizontalLayout {
@@ -167,10 +170,10 @@ export component SettingsWindow inherits Window {
                                 Rectangle { height: 4px; }
                                 SettingRow {
                                     label: "이 PC는";
-                                    hint: role == 0 ? "게임컴 (키보드·마우스가 연결된 PC)" : "게임컴의 키보드·마우스를 받아서 쓰는 PC (송출컴, 편집컴, 채팅컴 등)";
+                                    hint: role == 0 ? "메인컴 (키보드·마우스가 연결된 PC)" : "메인컴의 키보드·마우스를 받아서 쓰는 PC (송출컴, 편집컴, 채팅컴 등)";
                                     Segmented {
                                         label: "이 PC는";
-                                        items: ["게임컴", "다른 PC"];
+                                        items: ["메인컴", "서브컴퓨터"];
                                         selected <=> root.role;
                                         changed => { root.changed(); }
                                     }
@@ -195,6 +198,7 @@ export component SettingsWindow inherits Window {
                                 if show-host: Rectangle { height: 4px; }
                                 if show-host: SettingRow {
                                     label: "포트";
+                                    hint: "서브컴퓨터끼리 파일을 주고받을 때는 서브컴퓨터 설정의 '파일 전송 포트'를 따로 써요.";
                                     TextField {
                                         label: "포트";
                                         width: 70px;
@@ -202,6 +206,18 @@ export component SettingsWindow inherits Window {
                                         text <=> root.port;
                                         edited => { root.changed(); }
                                         finished => { root.numbers-finished(); }
+                                    }
+                                }
+                                if show-receiver: SettingRow {
+                                    label: "파일 전송 포트";
+                                    hint: "서브컴퓨터끼리 파일을 직접 주고받을 때 써요. 비워 두면 연결 포트 + 1(" + (port.to-float() + 1) + ")을 자동으로 써요. 다른 프로그램이 그 번호를 쓰면 다른 번호를 넣으세요. 모든 서브컴퓨터에 같은 번호를 넣어야 해요.";
+                                    TextField {
+                                        label: "파일 전송 포트";
+                                        width: 70px;
+                                        input-type: InputType.number;
+                                        placeholder: "자동";
+                                        text <=> root.file-port;
+                                        edited => { root.changed(); }
                                     }
                                 }
                                 SettingRow {
@@ -351,6 +367,16 @@ export component SettingsWindow inherits Window {
                                 PageTitle { text: "이 PC"; }
                                 Rectangle { height: 4px; }
                                 SettingRow {
+                                    label: "이 PC 이름";
+                                    hint: "연결 그림과 다른 PC 화면에 보이는 이름이에요. 비워 두면 " + (role == 0 ? "'메인컴'으로" : "'서브컴퓨터'로") + " 보여요.";
+                                    TextField {
+                                        label: "이 PC 이름";
+                                        placeholder: role == 0 ? "메인컴" : "서브컴퓨터";
+                                        text <=> root.pc-name;
+                                        edited => { root.changed(); }
+                                    }
+                                }
+                                SettingRow {
                                     label: "테마";
                                     Segmented {
                                         label: "테마";
@@ -360,7 +386,7 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                                 if show-receiver: SettingRow {
-                                    label: "게임컴 마우스가 다른 PC에 있을 때 이 PC 커서 숨기기";
+                                    label: "메인컴 마우스가 다른 PC에 있을 때 이 PC 커서 숨기기";
                                     hint: "방송 화면에 커서가 안 찍혀요. 숨겨져 있어도 이 PC 마우스를 움직이면 바로 다시 나타나요.";
                                     VerticalLayout {
                                         alignment: center;
@@ -383,11 +409,11 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                                 if show-receiver: SettingRow {
-                                    label: "사용자 계정 컨트롤 창도 게임컴에서 조작";
-                                    hint: "켜면 게임컴에서 이 PC의 관리자 확인 창을 누를 수 있어요. 게임컴을 다른 사람과 같이 쓰면 켜지 마세요.";
+                                    label: "사용자 계정 컨트롤 창도 메인컴에서 조작";
+                                    hint: "켜면 메인컴에서 이 PC의 관리자 확인 창을 누를 수 있어요. 메인컴을 다른 사람과 같이 쓰면 켜지 마세요.";
                                     VerticalLayout {
                                         alignment: center;
-                                        Toggle { label: "사용자 계정 컨트롤 창도 게임컴에서 조작"; on <=> root.uac-helper; toggled => { root.changed(); } }
+                                        Toggle { label: "사용자 계정 컨트롤 창도 메인컴에서 조작"; on <=> root.uac-helper; toggled => { root.changed(); } }
                                     }
                                 }
                                 if admin-text != "": SettingRow {

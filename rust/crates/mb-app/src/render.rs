@@ -85,13 +85,13 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
     let mut cfg = AppConfig::default();
     cfg.password = "x".into();
     cfg.enhanced_security = opts.enhanced;
-    cfg.pcs = vec![PcConfig { name: "송출컴".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
+    cfg.pcs = vec![PcConfig { name: "서브컴퓨터".into(), address: "192.168.0.10".into(), hotkey: String::new() }];
     cfg.file_size_limit_mb = 80_000;
     cfg.quick_switch_hotkey = String::new();
     cfg.role = if receiver { Role::Receiver } else { Role::Host };
     let progress = TransferProgress {
         sending: false,
-        peer_name: "송출컴".into(),
+        peer_name: "서브컴퓨터".into(),
         name: "2026-11-08 23-00-51.mkv".into(),
         total: 74_732_929_434,
         done: 18_683_232_358,
@@ -109,19 +109,19 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
         host_pc_id: "game".into(),
         pc_statuses: Box::new(|| vec![("192.168.0.10".into(), PcStatus::Connected, Some("stream".into()))]),
         stream_deck_present: true,
-        local_addresses: if receiver { "이 PC의 IP: 172.30.1.5 (게임컴 설정의 '연결할 PC'에 넣으세요)".into() } else { String::new() },
+        local_addresses: if receiver { "이 PC의 IP: 172.30.1.5 (메인컴 설정의 '연결할 PC'에 넣으세요)".into() } else { String::new() },
         version: "0.7.0".into(),
         ..Default::default()
     };
     (cfg, live)
 }
 
-/// The game PC with three receiving PCs: 송출컴 (two monitors) and 편집컴 connected, 채팅컴 away with the wrong
+/// The game PC with three receiving PCs: 서브컴퓨터 (two monitors) and 편집컴 connected, 채팅컴 away with the wrong
 /// password (its monitor dashed below the game monitor), and a search that found one PC already in the table.
 fn sample_three() -> (AppConfig, SettingsLive) {
     let (mut cfg, mut live) = sample(false, RenderOpts::default());
     let pc = |name: &str, address: &str, hotkey: &str| PcConfig { name: name.into(), address: address.into(), hotkey: hotkey.into() };
-    cfg.pcs = vec![pc("송출컴", "192.168.0.10", "Ctrl+Alt+D2"), pc("편집컴", "192.168.0.21", "Ctrl+Alt+D3"), pc("채팅컴", "192.168.0.30", "")];
+    cfg.pcs = vec![pc("서브컴퓨터", "192.168.0.10", "Ctrl+Alt+D2"), pc("편집컴", "192.168.0.21", "Ctrl+Alt+D3"), pc("채팅컴", "192.168.0.30", "")];
     let mon = |pc: &str, dev: &str, w, h| MonitorInfo { pc_id: pc.into(), device_name: dev.into(), width: w, height: h, os_x: 0, os_y: 0, scale: 1.0 };
     let (game, s1, s2, edit, chat) = (mon("game", "D1", 2560, 1440), mon("stream", "D1", 1920, 1080), mon("stream", "D2", 1920, 1080), mon("edit", "D1", 1920, 1080), mon("chat", "D1", 1920, 1080));
     let p = |m: &MonitorInfo, x, y| Placement { key: m.key(), x, y };
@@ -203,7 +203,7 @@ fn sample_transfer() -> TransferProgress {
     let total = 1_288_490_189; // 1.2GB
     TransferProgress {
         sending: true,
-        peer_name: "송출컴".into(),
+        peer_name: "서브컴퓨터".into(),
         name: "방송_오프닝_2026.mp4 외 2개".into(),
         total,
         done: total * 62 / 100,
@@ -240,7 +240,7 @@ pub fn render_confirm(dir: &Path) -> io::Result<Vec<PathBuf>> {
     for (dark, name) in THEMES {
         let ui = PasteConfirmWindow::new().map_err(err)?;
         ui.global::<Theme>().set_dark(dark);
-        windows_view::fill_paste(&ui, "송출컴", &offer, Path::new(r"D:\녹화폴더\편집용"));
+        windows_view::fill_paste(&ui, "서브컴퓨터", &offer, Path::new(r"D:\녹화폴더\편집용"));
         let path = dir.join(format!("confirm-{name}.png"));
         snap(&ui, 420, |u| u.get_natural_height(), &path)?;
         out.push(path);

@@ -85,7 +85,7 @@ struct Callbacks {
     /// This PC's send limit in MB/s (0 = none), read per chunk so a saved change applies at once.
     speed_mbps: Box<dyn Fn() -> i32 + Send + Sync>,
     is_connected: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    /// That PC's name with three PCs or more; None keeps the two-PC words ("게임컴", "상대 PC").
+    /// That PC's name with three PCs or more; None keeps the two-PC words ("메인컴", "상대 PC").
     pc_name: Box<PcNameFn>,
 }
 
@@ -287,7 +287,7 @@ impl FileTransfer {
         self
     }
 
-    /// "게임컴"/"송출컴" with two PCs, that PC's name with more.
+    /// "메인컴"/"서브컴퓨터" with two PCs, that PC's name with more.
     pub fn peer_label(&self, pc: &str) -> String {
         (self.inner.cb.pc_name)(pc).unwrap_or_else(|| self.inner.peer_name.clone())
     }
@@ -522,10 +522,10 @@ impl FileTransfer {
             s.track.set_peer(true, id, &label);
         }
         let size = TransferProgress::size(total);
-        // A chosen name takes 에 (any ending fits); "송출컴"/"게임컴" keep 으로 as before.
+        // 에 fits any ending (a chosen name or "서브컴퓨터"/"메인컴").
         (cb.notify)(&match (cb.pc_name)(to) {
             Some(n) => format!("{n}에 파일을 보내기 시작했어요: {name} ({size})"),
-            None => format!("{label}으로 파일을 보내기 시작했어요: {name} ({size})"),
+            None => format!("{label}에 파일을 보내기 시작했어요: {name} ({size})"),
         });
         bulk(Message::FileOfferStart { id, total_bytes: total, count: entries.len() as i32 })?;
         for e in &entries {
@@ -902,7 +902,7 @@ mod tests {
             let (a, b, c, d, f) = (sh.clone(), sh.clone(), sh.clone(), sh.clone(), sh.clone());
             FileTransfer::new(
                 Box::new(move || limit),
-                "게임컴".into(),
+                "메인컴".into(),
                 Box::new(move |n| a.notices.lock().unwrap().push(n.to_string())),
                 Box::new(move |p, _| *b.saved.lock().unwrap() = Some(p)),
                 Box::new(move |to, m| {

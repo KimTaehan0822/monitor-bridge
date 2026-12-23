@@ -33,8 +33,8 @@ pub fn is_request(b: &[u8]) -> bool {
 }
 
 /// The name starts as the computer name, like the PC table does for a found PC.
-pub fn reply_bytes(pc_id: &str, build: &str) -> Vec<u8> {
-    let f = Found { pc_id: pc_id.into(), name: pc_id.into(), build: build.into() };
+pub fn reply_bytes(pc_id: &str, name: &str, build: &str) -> Vec<u8> {
+    let f = Found { pc_id: pc_id.into(), name: name.into(), build: build.into() };
     let mut b = serde_json::to_vec(&f).unwrap_or_default();
     b.push(b'\n');
     b
@@ -61,10 +61,10 @@ mod tests {
     #[test]
     fn discovery_round_trip() {
         assert!(is_request(REQUEST));
-        let b = reply_bytes("STREAM-PC", "1.0.0+20261223.0100");
+        let b = reply_bytes("STREAM-PC", "편집컴", "1.0.0+20261223.0100");
         assert_eq!(b.last(), Some(&b'\n'), "one line");
-        assert_eq!(parse_reply(&b), Some(Found { pc_id: "STREAM-PC".into(), name: "STREAM-PC".into(), build: "1.0.0+20261223.0100".into() }));
-        let odd = reply_bytes("한글\"PC\\", "b");
+        assert_eq!(parse_reply(&b), Some(Found { pc_id: "STREAM-PC".into(), name: "편집컴".into(), build: "1.0.0+20261223.0100".into() }));
+        let odd = reply_bytes("한글\"PC\\", "", "b");
         assert_eq!(parse_reply(&odd).map(|f| f.pc_id), Some("한글\"PC\\".into()));
     }
 
@@ -84,8 +84,9 @@ mod tests {
         assert!(REQUEST.starts_with(b"MBFIND1\n") && REQUEST[8..].iter().all(|&b| b == 0));
         assert!(is_request(REQUEST));
         assert!(!is_request(&REQUEST[..255]));
-        let long = "P".repeat(MAX_CHARS);
-        assert!(reply_bytes(&long, "1.0.0+20261223.0100").len() <= REQUEST.len());
+        // A Windows computer name is at most 15 characters; this PC's own name at most MAX_NAME_CHARS.
+        let name = "한".repeat(crate::config::AppConfig::MAX_NAME_CHARS);
+        assert!(reply_bytes(&"한".repeat(15), &name, "1.0.0+20261223.0100").len() <= REQUEST.len());
     }
 
     #[test]

@@ -300,9 +300,9 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
             log::info(&format!("rejected {ip}: {e}"));
             if !sh.mode_warned.swap(true, SeqCst) {
                 (sh.notify)(if peer_enhanced {
-                    "게임컴에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요."
+                    "메인컴에서 향상된 보안 모드를 켰어요. 이 PC 설정에서도 켜 주세요."
                 } else {
-                    "게임컴에서도 향상된 보안 모드를 켜 주세요. 두 PC 모두 켜야 연결돼요."
+                    "메인컴에서도 향상된 보안 모드를 켜 주세요. 두 PC 모두 켜야 연결돼요."
                 });
             }
             return;
@@ -310,10 +310,10 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
         Some(Err(AuthError::WrongPassword)) => {
             log::info(&format!("rejected {ip}: {}", AuthError::WrongPassword));
             if !enhanced {
-                (sh.notify)("다른 비밀번호로 연결하려는 시도가 있었어요. 게임컴 설정을 확인해 주세요.");
+                (sh.notify)("다른 비밀번호로 연결하려는 시도가 있었어요. 메인컴 설정을 확인해 주세요.");
             } else if sh.limiter.fail(ip) {
                 log::info(&format!("blocking {ip} for 3 minutes"));
-                (sh.notify)(&format!("{ip}에서 비밀번호가 5번 틀려서 3분 동안 연결을 막았어요. 3분 뒤에 다시 받아요. 게임컴이라면 비밀번호를 확인해 주세요."));
+                (sh.notify)(&format!("{ip}에서 비밀번호가 5번 틀려서 3분 동안 연결을 막았어요. 3분 뒤에 다시 받아요. 메인컴이라면 비밀번호를 확인해 주세요."));
             }
             return;
         }
@@ -372,7 +372,7 @@ fn serve(sh: &Arc<Shared>, tcp: TcpStream) {
 
 /// Answers "네트워크에서 찾기" on UDP. Blocks in `recv_from`; `stop` wakes it with a datagram.
 fn answer_finders(sh: Arc<Shared>, sock: UdpSocket) {
-    let reply = discovery::reply_bytes(&sh.pc_id, BUILD);
+    let reply = discovery::reply_bytes(&sh.pc_id, &sh.cfg.own_name(), BUILD);
     // Windows fails a datagram larger than the buffer (WSAEMSGSIZE) instead of cutting it: keep room.
     let mut buf = [0u8; 2048];
     loop {
@@ -420,6 +420,7 @@ impl ReceiverService {
     pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, sink: Box<dyn InputSink>, desktop: Arc<dyn ReceiverDesktop>, bind: IpAddr) -> ReceiverService {
         let hide = cfg.hide_receiver_cursor;
         let port = u16::try_from(cfg.port).unwrap_or(0); // an invalid port already fails `start`
+        let file_port = cfg.file_port_in_use();
         let sh = Shared {
             cfg,
             notify,
@@ -450,7 +451,7 @@ impl ReceiverService {
             hooks: Mutex::new(None),
             local: Mutex::new(None),
             accept: Mutex::new(None),
-            side_ports: Mutex::new((links::file_port(port), port)),
+            side_ports: Mutex::new((file_port, port)),
             files: Mutex::new(None),
             finder: Mutex::new(None),
         }
@@ -528,7 +529,12 @@ impl ReceiverService {
                 lock(&self.side_ports).0 = l.port();
                 *lock(&self.files) = Some(l);
             }
-            Err(e) => log::error(&format!("file port {file_port}: {e}")),
+            Err(e) => {
+                log::error(&format!("file port {file_port}: {e}"));
+                (self.sh.notify)(&format!(
+                    "파일 전송 포트 {file_port}번을 열지 못했어요. 다른 프로그램이 쓰고 있을 수 있어요. 설정의 '연결'에서 파일 전송 포트를 바꿔 주세요."
+                ));
+            }
         }
         let sock = UdpSocket::bind((self.sh.bind, find_port)).and_then(|s| Ok((s.local_addr()?, s)));
         match sock {
@@ -829,7 +835,7 @@ mod tests {
         assert_eq!(fx.desktop.lock().unwrap().last().map(String::as_str), Some("restore"));
     }
 
-    const BLOCKED: &str = "127.0.0.1에서 비밀번호가 5번 틀려서 3분 동안 연결을 막았어요. 3분 뒤에 다시 받아요. 게임컴이라면 비밀번호를 확인해 주세요.";
+    const BLOCKED: &str = "127.0.0.1에서 비밀번호가 5번 틀려서 3분 동안 연결을 막았어요. 3분 뒤에 다시 받아요. 메인컴이라면 비밀번호를 확인해 주세요.";
 
     #[test]
     fn blocked_ip_hangs_up() {
@@ -937,8 +943,8 @@ mod tests {
         assert!(!fx.key(0x70, true), "F1 is not a PC key yet");
         fx.key(0x70, false);
         let list = vec![
-            PcEntry { pc_id: "GAME".into(), name: "게임컴".into(), hotkey: "Ctrl+Alt+F1".into(), address: String::new() },
-            PcEntry { pc_id: "RX1".into(), name: "송출컴".into(), hotkey: String::new(), address: "10.0.0.7".into() },
+            PcEntry { pc_id: "GAME".into(), name: "메인컴".into(), hotkey: "Ctrl+Alt+F1".into(), address: String::new() },
+            PcEntry { pc_id: "RX1".into(), name: "서브컴퓨터".into(), hotkey: String::new(), address: "10.0.0.7".into() },
             PcEntry { pc_id: "RX2".into(), name: "편집".into(), hotkey: "F2".into(), address: "10.0.0.8".into() },
         ];
         conn.send(Message::PcList(list.clone())).unwrap();
@@ -1040,6 +1046,9 @@ mod tests {
         cfg.port = 30000;
         let rx = ReceiverService::with(Arc::new(cfg), Box::new(|_| {}), Box::new(FakeSink(Calls::default())), Arc::new(FakeDesktop(Calls::default(), KeyHook::default())), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(rx.side_ports(), (30001, 30000), "file link port + 1, discovery on the same number (UDP)");
-        assert_eq!(crate::links::file_port(24850), 24851);
+        let mut cfg = AppConfig::default();
+        cfg.file_port = 40000;
+        let rx = ReceiverService::with(Arc::new(cfg), Box::new(|_| {}), Box::new(FakeSink(Calls::default())), Arc::new(FakeDesktop(Calls::default(), KeyHook::default())), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(rx.side_ports().0, 40000, "a file port set by hand");
     }
 }

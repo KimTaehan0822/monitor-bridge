@@ -82,13 +82,13 @@ mod tests {
 
     #[test]
     fn bridge_state_json_keeps_old_keys() {
-        let pcs = vec![("GAME".to_string(), "게임컴".to_string()), ("RX1".to_string(), "송출 \"1\"".to_string()), ("RX2".to_string(), "편집".to_string())];
+        let pcs = vec![("GAME".to_string(), "메인컴".to_string()), ("RX1".to_string(), "송출 \"1\"".to_string()), ("RX2".to_string(), "편집".to_string())];
         // Cursor on another receiver: this PC's PeerState says not here, but it is not on the game PC either.
         let s = BridgeState { connected: true, locked: true, remote: false, pcs: pcs.clone(), active_pc_id: "RX2".into() };
         let line = s.to_json_line();
         assert!(line.starts_with("{\"connected\":true,\"locked\":true,\"active\":\"stream\","), "{line}");
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["pcs"], serde_json::json!([{"id":"GAME","name":"게임컴"},{"id":"RX1","name":"송출 \"1\""},{"id":"RX2","name":"편집"}]));
+        assert_eq!(v["pcs"], serde_json::json!([{"id":"GAME","name":"메인컴"},{"id":"RX1","name":"송출 \"1\""},{"id":"RX2","name":"편집"}]));
         assert_eq!(v["activeId"], "RX2");
         assert_eq!(v["activeName"], "편집");
         assert!(line.ends_with("}\n") && line.matches('\n').count() == 1, "{line}");

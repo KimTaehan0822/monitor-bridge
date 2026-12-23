@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FILE_LIMIT_MB: i32 = 100_000;
 pub const MAX_SPEED_MBPS: i32 = 1_000;
-const FULL: &str = "게임컴 말고 3대까지 연결할 수 있어요.";
+const FULL: &str = "메인컴 말고 3대까지 연결할 수 있어요.";
 const NOT_FOUND: &str = "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.";
 const FIND_WAIT: Duration = Duration::from_millis(1500);
 
@@ -82,6 +82,8 @@ pub struct SettingsLive {
     /// Stream PC: "이 PC의 IP: …" so the user can type it on the game PC. Empty hides it.
     pub local_addresses: String,
     pub version: String,
+    /// A receiver: the main PC's name from its PC list ("메인컴" until it has one).
+    pub main_name: String,
 }
 
 impl Default for SettingsLive {
@@ -103,6 +105,7 @@ impl Default for SettingsLive {
             theme: ThemeChoice::Dark,
             local_addresses: String::new(),
             version: String::new(),
+            main_name: "메인컴".into(),
         }
     }
 }
@@ -133,6 +136,8 @@ struct Form {
     /// The PC table (game PC), as typed.
     pcs: Vec<PcConfig>,
     port: String,
+    /// Empty = automatic (the port + 1).
+    file_port: String,
     password: String,
     enhanced: bool,
     hide_cursor: bool,
@@ -145,6 +150,7 @@ struct Form {
     stream_deck: bool,
     uac_helper: bool,
     theme: ThemeChoice,
+    pc_name: String,
 }
 
 /// Which role-dependent items show (C# `ApplyRole`).
@@ -299,7 +305,7 @@ impl Canvas {
         let mut items = Vec::new();
         for (id, offline, mut g) in groups {
             g.sort_by_key(|m| (m.info.os_x, m.info.os_y));
-            let (name, pc) = if id == host_pc_id { ("게임컴".to_string(), 0) } else { who(&id) };
+            let (name, pc) = if id == host_pc_id { ("메인컴".to_string(), 0) } else { who(&id) };
             for (n, m) in g.into_iter().enumerate() {
                 items.push(Item { info: m.info.clone(), label: format!("{name} {}", n + 1), x: m.x, y: m.y, pc, offline });
             }
@@ -417,6 +423,7 @@ impl Settings {
             host: cfg.role == Role::Host,
             pcs: cfg.pcs.clone(),
             port: cfg.port.clamp(1, 65535).to_string(),
+            file_port: if (1..=65535).contains(&cfg.file_port) { cfg.file_port.to_string() } else { String::new() },
             password: cfg.password.clone(),
             enhanced: cfg.enhanced_security,
             hide_cursor: cfg.hide_receiver_cursor,
@@ -429,6 +436,7 @@ impl Settings {
             stream_deck: cfg.stream_deck_plugin,
             uac_helper: live.uac_helper,
             theme: live.theme,
+            pc_name: cfg.pc_name.clone(),
         };
         // Monitors are named and coloured after the table row of their PC (its pc_id as the game PC saw it).
         let port = cfg.port.clamp(1, 65535) as u16;
@@ -436,7 +444,7 @@ impl Settings {
             (live.pc_statuses)().into_iter().filter_map(|(a, _, id)| Some((id?, row_of(&cfg.pcs, &a, port)?))).collect();
         let who = |id: &str| match known.iter().find(|k| k.0 == id) {
             Some((_, i)) => (cfg.pcs[*i].name.clone(), *i as i32 + 1),
-            None => ("송출컴".to_string(), 1),
+            None => ("서브컴퓨터".to_string(), 1),
         };
         let canvas = live.layout.as_ref().map(|l| Canvas::new(l, &live.host_pc_id, &who, &live.away));
         let original_placements = canvas.as_ref().map(|c| c.placements()).unwrap_or_default();
@@ -542,7 +550,7 @@ impl Settings {
     /// The connection map's receiving PCs (game PC): the table's rows.
     fn map_pcs(&self, statuses: &PcStatuses) -> Vec<MapPc> {
         if self.form.pcs.is_empty() {
-            return vec![MapPc { name: "송출컴".into(), pc: 1, connected: false }];
+            return vec![MapPc { name: "서브컴퓨터".into(), pc: 1, connected: false }];
         }
         let rows = self.form.pcs.iter().enumerate();
         rows.map(|(i, p)| MapPc {
@@ -555,6 +563,12 @@ impl Settings {
 
     fn port(&self) -> i32 {
         num(&self.form.port, 1, 65535, &self.original.port)
+    }
+
+    /// The file port typed: `None` when empty (automatic), `Some(0)` when it is not a port.
+    fn file_port(&self) -> Option<i32> {
+        let t = self.form.file_port.trim();
+        (!t.is_empty()).then(|| t.parse::<u16>().ok().filter(|&p| p > 0).map_or(0, i32::from))
     }
 
     fn limit(&self) -> i32 {
@@ -590,8 +604,11 @@ impl Settings {
                 AppConfig::ENHANCED_MIN_PASSWORD
             ));
         }
-        if self.port() > AppConfig::MAX_PORT as i32 {
-            return Some(PORT_TOO_HIGH.into());
+        match self.file_port() {
+            None if self.port() > AppConfig::MAX_PORT as i32 => return Some(PORT_TOO_HIGH.into()),
+            Some(0) => return Some("파일 전송 포트는 1부터 65535 사이의 숫자로 넣어 주세요.".into()),
+            Some(p) if p == self.port() => return Some("파일 전송 포트는 연결 포트와 다른 번호로 넣어 주세요.".into()),
+            _ => {}
         }
         if f.host && f.pcs.is_empty() {
             return Some("연결할 PC를 추가해 주세요. 수신 PC 설정 창의 '연결'에 IP가 나와 있어요.".into());
@@ -647,6 +664,7 @@ impl Settings {
         c.pcs = f.pcs.iter().map(trim).collect();
         c.receiver_address = c.pcs.first().map(|p| p.address.clone()).unwrap_or_default();
         c.port = self.port();
+        c.file_port = self.file_port().unwrap_or(0);
         c.password = f.password.clone();
         c.enhanced_security = f.enhanced;
         c.hide_receiver_cursor = f.hide_cursor;
@@ -657,6 +675,7 @@ impl Settings {
         c.auto_start = f.auto_start;
         c.stream_deck_plugin = f.stream_deck;
         c.start_locked = f.start_locked;
+        c.pc_name = f.pc_name.trim().into();
         if let Some(canvas) = &self.canvas {
             // Spots of monitors not on the canvas (a PC away since before this run) stay for when they come back.
             let mut p = canvas.placements();
@@ -713,6 +732,7 @@ fn finish(ui: &SettingsWindow, o: &Rc<RefCell<Option<Outcome>>>, done: &Done) {
 fn read_form(ui: &SettingsWindow, f: &mut Form) {
     f.host = ui.get_role() == 0;
     f.port = ui.get_port().into();
+    f.file_port = ui.get_file_port().into();
     f.password = ui.get_password().into();
     f.enhanced = ui.get_enhanced();
     f.start_locked = ui.get_start_locked();
@@ -723,11 +743,13 @@ fn read_form(ui: &SettingsWindow, f: &mut Form) {
     f.stream_deck = ui.get_stream_deck();
     f.auto_start = ui.get_auto_start();
     f.uac_helper = ui.get_uac_helper();
+    f.pc_name = ui.get_pc_name().into();
 }
 
 fn write_form(ui: &SettingsWindow, f: &Form) {
     ui.set_role(if f.host { 0 } else { 1 });
     ui.set_port(f.port.as_str().into());
+    ui.set_file_port(f.file_port.as_str().into());
     ui.set_password(f.password.as_str().into());
     ui.set_enhanced(f.enhanced);
     ui.set_start_locked(f.start_locked);
@@ -738,6 +760,7 @@ fn write_form(ui: &SettingsWindow, f: &Form) {
     ui.set_stream_deck(f.stream_deck);
     ui.set_auto_start(f.auto_start);
     ui.set_uac_helper(f.uac_helper);
+    ui.set_pc_name(f.pc_name.as_str().into());
 }
 
 /// The window's raw handle once Windows has created it.
@@ -820,6 +843,7 @@ impl View {
             ui.set_stream_deck_enabled(live.stream_deck_present || cfg.stream_deck_plugin); // still allows turning it off
             ui.set_stream_deck_hint(stream_deck_hint(live.stream_deck_present).into());
             ui.set_local_addresses(live.local_addresses.as_str().into());
+            ui.set_main_name(live.main_name.as_str().into());
             ui.set_import_hint(import_hint().into());
             ui.set_version_text(format!("버전 {}", live.version).into());
             if let Some(c) = &st.canvas {
@@ -832,7 +856,7 @@ impl View {
             ui.set_empty_hint(match () {
                 _ if (live.connected)() => "",
                 _ if cfg.pcs.len() >= 2 => "PC와 연결되면 그 PC의 모니터도 여기에 나타나요.",
-                _ => "송출컴과 연결되면 송출컴 모니터도 여기에 나타나요.",
+                _ => "서브컴퓨터와 연결되면 서브컴퓨터 모니터도 여기에 나타나요.",
             }.into());
             refresh(&ui, &st, &live);
         }
@@ -1249,7 +1273,7 @@ mod tests {
         let mut s = Settings::new(&with(|c| c.pcs = vec![pc("a", "1.1.1.1"), pc("b", "1.1.1.2")]), &host_live());
         assert_eq!(s.add_note(), "");
         assert!(s.add_row());
-        assert_eq!(s.add_note(), "게임컴 말고 3대까지 연결할 수 있어요.");
+        assert_eq!(s.add_note(), "메인컴 말고 3대까지 연결할 수 있어요.");
         assert!(!s.add_row());
         s.found = Some(vec![("D".into(), "1.1.1.9".into())]);
         assert!(!s.add_found(0));
@@ -1258,7 +1282,7 @@ mod tests {
 
     #[test]
     fn found_pc_is_added_once() {
-        let mut s = Settings::new(&cfg(), &host_live()); // 송출컴 192.168.0.10
+        let mut s = Settings::new(&cfg(), &host_live()); // 서브컴퓨터 192.168.0.10
         assert_eq!(s.find_message(), "");
         s.found = Some(vec![]);
         assert_eq!(s.find_message(), "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.");
@@ -1268,7 +1292,7 @@ mod tests {
         assert!(!s.add_found(0)); // already in the table
         assert!(s.add_found(1));
         assert!(!s.add_found(1));
-        assert_eq!(s.form.pcs, [pc("송출컴", "192.168.0.10"), pc("EDIT-PC", "10.0.0.21")]);
+        assert_eq!(s.form.pcs, [pc("서브컴퓨터", "192.168.0.10"), pc("EDIT-PC", "10.0.0.21")]);
         assert!(s.found_rows()[1].2);
         // "pc:24850" is the same PC as "pc" on the default port.
         s.set_row(1, "EDIT-PC".into(), "10.0.0.21:24850".into());
@@ -1295,8 +1319,8 @@ mod tests {
             while let Ok((n, from)) = rx.recv_from(&mut b) {
                 if mb_core::discovery::is_request(&b[..n]) {
                     let _ = rx.send_to(b"garbage", from);
-                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "1.0.0"), from);
-                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "1.0.0"), from); // two NICs: once
+                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "RX-PC", "1.0.0"), from);
+                    let _ = rx.send_to(&mb_core::discovery::reply_bytes("RX-PC", "RX-PC", "1.0.0"), from); // two NICs: once
                 }
             }
         });
@@ -1327,13 +1351,29 @@ mod tests {
     fn with(f: impl FnOnce(&mut AppConfig)) -> AppConfig {
         let mut c = AppConfig::default();
         c.password = "pw".into();
-        c.pcs = vec![pc("송출컴", "192.168.0.10")];
+        c.pcs = vec![pc("서브컴퓨터", "192.168.0.10")];
         f(&mut c);
         c
     }
 
     fn host_live() -> SettingsLive {
         SettingsLive { layout: Some(layout()), host_pc_id: "game".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn file_port_and_own_name_are_checked_and_saved() {
+        let mut s = Settings::new(&with(|c| c.role = Role::Receiver), &SettingsLive::default());
+        assert_eq!(s.form.file_port, "", "automatic shows empty");
+        for bad in ["0", "70000", "abc", "24850"] {
+            s.form.file_port = bad.into();
+            assert!(s.problem().is_some_and(|p| p.contains("파일 전송 포트")), "{bad}");
+        }
+        s.form.file_port = " 40000 ".into();
+        s.form.pc_name = " 편집컴 ".into();
+        let n = s.save().expect("valid").config;
+        assert_eq!((n.file_port, n.file_port_in_use(), n.pc_name.as_str()), (40000, 40000, "편집컴"));
+        s.form.file_port = String::new();
+        assert_eq!(s.save().expect("valid").config.file_port, 0);
     }
 
     #[test]
@@ -1356,7 +1396,7 @@ mod tests {
         f.uac_helper = true;
         f.theme = ThemeChoice::Light;
         let c = s.canvas.as_mut().unwrap();
-        c.press(10.0, 100.0, 1.0, 0.0, 0.0); // above 송출컴 1 (it starts at y 180): nothing to drag
+        c.press(10.0, 100.0, 1.0, 0.0, 0.0); // above 서브컴퓨터 1 (it starts at y 180): nothing to drag
         assert!(c.drag.is_none());
         c.press(10.0, 200.0, 1.0, 0.0, 0.0);
         c.drag_to(10.0, 100.0);
@@ -1365,7 +1405,7 @@ mod tests {
         let saved = s.save().expect("valid");
         let n = &saved.config;
         assert_eq!(n.role, Role::Host);
-        assert_eq!(n.pcs, [pc("송출컴", "10.0.0.2")]);
+        assert_eq!(n.pcs, [pc("서브컴퓨터", "10.0.0.2")]);
         assert_eq!(n.port, 5000);
         assert_eq!(n.password, "longpassword");
         assert!(n.enhanced_security && !n.hide_receiver_cursor && n.start_locked && n.auto_start && n.stream_deck_plugin);
@@ -1544,11 +1584,11 @@ mod tests {
 
     #[test]
     fn canvas_labels_snap_and_overlap_like_csharp() {
-        let mut c = Canvas::new(&layout(), "game", &|_| ("송출컴".into(), 1), &[]);
+        let mut c = Canvas::new(&layout(), "game", &|_| ("서브컴퓨터".into(), 1), &[]);
         let labels: Vec<_> = c.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["송출컴 1", "송출컴 2", "게임컴 1"]); // grouped per PC in first-seen order, like C# GroupBy
+        assert_eq!(labels, ["서브컴퓨터 1", "서브컴퓨터 2", "메인컴 1"]); // grouped per PC in first-seen order, like C# GroupBy
         assert!(!c.has_overlap());
-        // Drag 송출컴 2 5 px into the game monitor: snaps back flush (threshold 8 at scale 1).
+        // Drag 서브컴퓨터 2 5 px into the game monitor: snaps back flush (threshold 8 at scale 1).
         c.press(4500.0, 200.0, 1.0, 0.0, 0.0);
         c.drag_to(4500.0 - 5.0, 200.0);
         assert_eq!(c.items[1].x, 4480);
@@ -1572,7 +1612,7 @@ mod tests {
         let c = s.canvas.as_ref().unwrap();
         let t: Vec<_> = c.tiles().into_iter().map(|t| (t.label.to_string(), t.pc, t.offline, t.size.to_string())).collect();
         assert_eq!(t[0], ("거실 1".into(), 1, false, "1920×1080".into()));
-        assert_eq!(t[2], ("게임컴 1".into(), 0, false, "2560×1440".into()));
+        assert_eq!(t[2], ("메인컴 1".into(), 0, false, "2560×1440".into()));
         assert_eq!(t[3], ("채팅컴 1".into(), 3, true, "연결 안 됨".into())); // dashed at its last spot
         assert!(!c.has_overlap());
         // Saving keeps the away monitor's spot and any spot not on the canvas.

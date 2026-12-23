@@ -78,12 +78,12 @@ pub(crate) fn after_shown<C: ComponentHandle + 'static>(ui: &C, f: impl Fn(&C, i
     tick(ui.as_weak(), std::rc::Rc::new(f), 0, 0);
 }
 
-/// "게임컴" ↔ "송출컴": the PC that is not `peer`.
+/// "메인컴" ↔ "서브컴퓨터": the PC that is not `peer`.
 fn other(peer: &str) -> &'static str {
-    if peer == "송출컴" {
-        "게임컴"
+    if peer == "서브컴퓨터" {
+        "메인컴"
     } else {
-        "송출컴"
+        "서브컴퓨터"
     }
 }
 
@@ -104,9 +104,9 @@ pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, m
     let (from, to) = if p.sending { (here, p.peer_name.as_str()) } else { (p.peer_name.as_str(), here) };
     ui.set_has_route(true);
     ui.set_from_name(from.into());
-    ui.set_from_host(from == "게임컴");
+    ui.set_from_host(from == "메인컴");
     ui.set_to_name(to.into());
-    ui.set_to_host(to == "게임컴");
+    ui.set_to_host(to == "메인컴");
     ui.set_name(p.name.as_str().into());
     ui.set_show_bar(true);
     ui.set_done(match p.state {
@@ -249,7 +249,7 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
 pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
     show_transfer(|| None, || false, None);
     let (tx, _rx) = mpsc::channel();
-    open_paste("송출컴", offer, folder, tx);
+    open_paste("서브컴퓨터", offer, folder, tx);
 }
 
 /// The expanding ring at this screen point (C# `RippleWindow.Play`). UI thread.
@@ -273,10 +273,10 @@ mod tests {
     fn transfer_route_names_this_pc_with_three_or_more() {
         let p = |sending, peer: &str| TransferProgress { sending, peer_name: peer.into(), name: "a".into(), total: 1, done: 0, elapsed_ms: 0, state: TransferState::Running };
         // Two PCs: as before.
-        assert_eq!(route(&p(true, "송출컴"), None), ("게임컴".into(), "송출컴".into(), true));
-        assert_eq!(route(&p(false, "게임컴"), None), ("게임컴".into(), "송출컴".into(), true));
+        assert_eq!(route(&p(true, "서브컴퓨터"), None), ("메인컴".into(), "서브컴퓨터".into(), true));
+        assert_eq!(route(&p(false, "메인컴"), None), ("메인컴".into(), "서브컴퓨터".into(), true));
         // Three: the other PC's name and this PC's.
         assert_eq!(route(&p(false, "편집 PC"), Some("채팅 PC")), ("편집 PC".into(), "채팅 PC".into(), false));
-        assert_eq!(route(&p(true, "편집 PC"), Some("게임컴")), ("게임컴".into(), "편집 PC".into(), true));
+        assert_eq!(route(&p(true, "편집 PC"), Some("메인컴")), ("메인컴".into(), "편집 PC".into(), true));
     }
 }

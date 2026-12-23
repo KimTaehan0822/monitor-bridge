@@ -142,7 +142,7 @@ mod tests {
     fn new() -> (TransferTracker, Arc<AtomicI64>) {
         let now = Arc::new(AtomicI64::new(1000));
         let n = now.clone();
-        (TransferTracker::new("송출컴", Some(Box::new(move || n.load(Ordering::SeqCst)))), now)
+        (TransferTracker::new("서브컴퓨터", Some(Box::new(move || n.load(Ordering::SeqCst)))), now)
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
         t.finish(false, A, TransferState::Done);
         now.fetch_add(60_000, Ordering::SeqCst);
         let c = t.current().unwrap();
-        assert_eq!((c.elapsed_ms, c.peer_name.as_str()), (5000, "송출컴"));
+        assert_eq!((c.elapsed_ms, c.peer_name.as_str()), (5000, "서브컴퓨터"));
     }
 
     #[test]

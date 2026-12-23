@@ -51,7 +51,7 @@ pub fn validate_pcs(pcs: &[PcConfig], port: u16) -> Result<(), String> {
         seen.push(endpoint);
     }
     if pcs.len() > AppConfig::MAX_PCS {
-        return Err("PC는 게임컴 말고 3대까지 연결할 수 있어요.".into());
+        return Err("PC는 메인컴 말고 3대까지 연결할 수 있어요.".into());
     }
     Ok(())
 }
@@ -68,6 +68,8 @@ pub struct AppConfig {
     /// Receiving PCs, in order.
     pub pcs: Vec<PcConfig>,
     pub port: i32,
+    /// Port of the file links between PCs; 0 = the port + 1. Every PC uses the same number.
+    pub file_port: i32,
     pub lock_hotkey: String,
     pub quick_switch_hotkey: String,
     #[serde(rename = "FileSizeLimitMB")]
@@ -86,6 +88,8 @@ pub struct AppConfig {
     pub enhanced_security: bool,
     /// Window theme: "Dark", "Light" or "System" (ruling R13; C# builds ignore the key).
     pub theme: String,
+    /// This PC's own name; empty shows the role's word ("메인컴" / "서브컴퓨터").
+    pub pc_name: String,
     #[serde(skip)]
     password_unreadable: bool,
     /// The file as read, so keys this build does not know survive a save (a C# build can still read them).
@@ -101,6 +105,7 @@ impl Default for AppConfig {
             receiver_address: String::new(),
             pcs: Vec::new(),
             port: 24850,
+            file_port: 0,
             lock_hotkey: "Scroll".into(),
             quick_switch_hotkey: "Ctrl+Alt+Oem3".into(),
             file_size_limit_mb: 500,
@@ -112,6 +117,7 @@ impl Default for AppConfig {
             start_locked: false,
             enhanced_security: false,
             theme: "Dark".into(),
+            pc_name: String::new(),
             password_unreadable: false,
             raw: Map::new(),
         }
@@ -122,8 +128,27 @@ impl AppConfig {
     pub const ENHANCED_MIN_PASSWORD: usize = 8;
     /// Receiving PCs, the game PC not counted.
     pub const MAX_PCS: usize = 3;
+    /// A name this long still fits a discovery reply inside the 256-byte request.
+    pub const MAX_NAME_CHARS: usize = 32;
     /// The file port is the configured port + 1.
     pub const MAX_PORT: u16 = 65534;
+
+    /// The file link port in use: the one set, or the port + 1.
+    pub fn file_port_in_use(&self) -> u16 {
+        match u16::try_from(self.file_port) {
+            Ok(p) if p > 0 => p,
+            _ => u16::try_from(self.port).unwrap_or(24850).saturating_add(1),
+        }
+    }
+
+    /// The name this PC shows for itself.
+    pub fn own_name(&self) -> String {
+        match self.pc_name.trim() {
+            "" if self.role == Role::Host => "메인컴".into(),
+            "" => "서브컴퓨터".into(),
+            n => n.chars().filter(|c| !c.is_control()).take(Self::MAX_NAME_CHARS).collect(),
+        }
+    }
 
     /// The sealed password could not be opened here (config copied from another PC or account).
     pub fn password_unreadable(&self) -> bool {
@@ -163,7 +188,7 @@ impl AppConfig {
                 cfg.password = plain.unwrap_or_default();
             }
             if !map.contains_key("Pcs") && !cfg.receiver_address.is_empty() {
-                cfg.pcs = vec![PcConfig { name: "송출컴".into(), address: cfg.receiver_address.clone(), hotkey: String::new() }];
+                cfg.pcs = vec![PcConfig { name: "서브컴퓨터".into(), address: cfg.receiver_address.clone(), hotkey: String::new() }];
             }
             // Saving mirrors the first PC into ReceiverAddress, so a mismatch means an older build changed it.
             if let Some(first) = cfg.pcs.first_mut().filter(|_| !cfg.receiver_address.is_empty()) {
@@ -240,7 +265,7 @@ mod tests {
     fn migrates_receiver_address_to_pcs() {
         let p = dir("mig").join("config.json");
         std::fs::write(&p, r#"{"ReceiverAddress":"192.168.0.5"}"#).unwrap();
-        assert_eq!(AppConfig::load(&p, &Fake).pcs, vec![pc("송출컴", "192.168.0.5")]);
+        assert_eq!(AppConfig::load(&p, &Fake).pcs, vec![pc("서브컴퓨터", "192.168.0.5")]);
         std::fs::write(&p, r#"{"ReceiverAddress":"192.168.0.5","Pcs":[]}"#).unwrap();
         assert!(AppConfig::load(&p, &Fake).pcs.is_empty()); // a saved empty list stays empty
     }
@@ -261,7 +286,7 @@ mod tests {
     #[test]
     fn saves_first_pc_as_receiver_address() {
         let p = dir("first").join("config.json");
-        let pcs = vec![pc("송출컴", "10.0.0.1"), PcConfig { hotkey: "F9".into(), ..pc("노트북", "pc3") }];
+        let pcs = vec![pc("서브컴퓨터", "10.0.0.1"), PcConfig { hotkey: "F9".into(), ..pc("노트북", "pc3") }];
         AppConfig { pcs: pcs.clone(), receiver_address: "old".into(), ..Default::default() }.save(&p, &Fake).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["ReceiverAddress"], "10.0.0.1");
@@ -284,7 +309,7 @@ mod tests {
         assert_eq!(err(&["pc3:65534"]), None);
         assert_eq!(validate_pcs(&[pc("x", "pc3")], 65535).err().as_deref(), Some(PORT_TOO_HIGH));
         assert_eq!(validate_pcs(&[pc(" ", "pc3")], 24850).err().as_deref(), Some("PC 이름을 넣어 주세요."));
-        assert_eq!(err(&["a", "b", "c", "d"]).as_deref(), Some("PC는 게임컴 말고 3대까지 연결할 수 있어요."));
+        assert_eq!(err(&["a", "b", "c", "d"]).as_deref(), Some("PC는 메인컴 말고 3대까지 연결할 수 있어요."));
     }
 
     #[test]
@@ -314,7 +339,7 @@ mod tests {
     fn save_load_round_trip() {
         let p = dir("rt").join("sub/config.json");
         let mut c = AppConfig {
-            role: Role::Receiver, password: "pw".into(), pcs: vec![pc("송출컴", "192.168.0.5")],
+            role: Role::Receiver, password: "pw".into(), pcs: vec![pc("서브컴퓨터", "192.168.0.5")],
             auto_start: true, file_speed_limit_mbps: 0, stream_deck_plugin: true, start_locked: true,
             ..Default::default()
         };
@@ -388,8 +413,8 @@ mod tests {
     #[test]
     fn korean_path_roundtrip() {
         let p = dir("kr").join("김태한").join("MonitorBridge").join("config.json");
-        AppConfig { pcs: vec![pc("송출컴", "송출컴")], ..Default::default() }.save(&p, &Fake).unwrap();
-        assert_eq!(AppConfig::load(&p, &Fake).receiver_address, "송출컴");
+        AppConfig { pcs: vec![pc("서브컴퓨터", "서브컴퓨터")], ..Default::default() }.save(&p, &Fake).unwrap();
+        assert_eq!(AppConfig::load(&p, &Fake).receiver_address, "서브컴퓨터");
     }
 
     #[test]
@@ -411,6 +436,28 @@ mod tests {
         let back = AppConfig::load(&p, &Fake);
         assert_eq!(back.password, "");
         assert!(back.password_unreadable());
+    }
+
+    #[test]
+    fn file_port_is_the_one_set_or_the_port_plus_one() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.file_port_in_use(), 24851);
+        c.port = 30000;
+        assert_eq!(c.file_port_in_use(), 30001);
+        c.file_port = 40000;
+        assert_eq!(c.file_port_in_use(), 40000);
+        c.file_port = 70000; // not a port: automatic
+        assert_eq!(c.file_port_in_use(), 30001);
+    }
+
+    #[test]
+    fn own_name_falls_back_to_the_role_word() {
+        let mut c = AppConfig::default();
+        assert_eq!(c.own_name(), "메인컴");
+        c.role = Role::Receiver;
+        assert_eq!(c.own_name(), "서브컴퓨터");
+        c.pc_name = "  편집컴\n ".into();
+        assert_eq!(c.own_name(), "편집컴");
     }
 
     #[test]

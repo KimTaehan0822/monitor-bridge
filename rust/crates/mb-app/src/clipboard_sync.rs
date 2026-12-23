@@ -331,7 +331,7 @@ pub struct ClipboardSync {
 }
 
 impl ClipboardSync {
-    /// `peer_name`: "게임컴" or "송출컴", the other PC as people call it in notices (with two PCs).
+    /// `peer_name`: "메인컴" or "서브컴퓨터", the other PC as people call it in notices (with two PCs).
     /// `limit_bytes` and `speed_mbps` are read when used, so a saved setting applies at once.
     /// `opener`: on a receiver, opens file links to other receivers; None on the game PC.
     pub fn new(
@@ -473,6 +473,11 @@ impl ClipboardSync {
         }
     }
 
+    /// The main PC's name: the PC list's first entry (a receiver hears it in `PcList`).
+    pub fn main_name(&self) -> Option<String> {
+        lock(&self.inner.routes.pcs).first().map(|p| p.name.clone()).filter(|n| !n.is_empty())
+    }
+
     /// The game PC's PC list (from `PcList` on a receiver; what it sends, on the game PC).
     pub fn set_pcs(&self, pcs: Vec<PcEntry>) {
         *lock(&self.inner.routes.pcs) = pcs;
@@ -563,7 +568,7 @@ impl ClipboardSync {
             RequestResult::Changed => format!("그 사이에 {}에서 다른 파일을 복사했어요. 다시 우클릭해서 가져와 주세요.", name.as_deref().unwrap_or("상대 PC")),
             RequestResult::NotConnected => match &name {
                 Some(n) => format!("{n}: 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
-                None => format!("{peer}과 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
+                None => format!("{peer}: 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."),
             },
             RequestResult::Busy => match &name {
                 Some(n) => format!("{n}의 파일은 이미 주고받는 중이거나 기다리고 있어요. 끝나거나 취소한 뒤에 다시 가져와 주세요."),
@@ -575,7 +580,7 @@ impl ClipboardSync {
         (self.notify)(&notice);
     }
 
-    /// Three PCs or more in the game PC's list: notices name the PC instead of "상대 PC"/"송출컴".
+    /// Three PCs or more in the game PC's list: notices name the PC instead of "상대 PC"/"서브컴퓨터".
     fn many(&self) -> bool {
         lock(&self.inner.routes.pcs).len() >= 3
     }
@@ -779,7 +784,7 @@ mod tests {
 
     /// The game PC `a` and one receiving PC `b`, as with two PCs today.
     fn pair() -> (Side, Side) {
-        let (a, b) = (side("송출컴"), side("게임컴"));
+        let (a, b) = (side("서브컴퓨터"), side("메인컴"));
         link(&a, &b);
         (a, b)
     }
@@ -842,7 +847,7 @@ mod tests {
             asked = Some((peer.to_string(), o.first_name.clone()));
             true
         });
-        assert_eq!(asked, Some(("게임컴".to_string(), "편집용 영상.mp4".to_string())));
+        assert_eq!(asked, Some(("메인컴".to_string(), "편집용 영상.mp4".to_string())));
         let (paths, folder) = b.saved.recv_timeout(Duration::from_secs(10)).expect("saved");
         assert_eq!((paths, folder), (vec![dest.join("편집용 영상.mp4")], dest.clone()));
         assert_eq!(std::fs::read(dest.join("편집용 영상.mp4")).unwrap(), b"video bytes");
@@ -893,7 +898,7 @@ mod tests {
         }).collect());
         rx2.sync.paste_into(&dest, |_, _| true);
         assert_eq!(rx2.notices.lock().unwrap().last().map(String::as_str), Some("편집 PC: 연결되어 있지 않아서 가져올 수 없어요. 연결된 뒤에 다시 가져와 주세요."));
-        let lone = side("게임컴");
+        let lone = side("메인컴");
         lone.sync.set_pcs(pcs());
         lone.sync.paste_into(&lone.dir, |_, _| panic!("not asked"));
         assert_eq!(lone.notices.lock().unwrap().last().map(String::as_str), Some(NOTHING_OFFERED_MANY));
@@ -954,7 +959,7 @@ mod tests {
             asked = Some(peer.to_string());
             true
         });
-        assert_eq!(asked.as_deref(), Some("송출컴"));
+        assert_eq!(asked.as_deref(), Some("서브컴퓨터"));
         a.saved.recv_timeout(Duration::from_secs(10)).expect("saved on the game PC");
         assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"from the stream PC");
         // Only messages older builds know went over (types below 26).
@@ -967,7 +972,7 @@ mod tests {
 
     #[test]
     fn text_from_receiver_reaches_other_receivers_not_back() {
-        let (game, rx1, rx2) = (side("송출컴"), side("게임컴"), side("게임컴"));
+        let (game, rx1, rx2) = (side("서브컴퓨터"), side("메인컴"), side("메인컴"));
         connect(&game, "RX1", &rx1, true);
         connect(&game, "RX2", &rx2, true);
         let text = ClipContent::Text("편집 PC에서 복사".into());
@@ -985,7 +990,7 @@ mod tests {
 
     fn pcs_with(rx1_id: &str) -> Vec<PcEntry> {
         let e = |id: &str, name: &str, address: &str| PcEntry { pc_id: id.into(), name: name.into(), hotkey: String::new(), address: address.into() };
-        vec![e("GAME", "게임컴", ""), e(rx1_id, "편집 PC", "10.0.0.7"), e("RX2", "채팅 PC", "10.0.0.8")]
+        vec![e("GAME", "메인컴", ""), e(rx1_id, "편집 PC", "10.0.0.7"), e("RX2", "채팅 PC", "10.0.0.8")]
     }
 
     /// Game PC with two receivers; RX1 copies a file and RX2 has its relayed offer.
@@ -995,7 +1000,7 @@ mod tests {
 
     /// `three` with RX1 named `rx1_id` (this computer's name, for a real file link: LinkHello must match).
     fn three_with(rx1_id: &str, rx2_opener: Box<Opener>) -> (Side, Side, Side, FileListOffer) {
-        let (game, rx1, rx2) = (side("송출컴"), side("게임컴"), side_with("게임컴", Some(rx2_opener)));
+        let (game, rx1, rx2) = (side("서브컴퓨터"), side("메인컴"), side_with("메인컴", Some(rx2_opener)));
         connect(&game, rx1_id, &rx1, true);
         connect(&game, "RX2", &rx2, true);
         rx2.sync.set_pcs(pcs_with(rx1_id)); // the game PC's PcList
@@ -1112,7 +1117,7 @@ mod tests {
 
     #[test]
     fn old_build_offer_is_not_relayed() {
-        let (game, old, new1, new2) = (side("송출컴"), side("게임컴"), side("게임컴"), side("게임컴"));
+        let (game, old, new1, new2) = (side("서브컴퓨터"), side("메인컴"), side("메인컴"), side("메인컴"));
         connect(&game, "OLD", &old, false);
         connect(&game, "NEW1", &new1, true);
         connect(&game, "NEW2", &new2, true);
@@ -1135,7 +1140,7 @@ mod tests {
     #[test]
     fn file_link_from_unknown_pc_is_closed() {
         quiet_log();
-        let rx = side("게임컴");
+        let rx = side("메인컴");
         rx.sync.set_pcs(pcs()); // this computer's name is not in it
         let s = rx.sync.clone();
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1165,7 +1170,7 @@ mod tests {
         let mut line = String::new();
         out.read_line(&mut line).unwrap();
         let port: u16 = line.trim().strip_prefix("READY ").expect("READY line").parse().unwrap();
-        let a = side("게임컴");
+        let a = side("메인컴");
         let ch = SecureChannel::connect(TcpStream::connect(("127.0.0.1", port)).unwrap(), "pw", false).unwrap();
         attach(&a, "", PeerConnection::new(ch, PING, TIMEOUT), false);
         let text = "방송 제목 🎮 C# 확인";

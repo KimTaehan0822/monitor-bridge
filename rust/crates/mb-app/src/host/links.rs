@@ -74,12 +74,12 @@ impl Shared {
         }
     }
 
-    /// "송출컴" in notices: unchanged with one receiving PC, that PC's name with more.
+    /// "서브컴퓨터" in notices: unchanged with one receiving PC, that PC's name with more.
     pub(super) fn pc_word(&self, idx: usize) -> String {
-        self.pc_name(idx).unwrap_or_else(|| "송출컴".into())
+        self.pc_name(idx).unwrap_or_else(|| "서브컴퓨터".into())
     }
 
-    /// That PC's name with two receiving PCs or more; `None` with one (the notice says "송출컴").
+    /// That PC's name with two receiving PCs or more; `None` with one (the notice says "서브컴퓨터").
     pub(super) fn pc_name(&self, idx: usize) -> Option<String> {
         let slots = lock(&self.slots);
         slots.get(idx).filter(|_| slots.len() >= 2).map(|s| s.peer.name.clone())
@@ -182,7 +182,7 @@ impl Shared {
         };
         let list: Vec<PcEntry> = {
             let slots = lock(&self.slots);
-            let me = PcEntry { pc_id: self.pc_id.clone(), name: "게임컴".into(), hotkey: String::new(), address: String::new() };
+            let me = PcEntry { pc_id: self.pc_id.clone(), name: self.cfg.own_name(), hotkey: String::new(), address: String::new() };
             let pcs = slots.iter().filter_map(|s| {
                 let pc_id = s.pc_id.clone().filter(|id| named.contains(id))?;
                 Some(PcEntry { pc_id, name: s.peer.name.clone(), hotkey: s.peer.hotkey.clone(), address: s.peer.endpoint(port).0 })

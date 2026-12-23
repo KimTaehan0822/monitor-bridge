@@ -15,10 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The file port is the configured port + 1 (24851 by default).
-pub fn file_port(port: u16) -> u16 {
-    port.saturating_add(1)
-}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(30);

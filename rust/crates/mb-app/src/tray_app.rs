@@ -51,18 +51,18 @@ pub struct Resources {
 
 fn role_name(role: Role) -> &'static str {
     if role == Role::Host {
-        "게임컴"
+        "메인컴"
     } else {
-        "송출컴"
+        "서브컴퓨터"
     }
 }
 
 /// The other PC as people call it (C# `PeerName`).
 fn peer_name(role: Role) -> &'static str {
     if role == Role::Host {
-        "송출컴"
+        "서브컴퓨터"
     } else {
-        "게임컴"
+        "메인컴"
     }
 }
 
@@ -89,7 +89,7 @@ pub fn menu_status(role: Role, s: HostStatus, pcs: (usize, usize)) -> String {
         return t;
     }
     match s {
-        HostStatus::Connected => format!("{}과 연결됨", peer_name(role)),
+        HostStatus::Connected => if role == Role::Host { "서브컴퓨터와 연결됨" } else { "메인컴과 연결됨" }.into(),
         HostStatus::Locked => "커서 가둠".into(),
         HostStatus::Disconnected => "연결 기다리는 중".into(),
     }
@@ -553,8 +553,8 @@ impl App {
         let (l, s) = (self.limit_mb.clone(), self.speed_mbps.clone());
         // A receiver fetches another receiver's files over a file link straight to it (the game PC never relays them).
         let opener: Option<Box<Opener>> = (role == Role::Receiver).then(|| {
-            let (port, password, enhanced) = (u16::try_from(self.cfg.port).unwrap_or_default(), self.cfg.password.clone(), self.cfg.enhanced_security);
-            Box::new(move |address: &str| crate::links::open(address, crate::links::file_port(port), &password, enhanced)) as Box<Opener>
+            let (port, password, enhanced) = (self.cfg.file_port_in_use(), self.cfg.password.clone(), self.cfg.enhanced_security);
+            Box::new(move |address: &str| crate::links::open(address, port, &password, enhanced)) as Box<Opener>
         });
         let clip = Arc::new(ClipboardSync::new(conn, Box::new(move || l.load(SeqCst).max(0) as u64 * 1024 * 1024), Box::new(move || s.load(SeqCst)), peer, notify_box(), opener));
         clip.on_saved(|(paths, dest)| post(move |app| app.on_saved(&paths, &dest)));
@@ -915,6 +915,7 @@ impl App {
             (self.cfg.role == Role::Host || !receiver_running).then(|| VirtualLayout::new(mb_win::monitors::get(&pc_id), self.cfg.placements.clone()))
         });
         let clip = self.clip();
+        let main_name = clip.as_ref().and_then(|c| c.main_name()).unwrap_or_else(|| "메인컴".into());
         let (c1, c2, c3) = (clip.clone(), clip.clone(), clip);
         let (vis, slot) = (self.visible.clone(), self.live.clone());
         let (h, h2) = (host.clone(), host.clone());
@@ -938,11 +939,12 @@ impl App {
             stream_deck_present: StreamDeckInstaller::new(StreamDeckInstaller::default_root(), Vec::new()).stream_deck_present(),
             theme: self.theme,
             local_addresses: if self.cfg.role == Role::Receiver || self.cfg.password.is_empty() {
-                format!("이 PC의 IP: {} (게임컴 설정의 '연결할 PC'에 넣으세요)", local_addresses())
+                format!("이 PC의 IP: {} (메인컴 설정의 '연결할 PC'에 넣으세요)", local_addresses())
             } else {
                 String::new()
             },
             version: BUILD.into(),
+            main_name,
         };
         self.settings = settings_view::open(&self.cfg, live_view, |o| post(move |app| app.on_settings_closed(o)));
     }
@@ -1199,26 +1201,26 @@ mod tests {
     use super::*;
 
     fn p(state: TransferState) -> TransferProgress {
-        TransferProgress { sending: true, peer_name: "송출컴".into(), name: "a.mkv".into(), total: 100, done: 50, elapsed_ms: 1000, state }
+        TransferProgress { sending: true, peer_name: "서브컴퓨터".into(), name: "a.mkv".into(), total: 100, done: 50, elapsed_ms: 1000, state }
     }
 
     #[test]
     fn status_text_like_csharp() {
-        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 1)), "Monitor Bridge (게임컴) - 연결됨");
-        assert_eq!(status_text(Role::Host, HostStatus::Locked, (1, 1)), "Monitor Bridge (게임컴) - 커서 가둠");
-        assert_eq!(status_text(Role::Receiver, HostStatus::Disconnected, (0, 0)), "Monitor Bridge (송출컴) - 연결 기다리는 중");
-        assert_eq!(menu_status(Role::Host, HostStatus::Connected, (1, 1)), "송출컴과 연결됨");
-        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "게임컴과 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 1)), "Monitor Bridge (메인컴) - 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Locked, (1, 1)), "Monitor Bridge (메인컴) - 커서 가둠");
+        assert_eq!(status_text(Role::Receiver, HostStatus::Disconnected, (0, 0)), "Monitor Bridge (서브컴퓨터) - 연결 기다리는 중");
+        assert_eq!(menu_status(Role::Host, HostStatus::Connected, (1, 1)), "서브컴퓨터와 연결됨");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "메인컴과 연결됨");
     }
 
     #[test]
     fn three_pcs_or_more_say_how_many_are_connected() {
         // (connected, receiving PCs in the table)
         assert_eq!(menu_status(Role::Host, HostStatus::Connected, (2, 3)), "PC 3대 중 2대 연결됨");
-        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 2)), "Monitor Bridge (게임컴) - PC 2대 중 1대 연결됨");
+        assert_eq!(status_text(Role::Host, HostStatus::Connected, (1, 2)), "Monitor Bridge (메인컴) - PC 2대 중 1대 연결됨");
         assert_eq!(menu_status(Role::Host, HostStatus::Locked, (2, 3)), "커서 가둠");
         assert_eq!(menu_status(Role::Host, HostStatus::Disconnected, (0, 3)), "연결 기다리는 중");
-        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "게임컴과 연결됨");
+        assert_eq!(menu_status(Role::Receiver, HostStatus::Connected, (0, 0)), "메인컴과 연결됨");
     }
 
     #[test]
@@ -1268,7 +1270,7 @@ mod tests {
     }
 
     fn pc(address: &str) -> mb_core::config::PcConfig {
-        mb_core::config::PcConfig { name: "송출컴".into(), address: address.into(), hotkey: String::new() }
+        mb_core::config::PcConfig { name: "서브컴퓨터".into(), address: address.into(), hotkey: String::new() }
     }
 
     #[test]
