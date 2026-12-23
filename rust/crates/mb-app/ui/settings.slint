@@ -187,6 +187,16 @@ export component SettingsWindow inherits Window {
                                         changed => { root.changed(); }
                                     }
                                 }
+                                if show-host: SettingRow {
+                                    label: "이 PC 이름";
+                                    hint: "다른 PC 화면과 연결 그림에 보이는 메인컴 이름이에요. 비워 두면 '메인컴'으로 보여요. '이 PC' 탭과 같은 칸이에요.";
+                                    TextField {
+                                        label: "이 PC 이름";
+                                        placeholder: "메인컴";
+                                        text <=> root.pc-name;
+                                        edited => { root.changed(); }
+                                    }
+                                }
                                 if show-host: Text { text: "연결할 PC"; color: Theme.text; font-size: Theme.body; font-weight: 700; }
                                 if show-host: PcTable {
                                     rows: root.pc-rows;
@@ -301,6 +311,21 @@ export component SettingsWindow inherits Window {
                                     }
                                     SecondaryButton { text: "지우기"; clicked => { root.hotkey-clear(-1); } }
                                 }
+                                if show-host && pc-rows.length > 0: VerticalLayout {
+                                    spacing: 6px;
+                                    for r[i] in root.pc-rows: SettingRow {
+                                        label: (r.name != "" ? r.name : "PC " + (i + 1)) + " 바로 가기 키";
+                                        hint: "그 PC로 바로 넘어갑니다. '연결' 탭의 PC 표와 같은 키예요";
+                                        HotkeyBox {
+                                            label: "바로 가기 키";
+                                            value: r.hotkey;
+                                            message: r.message;
+                                            key(t, c, a, s) => { root.hotkey-key(2 + i, t, c, a, s) }
+                                            capturing(on) => { root.capturing(on); }
+                                        }
+                                        SecondaryButton { text: "지우기"; clicked => { root.hotkey-clear(2 + i); } }
+                                    }
+                                }
                                 if show-host: Note { text: "키를 비워 두면 그 기능은 쓰지 않아요."; }
                                 if show-host: Rectangle { height: 4px; }
                                 if show-host: SettingRow {
@@ -357,13 +382,25 @@ export component SettingsWindow inherits Window {
                                     Unit { text: "MB/s까지 보냅니다"; }
                                 }
                                 Note { text: "어느 PC에서 바꿔도 모든 PC에 적용돼요. 0은 제한 없음."; }
+                                if show-host: SettingRow {
+                                    label: "전송 속도 바꾸기 키";
+                                    hint: "기본 속도와 빠른 전송 속도를 번갈아 바꿉니다. 모든 PC에 적용됩니다";
+                                    HotkeyBox {
+                                        label: "전송 속도 바꾸기 키";
+                                        value: speed-key;
+                                        message: speed-message;
+                                        key(t, c, a, s) => { root.hotkey-key(-1, t, c, a, s) }
+                                        capturing(on) => { root.capturing(on); }
+                                    }
+                                    SecondaryButton { text: "지우기"; clicked => { root.hotkey-clear(-1); } }
+                                }
                                 HorizontalLayout {
                                     padding-left: 12px;
                                     Details {
                                         closed-text: "속도 기준 보기";
                                         open-text: "속도 기준 접기";
                                         open <=> root.guide-open;
-                                        body: "· 1MB/s는 인터넷 속도로 8Mbps예요.\n· 1기가(1000Mbps) 환경: 최대 약 110MB/s.\n   공유기, 랜선, 두 PC의 랜카드가 모두 1기가를 지원해야 해요.\n· 100메가(100Mbps) 환경: 최대 약 11MB/s.\n   셋 중 하나라도 100메가면 전체가 100메가로 동작해요.\n· 와이파이는 속도가 들쭉날쭉해요.\n· 방송 업로드: FHD 8000kbps 기준 1시간에 약 4GB(여유 있게 잡은 값), 약 1.1MB/s예요.\n   랜선에 자리가 남아 있어야 방송이 끊기지 않아요.\n\n추천 값\n· 1기가 환경에서 방송 중: 30MB/s (기본값)\n· 100메가 환경, 와이파이, 잘 모를 때: 5~10MB/s\n· 방송하지 않을 때: 0 (제한 없음)";
+                                        body: "· 1MB/s는 인터넷 속도로 8Mbps예요.\n· 2.5기가(2500Mbps) 환경: 최대 약 280MB/s.\n   공유기(또는 스위치), 랜선(CAT5e 이상), 두 PC의 랜카드가 모두 2.5기가를 지원해야 해요.\n· 1기가(1000Mbps) 환경: 최대 약 110MB/s.\n   공유기, 랜선, 두 PC의 랜카드가 모두 1기가를 지원해야 해요.\n· 100메가(100Mbps) 환경: 최대 약 11MB/s.\n   셋 중 하나라도 100메가면 전체가 100메가로 동작해요.\n· 와이파이는 속도가 들쭉날쭉해요.\n· 방송 업로드: FHD 8000kbps 기준 1시간에 약 4GB(여유 있게 잡은 값), 약 1.1MB/s예요.\n   랜선에 자리가 남아 있어야 방송이 끊기지 않아요.\n\n추천 값\n· 1기가 환경에서 방송 중: 30MB/s (기본값)\n· 100메가 환경, 와이파이, 잘 모를 때: 5~10MB/s\n· 방송하지 않을 때: 0 (제한 없음)";
                                     }
                                 }
                                 SettingRow {
