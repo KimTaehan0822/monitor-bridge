@@ -64,6 +64,8 @@ pub fn encode(m: &Message) -> Vec<u8> {
             w.i32(*more);
         }
         FileListRemove { owner_pc_id, id, index } => { w.u8(33); w.string(owner_pc_id); w.raw(id); w.i32(*index); }
+        SpeedValues { base_mbps, fast_mbps } => { w.u8(34); w.i32(*base_mbps); w.i32(*fast_mbps); }
+        SpeedMode { fast } => { w.u8(35); w.bool(*fast); }
         Unknown(t) => w.u8(*t),
     }
     w.0
@@ -111,6 +113,12 @@ pub fn decode(data: &[u8]) -> Result<Message, DecodeError> {
             FileListItems { from_pc_id, id, items, more }
         }
         33 => FileListRemove { owner_pc_id: r.string()?, id: r.guid()?, index: r.i32()? },
+        34 => {
+            let (base_mbps, fast_mbps) = (r.i32()?, r.i32()?);
+            if ![base_mbps, fast_mbps].iter().all(|v| (0..=1000).contains(v)) { return Err(DecodeError::Invalid("Bad speed")); }
+            SpeedValues { base_mbps, fast_mbps }
+        }
+        35 => SpeedMode { fast: r.bool()? },
         // A newer build: skip it instead of dropping the link (and with it mouse and keyboard).
         t => Unknown(t),
     })
@@ -208,6 +216,9 @@ mod tests {
                 more: 3,
             },
             FileListRemove { owner_pc_id: String::new(), id: ID, index: 1 },
+            SpeedValues { base_mbps: 0, fast_mbps: 1000 },
+            SpeedMode { fast: true },
+            SpeedMode { fast: false },
         ]
     }
 
@@ -236,6 +247,14 @@ mod tests {
         let head = [&[32, 0][..], &ID].concat();
         assert!(decode(&[&head[..], &[0xff; 4]].concat()).is_err());
         assert!(decode(&[&head[..], &[0; 4], &[0xff; 4]].concat()).is_err()); // more < 0
+    }
+
+    #[test]
+    fn speed_values_out_of_range_is_refused() {
+        for (base_mbps, fast_mbps) in [(1001, 0), (0, 1001), (-1, 0), (0, -1)] {
+            let bytes = encode(&Message::SpeedValues { base_mbps, fast_mbps });
+            assert_eq!(decode(&bytes), Err(DecodeError::Invalid("Bad speed")));
+        }
     }
 
     #[test]

@@ -216,6 +216,8 @@ fn compat_old_peer_ignores_new_messages() {
         Message::PeerName { pc_id: pc() },
         Message::FileListItems { from_pc_id: pc(), id: [7; 16], items: vec![FileItem { name: "a.txt".into(), bytes: 2, folder: false }], more: 0 },
         Message::FileListRemove { owner_pc_id: pc(), id: [7; 16], index: 0 },
+        Message::SpeedValues { base_mbps: 30, fast_mbps: 0 },
+        Message::SpeedMode { fast: true },
     ] {
         conn.send(m).unwrap();
     }

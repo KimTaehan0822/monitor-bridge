@@ -64,6 +64,10 @@ pub enum Message {
     FileListItems { from_pc_id: String, id: Guid16, items: Vec<FileItem>, more: i32 },
     /// Take item `index` off the pending list (the file itself stays).
     FileListRemove { owner_pc_id: String, id: Guid16, index: i32 },
+    /// Both speed values, shared by every PC; MB/s, 0 = no limit.
+    SpeedValues { base_mbps: i32, fast_mbps: i32 },
+    /// Which of the two is in use.
+    SpeedMode { fast: bool },
     /// A type number from a newer build; decoded and ignored so the link stays up.
     Unknown(u8),
 }

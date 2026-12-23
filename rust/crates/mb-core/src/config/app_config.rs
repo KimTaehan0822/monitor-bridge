@@ -77,6 +77,11 @@ pub struct AppConfig {
     /// Most MB/s this PC sends files at; 0 = no limit.
     #[serde(rename = "FileSpeedLimitMBps")]
     pub file_speed_limit_mbps: i32,
+    /// The "fast transfer" speed; `FileSpeedLimitMBps` is the normal one.
+    #[serde(rename = "FileSpeedFastMBps")]
+    pub file_speed_fast_mbps: i32,
+    /// Main PC: switches between the two speeds; empty = not used.
+    pub speed_hotkey: String,
     pub auto_start: bool,
     pub placements: Vec<Placement>,
     /// Stream PC: hide its cursor while the game PC's cursor is elsewhere.
@@ -110,6 +115,8 @@ impl Default for AppConfig {
             quick_switch_hotkey: "Ctrl+Alt+Oem3".into(),
             file_size_limit_mb: 500,
             file_speed_limit_mbps: 30,
+            file_speed_fast_mbps: 0,
+            speed_hotkey: String::new(),
             auto_start: false,
             placements: Vec::new(),
             hide_receiver_cursor: true,
@@ -139,6 +146,11 @@ impl AppConfig {
             Ok(p) if p > 0 => p,
             _ => u16::try_from(self.port).unwrap_or(24850).saturating_add(1),
         }
+    }
+
+    /// This PC's file speed in the given mode.
+    pub fn speed_for(&self, fast: bool) -> i32 {
+        if fast { self.file_speed_fast_mbps } else { self.file_speed_limit_mbps }
     }
 
     /// The name this PC shows for itself.
@@ -341,6 +353,7 @@ mod tests {
         let mut c = AppConfig {
             role: Role::Receiver, password: "pw".into(), pcs: vec![pc("서브컴퓨터", "192.168.0.5")],
             auto_start: true, file_speed_limit_mbps: 0, stream_deck_plugin: true, start_locked: true,
+            file_speed_fast_mbps: 80, speed_hotkey: "Ctrl+F11".into(),
             ..Default::default()
         };
         c.placements.push(Placement { key: "game/X".into(), x: 10, y: -20 });
@@ -351,9 +364,11 @@ mod tests {
         assert_eq!(back.receiver_address, "192.168.0.5");
         assert!(back.auto_start && back.stream_deck_plugin && back.start_locked);
         assert_eq!(back.file_speed_limit_mbps, 0); // 0 = no limit, kept as chosen
+        assert_eq!((back.file_speed_fast_mbps, back.speed_hotkey.as_str()), (80, "Ctrl+F11"));
         assert_eq!(back.placements, vec![Placement { key: "game/X".into(), x: 10, y: -20 }]);
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"Role\": \"Receiver\"") && text.contains("\"FileSizeLimitMB\": 500") && text.contains("\"FileSpeedLimitMBps\": 0"));
+        assert!(text.contains("\"FileSpeedFastMBps\": 80") && text.contains("\"SpeedHotkey\": \"Ctrl+F11\""));
         assert!(!text.starts_with('\u{feff}'));
     }
 
@@ -364,6 +379,14 @@ mod tests {
         let back = AppConfig::load(&p, &Fake);
         assert_eq!(back.lock_hotkey, ""); // "not used", not the default Scroll Lock
         assert_eq!(back.quick_switch_hotkey, "");
+    }
+
+    #[test]
+    fn speed_for_picks_the_mode_value() {
+        let mut c = AppConfig::default();
+        assert_eq!((c.speed_for(false), c.speed_for(true), c.speed_hotkey.as_str()), (30, 0, ""));
+        c.file_speed_fast_mbps = 90;
+        assert_eq!((c.speed_for(false), c.speed_for(true)), (30, 90));
     }
 
     #[test]
