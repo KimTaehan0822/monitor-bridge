@@ -54,14 +54,14 @@
 **Interfaces:**
 - Consumes: Task 1의 `FileItem`, 두 메시지.
 - Produces:
-  - `pub struct ListView { pub owner: String /* "" = 이 PC가 복사 */, pub from_label: String, pub id: Guid16, pub items: Vec<FileItem>, pub more: i32, pub count: i32, pub total_bytes: i64, pub known: bool /* false = 예전 판이라 목록 없음 */, pub locked: bool /* 전송·대기 중이라 빼기 불가 */ }`
-  - `impl FileTransfer { pub fn list_view(&self) -> Option<ListView>; pub fn remove_item(&self, owner: &str, id: Guid16, index: i32) }`
-  - `remove_item`: owner가 ""이면 직접 처리, 아니면 `(cb.send)(owner, FileListRemove{owner_pc_id: owner, id, index})`. 메인컴이 아닌 PC끼리 전달은 Task 3이 한다.
+  - `pub struct ListView { pub owner: Option<String> /* None = 이 PC가 복사, Some("") = 서브컴퓨터에서 본 메인컴 */, pub from_label: String, pub id: Guid16, pub items: Vec<FileItem>, pub more: i32, pub count: i32, pub total_bytes: i64, pub known: bool /* false = 예전 판이라 목록 없음 */, pub locked: bool /* 전송·대기 중이라 빼기 불가 */ }`
+  - `impl FileTransfer { pub fn list_view(&self) -> Option<ListView>; pub fn remove_item(&self, owner: Option<&str>, id: Guid16, index: i32) }`
+  - `remove_item`: owner가 `None`이면 직접 처리, `Some(pc)`이면 `(cb.send)(pc, FileListRemove{owner_pc_id: pc, id, index})`. 메인컴이 아닌 PC끼리 전달은 Task 3이 한다.
 - 규칙:
   - `offer()`가 경로마다 `FileBundle::plan(&[p])`로 크기를 구해 `offer_items`에 저장하고, `FileListOffer`를 보낸 **바로 뒤, 같은 잠금 안에서** `FileListItems { from_pc_id: "", id, items(앞 200개), more }`를 `EVERY_PC`로 보낸다. 빈 목록이면 보내지 않는다.
   - `on_message(from, FileListItems{..})`: `pending`이 `(from 또는 from_pc_id, 같은 id)`일 때만 `pending_items`에 저장. 새 `FileListOffer`를 받으면 `pending_items`를 지운다(다른 id).
   - `on_message(_, FileListRemove{id, index, ..})`(복사한 PC): `id == offer_id`이고, `sending`이 이 id가 아니고, `waiting`에 `Send{id}`가 없고, `index`가 `offer_paths` 범위면 그 경로를 빼고 `self.offer(&남은)` 호출. 남은 것이 없으면 기존 "복사 해제" 경로(`offer_id=NO_ID`, 빈 `FileListOffer` 전송)를 탄다. 아니면 무시하고 `log::info` 한 줄.
-  - `list_view()`: 이 PC가 복사한 목록이 더 최근이면 그것(owner ""), 아니면 `pending` + `pending_items`. 무엇이 더 최근인지는 마지막으로 바뀐 쪽(`offer` 또는 `pending` 갱신 시 증가하는 `list_seq`)으로 정한다. `from_label`은 `peer_label(owner)`, 이 PC면 "이 PC". `locked`는 위의 전송·대기 조건.
+  - `list_view()`: 이 PC가 복사한 목록이 더 최근이면 그것(owner `None`), 아니면 `pending` + `pending_items`. 무엇이 더 최근인지는 마지막으로 바뀐 쪽(`offer` 또는 `pending` 갱신 시 증가하는 `list_seq`)으로 정한다. `from_label`은 `peer_label(owner)`, 이 PC면 "이 PC". `locked`는 위의 전송·대기 조건.
 
 - [ ] **Step 1:** 실패하는 시험 작성(기존 `FileTransfer` 시험 도우미 사용):
   - `offer_sends_items_right_after_the_offer` — 보낸 메시지 순서가 `[FileListOffer, FileListItems]`, items의 이름·폴더·크기가 맞음, 201개 경로면 items 200개 `more == 1`.
@@ -83,15 +83,16 @@
 
 **Interfaces:**
 - Consumes: Task 2의 `list_view`, `remove_item`.
-- Produces: `impl ClipboardSync { pub fn list_view(&self) -> Option<ListView>; pub fn remove_item(&self, owner: &str, id: Guid16, index: i32) }`(FileTransfer에 그대로 넘김).
+- Produces: `impl ClipboardSync { pub fn list_view(&self) -> Option<ListView>; pub fn remove_item(&self, owner: Option<&str>, id: Guid16, index: i32) }`(FileTransfer에 그대로 넘김).
 - 규칙:
   - `on_message`에서 `FileListItems`는 `FileListOffer`와 같은 조건(이름 있는 새 판 링크)일 때 메인컴이 `from_pc_id`를 `from`으로 채워 다른 새 판 링크에 전하고, 자기도 `file_q`로 처리한다(순서 유지). 서브컴퓨터가 메인컴 링크에서 받은 `from_pc_id`가 비어 있지 않으면 그 PC의 것으로 `file_q`에 넣는다(`RelayedOffer`와 같음).
   - `FileListRemove{owner_pc_id, ..}`: 메인컴에서 owner가 ""이면 자기 `FileTransfer`로, 아니면 그 owner 링크로 그대로 보낸다. 서브컴퓨터는 받은 것을 자기 `FileTransfer`로 넘긴다.
-  - 서브컴퓨터의 `remove_item(owner)`: owner가 ""(자기)면 직접, 아니면 메인컴 링크로 `FileListRemove{owner_pc_id: owner}`를 보낸다(메인컴이 owner면 owner_pc_id는 메인컴 링크의 pc_id가 아니라 ""여야 한다: 서브컴퓨터 쪽 `pending`의 from이 ""이므로 그대로 맞음).
+  - 서브컴퓨터의 `remove_item(owner)`: `None`(자기)이면 직접, `Some(pc)`면 메인컴 링크로 `FileListRemove{owner_pc_id: pc}`를 보낸다. 메인컴이 복사했으면 서브컴퓨터 쪽 `pending`의 from이 ""이므로 `Some("")`가 되어 메인컴이 자기 것으로 처리한다.
+  - 메인컴의 `remove_item(Some(pc))`: 그 pc 링크로 바로 보낸다.
 
 - [ ] **Step 1:** 실패하는 시험(기존 세 PC 도우미 `three_with` 등 사용):
   - `items_from_one_receiver_reach_the_others_in_order` — RX1이 복사 → RX2의 `list_view()`가 RX1 항목을 보여 줌, RX2가 받은 메시지 순서가 offer 다음 items.
-  - `remove_on_another_receiver_goes_through_the_main_pc` — RX2에서 `remove_item("RX1", id, 0)` → RX1이 새 목록을 내고, 메인컴과 RX2의 `list_view()`에 항목이 하나 줄어 있음.
+  - `remove_on_another_receiver_goes_through_the_main_pc` — RX2에서 `remove_item(Some("RX1"), id, 0)` → RX1이 새 목록을 내고, 메인컴과 RX2의 `list_view()`에 항목이 하나 줄어 있음.
   - `remove_on_a_receiver_for_the_main_pcs_copy` — 메인컴이 복사, RX1이 빼기 → 메인컴이 새 목록.
   - `old_build_link_gets_no_items` — 새 판이 아닌 링크에는 `FileListItems`를 보내지 않음.
 - [ ] **Step 2:** `cargo test -p mb-app clipboard_sync` → FAIL.
@@ -104,7 +105,7 @@
 **Files:**
 - Create: `rust/crates/mb-app/ui/pending_list.slint` (부품 `PendingList`)
 - Modify: `rust/crates/mb-app/ui/transfer.slint`, `rust/crates/mb-app/ui/settings.slint`(page 2 맨 아래)
-- Modify: `rust/crates/mb-app/src/windows_view.rs`(`show_transfer`에 목록 읽기·빼기 콜백), `rust/crates/mb-app/src/settings_view.rs`(`SettingsLive`에 `list: Box<dyn Fn() -> Option<ListView>>`, `remove: Box<dyn Fn(&str, Guid16, i32)>`; 기본값은 None/아무것도 안 함), `rust/crates/mb-app/src/tray_app.rs`(두 곳에 clip의 함수 연결), `rust/crates/mb-app/src/render.rs`(목록 있는 전송 창·파일 탭 그림 추가)
+- Modify: `rust/crates/mb-app/src/windows_view.rs`(`show_transfer`에 목록 읽기·빼기 콜백), `rust/crates/mb-app/src/settings_view.rs`(`SettingsLive`에 `list: Box<dyn Fn() -> Option<ListView>>`, `remove: Box<dyn Fn(Option<&str>, Guid16, i32)>`; 기본값은 None/아무것도 안 함), `rust/crates/mb-app/src/tray_app.rs`(두 곳에 clip의 함수 연결), `rust/crates/mb-app/src/render.rs`(목록 있는 전송 창·파일 탭 그림 추가)
 
 **Interfaces:**
 - Consumes: Task 3의 `list_view`, `remove_item`.
