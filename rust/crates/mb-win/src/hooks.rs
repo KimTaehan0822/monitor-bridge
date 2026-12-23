@@ -34,6 +34,7 @@ const MSG_INVOKE: u32 = WM_APP + 1;
 /// Hotkey ids, same as the C# build.
 pub const LOCK_HOTKEY_ID: i32 = 1;
 pub const QUICK_HOTKEY_ID: i32 = 2;
+pub const SPEED_HOTKEY_ID: i32 = 3;
 const WM_HOTKEY: u32 = 0x312;
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
@@ -285,6 +286,7 @@ impl Hooks {
                 unsafe {
                     UnregisterHotKey(0, LOCK_HOTKEY_ID);
                     UnregisterHotKey(0, QUICK_HOTKEY_ID);
+                    UnregisterHotKey(0, SPEED_HOTKEY_ID);
                 }
             })
             .expect("spawn hook thread");

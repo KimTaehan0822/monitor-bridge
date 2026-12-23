@@ -15,7 +15,7 @@ use mb_core::peers::{Peer, Peers};
 use mb_core::protocol::messages::{HotkeyConfig, Message, MouseButtonKind, PcEntry};
 use mb_core::routing::input_router::{InputRouter, LocalAction, RouterResult};
 use mb_core::streamdeck::BridgeState;
-use mb_win::hooks::{Hooks, KeyEvent, MouseEvent, LOCK_HOTKEY_ID, QUICK_HOTKEY_ID};
+use mb_win::hooks::{Hooks, KeyEvent, MouseEvent, LOCK_HOTKEY_ID, QUICK_HOTKEY_ID, SPEED_HOTKEY_ID};
 use mb_win::injector::{InputSink, RealWin32Input, SendInputSink, Win32Input};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -775,14 +775,37 @@ impl HookState {
                 log::error(&format!("could not register the key {k} of PC {i} for the lock"));
             }
         }
+        self.register_speed_key();
         self.sh.locked.store(true, SeqCst);
         self.sh.status(HostStatus::Locked);
         self.publish_state();
     }
 
+    /// While locked the speed key is a system hotkey too; no notice on failure (the main PC's screen is broadcast).
+    fn register_speed_key(&self) {
+        if let Some((k, _)) = self.speed {
+            if !self.hooks.register_hotkey(SPEED_HOTKEY_ID, &k) {
+                log::error(&format!("could not register the speed key {k} for the lock"));
+            }
+        }
+    }
+
+    /// The speed key changed (`set_speed_key`); while locked, its system hotkey follows.
+    fn set_speed(&mut self, k: Option<(Hotkey, HotkeyMatcher)>) {
+        self.speed = k;
+        if self.sh.locked() {
+            self.hooks.unregister_hotkey(SPEED_HOTKEY_ID);
+            self.register_speed_key();
+        }
+    }
+
     /// A system hotkey fired while the game PC is locked.
     fn on_locked_hotkey(&mut self, id: i32) {
         if !self.sh.locked() {
+            return;
+        }
+        if id == SPEED_HOTKEY_ID {
+            fire(&self.sh.on_speed_key, ()); // already outside the hook callback; stays locked
             return;
         }
         if id == QUICK_HOTKEY_ID {
@@ -835,6 +858,7 @@ impl HookState {
     fn unlock(&mut self) {
         self.hooks.unregister_hotkey(LOCK_HOTKEY_ID);
         self.hooks.unregister_hotkey(QUICK_HOTKEY_ID);
+        self.hooks.unregister_hotkey(SPEED_HOTKEY_ID);
         for (i, _, _) in &self.pc_keys {
             self.hooks.unregister_hotkey(PC_HOTKEY_BASE + *i as i32);
         }
@@ -1083,7 +1107,7 @@ impl HostService {
     /// The speed key changed in a save that keeps the links (`""`: none).
     pub fn set_speed_key(&self, key: &str) {
         let k = Hotkey::parse(key).map(|k| (k, HotkeyMatcher::new(k)));
-        self.sh.invoke(move || with_state(|s| s.speed = k));
+        self.sh.invoke(move || with_state(|s| s.set_speed(k)));
     }
 
     /// A Stream Deck button on this PC: same as the stream PC relaying our hotkey.
@@ -1689,6 +1713,39 @@ pub(crate) mod tests {
         fx.hooks.key(0x78, 0x43, false);
         r1.wait("F9 as a key", |m| matches!(m, Message::Key { vk: 0x78, down: false, .. }));
         assert_eq!(n.load(SeqCst), 1);
+        fx.host.stop();
+    }
+
+    #[test]
+    fn speed_key_works_while_locked() {
+        let (_r1, _r2, _r3, fx) = three();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = n.clone();
+        fx.host.on_speed_key(move |()| {
+            c.fetch_add(1, SeqCst);
+        });
+        fx.host.set_speed_key("F9");
+        let has = |id: i32| fx.hooks.registered.lock().unwrap().contains(&id);
+        assert!(fx.hooks.key(0x91, 0x46, true), "lock key");
+        fx.hooks.key(0x91, 0x46, false);
+        fx.hooks.run(|| ());
+        assert!(has(LOCK_HOTKEY_ID) && has(SPEED_HOTKEY_ID), "speed key registered while locked");
+        fx.hooks.run(|| hook_hotkey(SPEED_HOTKEY_ID));
+        fx.hooks.run(|| ());
+        assert_eq!(n.load(SeqCst), 1);
+        assert!(has(LOCK_HOTKEY_ID), "still locked");
+        // Changed while locked: the new key is registered at once; cleared: gone.
+        fx.host.set_speed_key("F10");
+        fx.hooks.run(|| ());
+        assert!(has(SPEED_HOTKEY_ID));
+        fx.host.set_speed_key("");
+        fx.hooks.run(|| ());
+        assert!(!has(SPEED_HOTKEY_ID));
+        fx.host.set_speed_key("F9");
+        fx.hooks.run(|| ());
+        fx.hooks.run(|| hook_hotkey(LOCK_HOTKEY_ID));
+        fx.hooks.run(|| ());
+        assert!(!has(LOCK_HOTKEY_ID) && !has(SPEED_HOTKEY_ID), "unlock unregisters it");
         fx.host.stop();
     }
 

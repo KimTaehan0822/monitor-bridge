@@ -753,8 +753,9 @@ impl App {
     /// Applies a speed change (saving new values, never restarting the link) and tells every PC our new speed.
     fn on_speed(&mut self, e: SpeedEvent) {
         let (fast, changed) = apply_speed(&mut self.cfg, self.fast.load(SeqCst), e);
-        self.fast.store(fast, SeqCst);
-        self.pipe.set_fast(fast);
+        if self.fast.swap(fast, SeqCst) != fast {
+            self.pipe.set_fast(fast);
+        }
         if changed {
             if let Err(e) = save(&self.cfg) {
                 log::error(&format!("speed values not saved: {e}")); // no notice: the main PC's screen is broadcast
