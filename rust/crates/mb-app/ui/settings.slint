@@ -167,10 +167,10 @@ export component SettingsWindow inherits Window {
                                 Rectangle { height: 4px; }
                                 SettingRow {
                                     label: "이 PC는";
-                                    hint: role == 0 ? "게임컴 (키보드·마우스가 연결된 PC)" : "송출컴 (게임컴이 조작하는 PC)";
+                                    hint: role == 0 ? "게임컴 (키보드·마우스가 연결된 PC)" : "게임컴의 키보드·마우스를 받아서 쓰는 PC (송출컴, 편집컴, 채팅컴 등)";
                                     Segmented {
                                         label: "이 PC는";
-                                        items: ["게임컴", "송출컴"];
+                                        items: ["게임컴", "다른 PC"];
                                         selected <=> root.role;
                                         changed => { root.changed(); }
                                     }
@@ -223,7 +223,7 @@ export component SettingsWindow inherits Window {
                                 }
                                 SettingRow {
                                     label: "향상된 보안 모드";
-                                    hint: "비밀번호를 암호화해서 저장하고, 8자 이상만 쓸 수 있어요. 송출컴은 같은 곳에서 비밀번호가 5번 틀리면 3분 동안 연결을 막아요. 두 PC 모두 켜야 연결돼요.";
+                                    hint: "비밀번호를 암호화해서 저장하고, 8자 이상만 쓸 수 있어요. 다른 PC는 같은 곳에서 비밀번호가 5번 틀리면 3분 동안 연결을 막아요. 모든 PC에서 켜야 연결돼요.";
                                     VerticalLayout {
                                         alignment: center;
                                         Toggle { label: "향상된 보안 모드"; on <=> root.enhanced; toggled => { root.changed(); } }
