@@ -16,7 +16,6 @@ use mb_win::clipboard::{self, ClipContent};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
@@ -118,8 +117,8 @@ struct Routes {
     file_q: Sender<FileJob>,
     /// This PC is a receiver: its one link ("") is the main PC's.
     receiver: bool,
-    /// A receiver's main-PC link is a new build: it sent a `PcList` since the link came up.
-    main_new: AtomicBool,
+    /// A receiver's main-PC link that sent a `PcList` (a new build); a later link is new only after its own.
+    main_new: Mutex<Option<Arc<PeerConnection>>>,
 }
 
 impl Routes {
@@ -155,7 +154,7 @@ impl Routes {
     /// A link that knows the several-PC messages: the game PC learns it from `PeerName`; a receiver's one link
     /// ("") is to a new game PC once that sent a `PcList` (older ones never do).
     fn is_new(&self, pc: &str, new_build: bool) -> bool {
-        new_build || (self.receiver && pc.is_empty() && self.main_new.load(Ordering::SeqCst))
+        new_build || (self.receiver && pc.is_empty() && self.main("").is_some_and(|c| lock(&self.main_new).as_ref().is_some_and(|n| Arc::ptr_eq(n, &c))))
     }
 
     fn send(self: &Arc<Self>, to: &str, m: Message) {
@@ -405,7 +404,7 @@ impl ClipboardSync {
             speed_mbps: speed_mbps.clone(),
             file_q: file_q.clone(),
             receiver,
-            main_new: AtomicBool::new(false),
+            main_new: Mutex::new(None),
         });
         // FileTransfer runs these under its lock: none of them calls back into it, none waits on the network
         // except `send_bulk` on its own sender thread.
@@ -630,10 +629,20 @@ impl ClipboardSync {
     /// The game PC's PC list (from `PcList` on a receiver; what it sends, on the game PC).
     pub fn set_pcs(&self, pcs: Vec<PcEntry>) {
         let routes = &self.inner.routes;
-        let first = routes.receiver && !pcs.is_empty() && !routes.main_new.swap(true, Ordering::SeqCst);
+        // The receiver's connection is in place before its read loop hands over the `PcList` (receiver.rs).
+        let main = routes.main("").filter(|_| routes.receiver && !pcs.is_empty());
+        let first = main.is_some_and(|c| {
+            let mut n = lock(&routes.main_new);
+            let first = !n.as_ref().is_some_and(|n| Arc::ptr_eq(n, &c));
+            *n = Some(c);
+            first
+        });
         *lock(&routes.pcs) = pcs;
-        if let Some((base, fast)) = lock(&self.pending_values).take().filter(|_| first) {
-            self.send_speed_values(base, fast);
+        if first {
+            let pending = lock(&self.pending_values).take();
+            if let Some((base, fast)) = pending {
+                self.send_speed_values(base, fast);
+            }
         }
     }
 
@@ -692,11 +701,6 @@ impl ClipboardSync {
         };
         for pc in &gone {
             let _ = self.file_q.send(FileJob::Dropped(pc.clone()));
-        }
-        // An older main PC it links to next is not taken for a new build (`is_new`); the PC list stays, so other
-        // receivers' files can still be fetched during a short outage.
-        if self.inner.routes.receiver && gone.iter().any(|pc| pc.is_empty()) && !now.iter().any(|(id, _, _)| id.is_empty()) {
-            self.inner.routes.main_new.store(false, Ordering::SeqCst);
         }
         for (pc, c, _) in &new {
             self.settings_to(c);
@@ -1549,9 +1553,29 @@ mod tests {
     }
 
     #[test]
+    fn a_main_pc_link_replaced_in_one_tick_is_new_only_after_its_own_pc_list() {
+        let (game, rx) = (side("서브컴퓨터"), side("메인컴"));
+        connect(&game, "RX1", &rx, true);
+        rx.sync.set_pcs(pcs());
+        assert!(rx.sync.inner.routes.is_new("", false));
+        // The game PC died (half-open link); an older main PC links before the next tick.
+        let (_, c, _) = rx.slot.lock().unwrap().pop().unwrap();
+        c.close();
+        let old_main = side("서브컴퓨터");
+        connect(&old_main, "RX1", &rx, false); // one check_links sees the old link gone and the new one
+        assert!(!rx.sync.inner.routes.is_new("", false), "not new until this link sends a PC list");
+        let e = follow_speed(&rx, 1, 2);
+        rx.sync.set_speed_mode(true);
+        events_are("applied here, not waiting for a reply", &e, &[SpeedEvent::Mode(true)]);
+        rx.sync.on_pc_list(pcs());
+        assert!(rx.sync.inner.routes.is_new("", false));
+    }
+
+    #[test]
     fn values_saved_while_reconnecting_reach_the_main_pc_once() {
         let (game, rx) = (side("서브컴퓨터"), side("메인컴"));
         rx.sync.queue_speed_values(7, 70); // saved with new connection settings: the link restarts
+        rx.sync.set_pcs(pcs()); // a list with no main-PC link keeps them queued
         let (ge, re) = (follow_speed(&game, 1, 2), follow_speed(&rx, 1, 2));
         connect(&game, "RX1", &rx, true);
         rx.sync.on_pc_list(pcs()); // the main PC's list: now it is a new build
