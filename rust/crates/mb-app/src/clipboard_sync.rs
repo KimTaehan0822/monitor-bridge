@@ -8,10 +8,10 @@ use crate::host::BUILD;
 use crate::links::{FileLink, LinkError};
 use mb_core::clipboard_echo::ClipboardEcho;
 use mb_core::files::progress::TransferProgress;
-use mb_core::files::transfer::{FileListOffer, FileTransfer, RequestResult, EVERY_PC, WAITING_NOTICE};
+use mb_core::files::transfer::{FileListOffer, FileTransfer, ListView, RequestResult, EVERY_PC, WAITING_NOTICE};
 use mb_core::log;
 use mb_core::net::peer_connection::PeerConnection;
-use mb_core::protocol::messages::{Message, PcEntry};
+use mb_core::protocol::messages::{Guid16, Message, PcEntry};
 use mb_win::clipboard::{self, ClipContent};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,19 +140,25 @@ impl Routes {
         self.direct(pc).is_some() || self.main(pc).is_some() || (self.opener.is_some() && self.address(pc).is_some())
     }
 
+    /// A link that knows the several-PC messages: the game PC learns it from `PeerName`; a receiver's one link
+    /// ("") is to a new game PC once that sent a `PcList` (older ones never do).
+    fn is_new(&self, pc: &str, new_build: bool) -> bool {
+        new_build || (pc.is_empty() && !lock(&self.pcs).is_empty())
+    }
+
     fn send(self: &Arc<Self>, to: &str, m: Message) {
         // Old builds do not know the file-list messages: they only go to links that said they are new.
         let new_only = matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. });
         if to == EVERY_PC {
-            for (_, c, new_build) in self.links() {
-                if new_build || !new_only {
+            for (id, c, new_build) in self.links() {
+                if !new_only || self.is_new(&id, new_build) {
                     let _ = c.send(m.clone());
                 }
             }
         } else if let Some(l) = self.direct(to) {
             let _ = l.send(m);
-        } else if let Some((_, c, new_build)) = self.links().into_iter().find(|(id, _, _)| id == to) {
-            if new_build || !new_only {
+        } else if let Some((id, c, new_build)) = self.links().into_iter().find(|(id, _, _)| id == to) {
+            if !new_only || self.is_new(&id, new_build) {
                 let _ = c.send(m);
             }
         } else if matches!(m, Message::FileRequest(_)) && self.opener.is_some() {
@@ -455,17 +461,32 @@ impl ClipboardSync {
             Message::ClipboardImage(p) => {
                 let _ = self.jobs.send(Job::Png(from.into(), p));
             }
-            Message::FileListOffer { id, count, total_bytes, ref first_name } => {
-                // The game PC tells the other new-build receivers what this one copied (a receiver has no others).
-                // Only a new-build, named sender: an older build has no file port to fetch from, and "" is unnamed
-                // (on a receiver, "" is the game PC itself).
+            Message::FileListOffer { .. } | Message::FileListItems { .. } => {
+                // The game PC tells the other new-build receivers what this one copied (a receiver has no others),
+                // the list right after its offer as it came. Only a new-build, named sender: an older build has no
+                // file port to fetch from, and "" is unnamed (on a receiver, "" is the game PC itself).
                 let links = self.inner.routes.links();
                 if !from.is_empty() && links.iter().any(|(id, _, new)| *new && id == from) {
-                    let relayed = Message::RelayedOffer { from_pc_id: from.into(), id, count, total_bytes, first_name: first_name.clone() };
+                    let relayed = match &m {
+                        Message::FileListOffer { id, count, total_bytes, first_name } => {
+                            Message::RelayedOffer { from_pc_id: from.into(), id: *id, count: *count, total_bytes: *total_bytes, first_name: first_name.clone() }
+                        }
+                        Message::FileListItems { id, items, more, .. } => Message::FileListItems { from_pc_id: from.into(), id: *id, items: items.clone(), more: *more },
+                        _ => unreachable!(),
+                    };
                     for (_, c, _) in links.into_iter().filter(|(id, _, new)| *new && id != from) {
                         let _ = c.send(relayed.clone());
                     }
                 }
+                // Items name their PC in `from_pc_id` when relayed; FileTransfer files them under it.
+                let _ = self.file_q.send(FileJob::Msg(from.into(), m));
+            }
+            // On the game PC, a receiver asks for another receiver's list: passed on to that PC as it is.
+            Message::FileListRemove { ref owner_pc_id, .. } if !from.is_empty() && !owner_pc_id.is_empty() => {
+                let owner = owner_pc_id.clone();
+                self.inner.routes.send(&owner, m);
+            }
+            Message::FileListRemove { .. } => {
                 let _ = self.file_q.send(FileJob::Msg(from.into(), m));
             }
             Message::RelayedOffer { from_pc_id, id, count, total_bytes, first_name } => {
@@ -611,6 +632,22 @@ impl ClipboardSync {
     }
     pub fn cancel_all(&self) -> bool {
         self.inner.files.cancel_all()
+    }
+
+    /// The copied-file list to show (this PC's, or the latest another PC copied).
+    pub fn list_view(&self) -> Option<ListView> {
+        self.inner.files.list_view()
+    }
+
+    /// Removes item `index` from list `id` (`owner` as in `ListView`).
+    pub fn remove_item(&self, owner: Option<&str>, id: Guid16, index: i32) {
+        match owner {
+            // A receiver has no link of its own to another receiver's list: it asks through the game PC ("").
+            Some(pc) if !pc.is_empty() && self.inner.routes.main(pc).is_none() => {
+                self.inner.routes.send("", Message::FileListRemove { owner_pc_id: pc.into(), id, index })
+            }
+            _ => self.inner.files.remove_item(owner, id, index),
+        }
     }
 
     // shortcut: with 3+ PCs the tray and settings show the first linked PC's limits only; show each PC's in the PC table if people ask.
@@ -1009,7 +1046,8 @@ mod tests {
         let (game, rx1, rx2) = (side("서브컴퓨터"), side("메인컴"), side_with("메인컴", Some(rx2_opener)));
         connect(&game, rx1_id, &rx1, true);
         connect(&game, "RX2", &rx2, true);
-        rx2.sync.set_pcs(pcs_with(rx1_id)); // the game PC's PcList
+        rx1.sync.set_pcs(pcs_with(rx1_id)); // the game PC's PcList
+        rx2.sync.set_pcs(pcs_with(rx1_id));
         let src = rx1.dir.join("편집본.mp4");
         std::fs::write(&src, b"edited video").unwrap();
         rx1.clip.copy(ClipContent::Files(vec![src]));
@@ -1141,6 +1179,84 @@ mod tests {
         game.sync.on_message("", Message::FileListOffer { id: [5; 16], count: 1, total_bytes: 1, first_name: "x".into() });
         thread::sleep(Duration::from_millis(300));
         assert!(!new2.got.lock().unwrap().iter().any(|m| matches!(m, Message::RelayedOffer { from_pc_id, .. } if from_pc_id.is_empty())));
+    }
+
+    fn no_link(_: &str) -> Result<FileLink, LinkError> {
+        Err(LinkError::Unreachable)
+    }
+
+    fn copy_files(s: &Side, names: &[&str]) {
+        let paths = names.iter().map(|n| {
+            let p = s.dir.join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        });
+        s.clip.copy(ClipContent::Files(paths.collect()));
+    }
+
+    /// The list `s` shows once it has `n` known items.
+    fn view_with(s: &Side, n: usize) -> ListView {
+        wait_for("list", || s.sync.list_view().filter(|v| v.known && v.items.len() == n))
+    }
+
+    #[test]
+    fn items_from_one_receiver_reach_the_others_in_order() {
+        let (game, _rx1, rx2, offer) = three(Box::new(no_link));
+        let v = view_with(&rx2, 1);
+        assert_eq!((v.owner.as_deref(), v.id, v.items[0].name.as_str()), (Some("RX1"), offer.id, "편집본.mp4"));
+        assert_eq!(view_with(&game, 1).owner.as_deref(), Some("RX1"));
+        let got = rx2.got.lock().unwrap().clone();
+        let at = |f: &dyn Fn(&Message) -> bool| got.iter().position(f).expect("received");
+        let o = at(&|m| matches!(m, Message::RelayedOffer { from_pc_id, id, .. } if from_pc_id == "RX1" && *id == offer.id));
+        let i = at(&|m| matches!(m, Message::FileListItems { from_pc_id, id, .. } if from_pc_id == "RX1" && *id == offer.id));
+        assert!(o < i, "the offer first, then its items");
+    }
+
+    #[test]
+    fn remove_on_another_receiver_goes_through_the_main_pc() {
+        let (game, rx1, rx2, _) = three(Box::new(no_link));
+        copy_files(&rx1, &["a.txt", "b.txt"]);
+        let v = view_with(&rx2, 2);
+        rx2.sync.remove_item(v.owner.as_deref(), v.id, 0);
+        let mine = view_with(&rx1, 1);
+        assert_eq!((mine.owner, mine.items[0].name.as_str()), (None, "b.txt"));
+        assert_ne!(mine.id, v.id, "offered again with a new id");
+        for s in [&game, &rx2] {
+            let v = wait_for("new list", || s.sync.list_view().filter(|v| v.id == mine.id && v.known));
+            assert_eq!(v.items, mine.items);
+        }
+    }
+
+    #[test]
+    fn remove_on_a_receiver_for_the_main_pcs_copy() {
+        let (game, rx1, _rx2, _) = three(Box::new(no_link));
+        copy_files(&game, &["a.txt", "b.txt"]);
+        let v = wait_for("the main PC's list", || rx1.sync.list_view().filter(|v| v.owner.as_deref() == Some("") && v.items.len() == 2));
+        rx1.sync.remove_item(v.owner.as_deref(), v.id, 1);
+        let mine = view_with(&game, 1);
+        assert_eq!((mine.owner, mine.items[0].name.as_str()), (None, "a.txt"));
+        wait_for("rx1 sees it", || rx1.sync.list_view().filter(|v| v.id == mine.id && v.items.len() == 1));
+    }
+
+    #[test]
+    fn old_build_link_gets_no_items() {
+        let (game, old, new1, new2) = (side("서브컴퓨터"), side("메인컴"), side("메인컴"), side("메인컴"));
+        connect(&game, "OLD", &old, false);
+        connect(&game, "NEW1", &new1, true);
+        connect(&game, "NEW2", &new2, true);
+        let list = |id: &str| PcEntry { pc_id: id.into(), name: id.into(), hotkey: String::new(), address: String::new() };
+        for s in [&game, &new1, &new2] {
+            s.sync.set_pcs(["GAME", "NEW1", "NEW2"].map(list).to_vec()); // OLD gets no PcList
+        }
+        copy_files(&game, &["main.txt"]);
+        view_with(&new2, 1);
+        copy_files(&new1, &["new.txt"]);
+        wait_for("relayed items", || new2.sync.list_view().filter(|v| v.owner.as_deref() == Some("NEW1") && v.known));
+        copy_files(&old, &["old.txt"]);
+        wait_for("the game PC has it", || offer_of(&game).filter(|o| o.first_name == "old.txt"));
+        thread::sleep(Duration::from_millis(300));
+        assert!(old.got.lock().unwrap().iter().any(|m| matches!(m, Message::FileListOffer { .. })));
+        assert!(!old.got.lock().unwrap().iter().any(|m| matches!(m, Message::FileListItems { .. } | Message::FileListRemove { .. })));
     }
 
     #[test]
