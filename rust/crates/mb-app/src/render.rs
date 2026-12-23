@@ -6,7 +6,8 @@ use crate::settings_view::{SettingsLive, ThemeChoice, View};
 use crate::tray_app;
 use crate::ui::{PasteConfirmWindow, Theme, TransferWindow, TrayMenu};
 use crate::windows_view;
-use mb_core::files::transfer::FileListOffer;
+use mb_core::files::transfer::{FileListOffer, ListView};
+use mb_core::protocol::messages::FileItem;
 use mb_core::config::{AppConfig, PcConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
 use mb_core::layout::monitor_info::{MonitorInfo, PlacedMonitor, Placement};
@@ -28,6 +29,7 @@ pub struct RenderOpts {
 
 const MENUS: [&str; 5] = ["connection", "hotkeys", "files", "this-pc", "layout"];
 const SIZE: (u32, u32) = (780, 660);
+const FILES_TALL: u32 = 1000;
 
 struct Offscreen(Rc<MinimalSoftwareWindow>);
 
@@ -111,6 +113,7 @@ fn sample(receiver: bool, opts: RenderOpts) -> (AppConfig, SettingsLive) {
         stream_deck_present: true,
         local_addresses: if receiver { "이 PC의 IP: 172.30.1.5 (메인컴 설정의 '연결할 PC'에 넣으세요)".into() } else { String::new() },
         version: "0.7.0".into(),
+        list: Box::new(|| Some(sample_list(3, false))),
         ..Default::default()
     };
     (cfg, live)
@@ -159,6 +162,13 @@ pub fn render_settings(dir: &Path, opts: RenderOpts) -> io::Result<Vec<PathBuf>>
                 draw(&window, &path)?;
                 out.push(path);
             }
+            // The 파일 page whole: its copied-file list sits below the first screen.
+            view.ui.set_page(2);
+            window.set_size(PhysicalSize::new(SIZE.0, FILES_TALL));
+            let path = dir.join(format!("settings-{}-{}-3-files-whole.png", if receiver { "receiver" } else { "host" }, if theme == ThemeChoice::Dark { "dark" } else { "light" }));
+            draw_sized(&window, &path, SIZE.0, FILES_TALL)?;
+            out.push(path);
+            window.set_size(PhysicalSize::new(SIZE.0, SIZE.1));
             view.ui.hide().map_err(|e| io::Error::other(e.to_string()))?;
         }
     }
@@ -212,18 +222,36 @@ fn sample_transfer() -> TransferProgress {
     }
 }
 
-/// `transfer-<dark|light>.png` (a running transfer), `transfer-idle-dark.png` and `transfer-failed-light.png`.
+/// A list 편집 PC copied: `n` items from three, repeated (a video, a long-named sound file, a folder), 1.2GB in all.
+pub(crate) fn sample_list(n: usize, locked: bool) -> ListView {
+    let item = |name: &str, bytes: i64, folder| FileItem { name: name.into(), bytes, folder };
+    let items = vec![
+        item("방송_오프닝_2026.mp4", 1_073_741_824, false),
+        item("배경음악_로파이_플레이리스트_2026년_12월_방송용_최종본_진짜최종.wav", 157_286_400, false),
+        item("썸네일 모음", 57_462_965, true),
+    ];
+    ListView { owner: Some("EDIT".into()), from_label: "편집 PC".into(), id: [7; 16], items: items.into_iter().cycle().take(n).collect(), more: 0, count: n as i32, total_bytes: 1_288_490_189, known: true, locked }
+}
+
+/// `transfer-<dark|light>.png` (a running transfer), `transfer-idle-dark.png`, `transfer-failed-light.png`, and with
+/// a copied-file list `transfer-<list|locked|old|many>-<dark|light>.png`.
 pub fn render_transfer(dir: &Path) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     offscreen()?;
     let mut failed = sample_transfer();
     failed.state = TransferState::Failed;
     let cases = [(true, "dark", Some(sample_transfer())), (false, "light", Some(sample_transfer())), (true, "idle-dark", None), (false, "failed-light", Some(failed))];
+    let mut many = sample_list(200, false);
+    (many.count, many.more) = (391, 191);
+    let old = ListView { known: false, items: Vec::new(), ..sample_list(3, false) };
+    let lists = [("list", None, sample_list(3, false)), ("locked", Some(sample_transfer()), sample_list(3, true)), ("old", None, old), ("many", None, many)];
     let mut out = Vec::new();
-    for (dark, name, p) in cases {
+    let with_lists = lists.into_iter().flat_map(|(n, p, l)| THEMES.map(|(dark, t)| (dark, format!("{n}-{t}"), p.clone(), Some(l.clone()))));
+    for (dark, name, p, list) in cases.into_iter().map(|(d, n, p)| (d, n.to_string(), p, None)).chain(with_lists) {
         let ui = TransferWindow::new().map_err(err)?;
         ui.global::<Theme>().set_dark(dark);
         windows_view::fill_transfer(&ui, p.as_ref(), None);
+        let _ = windows_view::wire_pending(&ui, move || list.clone(), |_, _, _| {});
         let path = dir.join(format!("transfer-{name}.png"));
         snap(&ui, 400, |u| u.get_natural_height(), &path)?;
         out.push(path);
@@ -333,7 +361,7 @@ mod tests {
         let keep = std::env::var_os("MB_RENDER_DIR");
         let dir = keep.clone().map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("mb-render-small-{}", std::process::id())));
         let t = render_transfer(&dir).unwrap();
-        assert_eq!(t.len(), 4);
+        assert_eq!(t.len(), 12);
         assert!(t.iter().all(|f| png_size(f).0 == 400 && png_size(f).1 > 100));
         let c = render_confirm(&dir).unwrap();
         assert!(c.iter().all(|f| png_size(f).0 == 420 && png_size(f).1 > 100));
@@ -354,8 +382,8 @@ mod tests {
         let keep = std::env::var_os("MB_RENDER_DIR");
         let dir = keep.clone().map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("mb-render-{}", std::process::id())));
         let files = render_settings(&dir, RenderOpts::default()).unwrap();
-        assert_eq!(files.len(), 24);
-        for f in &files {
+        assert_eq!(files.len(), 28);
+        for f in files.iter().filter(|f| !f.to_string_lossy().ends_with("-whole.png")) {
             let d = png::Decoder::new(io::BufReader::new(std::fs::File::open(f).unwrap()));
             let r = d.read_info().unwrap();
             assert_eq!((r.info().width, r.info().height), SIZE);

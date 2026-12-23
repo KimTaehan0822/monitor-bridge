@@ -6,6 +6,7 @@ import { Theme } from "theme.slint";
 import { Toggle, SettingRow, Segmented, NavItem, ConnectionMap, MapPc, PrimaryButton, SecondaryButton, TextField, HotkeyBox, Details } from "widgets.slint";
 import { LayoutCanvas, Tile } from "layout_canvas.slint";
 import { PcTable, PcRow, FoundPc } from "pc_table.slint";
+import { PendingList, PendingInfo } from "pending_list.slint";
 
 export { Theme, Tile, MapPc, PcRow, FoundPc }
 
@@ -96,6 +97,8 @@ export component SettingsWindow inherits Window {
     in property <string> add-note;
     in property <[MapPc]> map-pcs: [{ name: "서브컴퓨터", pc: 1, connected: false }];
 
+    in property <PendingInfo> pending; // the 파일 tab's copied-file list
+    callback remove-pending(int);
     callback changed();
     callback numbers-finished();
     callback save();
@@ -358,6 +361,22 @@ export component SettingsWindow inherits Window {
                                 }
                                 SettingRow {
                                     hint: import-hint;
+                                }
+                                Rectangle {
+                                    border-radius: 7px;
+                                    background: Theme.row;
+                                    border-width: 1px;
+                                    border-color: Theme.row-border;
+                                    PendingList {
+                                        padding: 12px;
+                                        summary: pending.summary;
+                                        note: pending.note;
+                                        rows: pending.rows;
+                                        more: pending.more;
+                                        can-remove: pending.can-remove;
+                                        max-rows: 0;
+                                        remove(i) => { root.remove-pending(i); }
+                                    }
                                 }
                             }
 

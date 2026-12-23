@@ -778,13 +778,19 @@ impl App {
     }
 
     fn show_transfer(&mut self) {
-        let (slot, cancel_slot) = (self.live.clone(), self.live.clone());
+        let (slot, cancel_slot, list_slot, remove_slot) = (self.live.clone(), self.live.clone(), self.live.clone(), self.live.clone());
         // Unfiltered (C# `_clipboard?.Progress`): a finished or failed result stays while the window is open.
         let me = self.clip().and_then(|c| c.own_label(&mb_win::monitors::computer_name()));
         windows_view::show_transfer(
             move || live(&slot).and_then(|l| l.clip.progress()),
             move || live(&cancel_slot).is_some_and(|l| l.clip.cancel_all()),
             me,
+            move || live(&list_slot).and_then(|l| l.clip.list_view()),
+            move |owner, id, i| {
+                if let Some(l) = live(&remove_slot) {
+                    l.clip.remove_item(owner, id, i);
+                }
+            },
         );
     }
 
@@ -916,7 +922,7 @@ impl App {
         });
         let clip = self.clip();
         let main_name = clip.as_ref().and_then(|c| c.main_name()).unwrap_or_else(|| "메인컴".into());
-        let (c1, c2, c3) = (clip.clone(), clip.clone(), clip);
+        let (c1, c2, c3, c4, c5) = (clip.clone(), clip.clone(), clip.clone(), clip.clone(), clip);
         let (vis, slot) = (self.visible.clone(), self.live.clone());
         let (h, h2) = (host.clone(), host.clone());
         let live_view = SettingsLive {
@@ -945,6 +951,12 @@ impl App {
             },
             version: BUILD.into(),
             main_name,
+            list: Box::new(move || c4.as_ref().and_then(|c| c.list_view())),
+            remove: Box::new(move |owner, id, i| {
+                if let Some(c) = &c5 {
+                    c.remove_item(owner, id, i);
+                }
+            }),
         };
         self.settings = settings_view::open(&self.cfg, live_view, |o| post(move |app| app.on_settings_closed(o)));
     }

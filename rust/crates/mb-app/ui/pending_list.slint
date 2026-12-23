@@ -1,0 +1,105 @@
+// The copied-but-not-yet-pasted file list (pending-file-list design, "화면"): a summary line, a note, one row per
+// item with a "빼기" button, and "외 N개". Used by the transfer window and the settings window's 파일 tab.
+import { Theme } from "theme.slint";
+
+export struct PendingRow { name: string, size: string, folder: bool }
+
+// What Rust (windows_view::pending_info) fills; an empty summary hides the list in the transfer window.
+export struct PendingInfo { summary: string, note: string, rows: [PendingRow], more: string, can-remove: bool }
+
+// Bordered, so it reads as a button in both themes; the text in the problem colour as it takes something away.
+component RemoveButton inherits Rectangle {
+    in property <string> label; // for screen readers
+    callback clicked();
+    height: 26px;
+    width: t.preferred-width + 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.problem : Theme.control-border;
+    background: ta.pressed ? Theme.problem.with-alpha(0.22) : ta.has-hover ? Theme.problem.with-alpha(0.12) : Theme.bg;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    t := Text {
+        text: "빼기";
+        font-size: 12px;
+        font-weight: 700;
+        color: Theme.problem;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Row inherits Rectangle {
+    in property <PendingRow> item;
+    in property <bool> can-remove;
+    callback remove();
+    height: 36px;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: stretch;
+        if item.folder: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                width: f.preferred-width + 10px;
+                border-radius: 4px;
+                background: Theme.selected;
+                f := Text { text: "폴더"; font-size: Theme.small; color: Theme.nav-text; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        Text {
+            text: item.name;
+            horizontal-stretch: 1;
+            min-width: 40px;
+            color: Theme.text;
+            font-size: Theme.body;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        Text { text: item.size; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+        if can-remove: VerticalLayout {
+            alignment: center;
+            RemoveButton { label: "빼기: " + item.name; clicked => { root.remove(); } }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}
+
+export component PendingList inherits VerticalLayout {
+    in property <string> summary;
+    in property <string> note;
+    in property <[PendingRow]> rows;
+    in property <string> more;
+    in property <bool> can-remove;
+    // Rows shown before the list scrolls inside itself; 0 = no limit (the page around it scrolls).
+    in property <int> max-rows;
+    callback remove(int);
+    property <length> row-height: 36px;
+    spacing: 4px;
+    Text { text: summary; color: Theme.text; font-size: Theme.body; font-weight: 700; wrap: word-wrap; }
+    if note != "": Text { text: note; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+    if max-rows > 0 && rows.length > max-rows: Flickable {
+        height: (max-rows + 0.5) * row-height; // half a row more shows the list goes on
+        content-height: rows.length * row-height;
+        for r[i] in rows: Row {
+            y: i * row-height;
+            width: parent.width;
+            item: r;
+            can-remove: root.can-remove;
+            remove => { root.remove(i); }
+        }
+    }
+    if max-rows <= 0 || rows.length <= max-rows: VerticalLayout {
+        for r[i] in rows: Row {
+            item: r;
+            can-remove: root.can-remove;
+            remove => { root.remove(i); }
+        }
+    }
+    if more != "": Text { text: more; color: Theme.muted; font-size: 12px; }
+}

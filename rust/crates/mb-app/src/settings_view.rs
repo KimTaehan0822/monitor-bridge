@@ -3,6 +3,7 @@
 
 use crate::host::PcStatus;
 use crate::ui::{FoundPc, MapPc, PcRow, SettingsWindow, Theme, Tile};
+use crate::windows_view::{ListFn, PendingShown, RemoveFn};
 use mb_core::config::app_config::PORT_TOO_HIGH;
 use mb_core::config::{validate_pcs, AppConfig, Hotkey, PcConfig, Role};
 use mb_core::files::progress::{TransferProgress, TransferState};
@@ -20,6 +21,7 @@ pub const MAX_FILE_LIMIT_MB: i32 = 100_000;
 pub const MAX_SPEED_MBPS: i32 = 1_000;
 const FULL: &str = "메인컴 말고 3대까지 연결할 수 있어요.";
 const NOT_FOUND: &str = "찾지 못했어요. 수신 PC에서 Monitor Bridge가 켜져 있는지 확인하고 주소를 직접 넣어 주세요.";
+const NO_PENDING: &str = "복사한 파일이 없어요. 파일을 복사(Ctrl+C)하면 여기에 보여요.";
 const FIND_WAIT: Duration = Duration::from_millis(1500);
 
 /// Each PC of the game PC's table: address, how it is doing, pc_id once seen (`HostService::pc_statuses`).
@@ -84,6 +86,9 @@ pub struct SettingsLive {
     pub version: String,
     /// A receiver: the main PC's name from its PC list ("메인컴" until it has one).
     pub main_name: String,
+    /// The copied-file list for the 파일 tab (`ClipboardSync::list_view`) and its 빼기 (`remove_item`).
+    pub list: Box<ListFn>,
+    pub remove: Box<RemoveFn>,
 }
 
 impl Default for SettingsLive {
@@ -106,6 +111,8 @@ impl Default for SettingsLive {
             local_addresses: String::new(),
             version: String::new(),
             main_name: "메인컴".into(),
+            list: Box::new(|| None),
+            remove: Box::new(|_, _, _| {}),
         }
     }
 }
@@ -404,6 +411,8 @@ struct Settings {
     finding: bool,
     /// A PC row's hotkey box message while it waits for a usable key.
     pc_msg: Option<(usize, String)>,
+    /// The 파일 tab's copied-file list as last shown.
+    pending: PendingShown,
 }
 
 /// Host part (lower case) and port of an address, as the game PC dials it.
@@ -448,7 +457,7 @@ impl Settings {
         };
         let canvas = live.layout.as_ref().map(|l| Canvas::new(l, &live.host_pc_id, &who, &live.away));
         let original_placements = canvas.as_ref().map(|c| c.placements()).unwrap_or_default();
-        Settings { source: cfg.clone(), original: form.clone(), form, canvas, original_placements, found: None, finding: false, pc_msg: None }
+        Settings { source: cfg.clone(), original: form.clone(), form, canvas, original_placements, found: None, finding: false, pc_msg: None, pending: PendingShown::default() }
     }
 
     fn set_key(&mut self, which: i32, key: String) {
@@ -828,6 +837,9 @@ fn refresh_live(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     let statuses = (live.pc_statuses)();
     sync_rows(ui, st.rows(&statuses));
     ui.set_map_pcs(ModelRc::new(VecModel::from(st.map_pcs(&statuses))));
+    if let Some(p) = st.pending.refresh(&*live.list, NO_PENDING) {
+        ui.set_pending(p);
+    }
 }
 
 impl View {
@@ -868,6 +880,13 @@ impl View {
             let mut st = s.borrow_mut();
             read_form(&ui, &mut st.form);
             refresh(&ui, &st, &l);
+        });
+        let (w, s, l) = (ui.as_weak(), state.clone(), live.clone());
+        ui.on_remove_pending(move |i| {
+            let ui = w.unwrap();
+            let st = s.borrow();
+            st.pending.remove(i, &*l.remove);
+            refresh_live(&ui, &st, &l);
         });
         let w = ui.as_weak();
         let (s, l) = (state.clone(), live.clone());
@@ -1643,6 +1662,28 @@ mod tests {
         assert_eq!(pretty("Ctrl+Alt+Oem3"), "Ctrl+Alt+`");
         assert_eq!(pretty("Scroll"), "Scroll Lock");
         assert_eq!(pretty("Shift+D1"), "Shift+1");
+    }
+
+    #[test]
+    fn file_tab_shows_the_list_and_remove_calls_back() {
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let g = got.clone();
+        let live = SettingsLive {
+            list: Box::new(|| Some(crate::render::sample_list(2, false))),
+            remove: Box::new(move |owner, id, i| g.borrow_mut().push((owner.map(String::from), id, i))),
+            ..Default::default()
+        };
+        let v = view(&cfg(), live);
+        let p = v.ui.get_pending();
+        assert_eq!(p.rows.row_count(), 2);
+        assert_eq!(p.summary, "편집 PC에서 복사함 · 2개 · 1.2GB");
+        assert!(p.can_remove);
+        v.ui.invoke_remove_pending(1);
+        assert_eq!(*got.borrow(), [(Some("EDIT".to_string()), [7u8; 16], 1)]);
+        // Nothing copied: the tab says how to fill it.
+        let v = view(&cfg(), SettingsLive::default());
+        assert_eq!(v.ui.get_pending().summary, "복사한 파일이 없어요. 파일을 복사(Ctrl+C)하면 여기에 보여요.");
+        assert_eq!(v.ui.get_pending().rows.row_count(), 0);
     }
 
     #[test]

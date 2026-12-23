@@ -2,10 +2,11 @@
 //! thread. Opened only by the person (tray click, notice click, Explorer paste), never by themselves: the game PC's
 //! screen is broadcast.
 
-use crate::ui::{PasteConfirmWindow, Theme, TransferWindow};
+use crate::ui::{PasteConfirmWindow, PendingInfo, PendingRow, Theme, TransferWindow};
 use mb_core::files::progress::{TransferProgress, TransferState};
-use mb_core::files::transfer::FileListOffer;
-use slint::{ComponentHandle, PhysicalPosition};
+use mb_core::files::transfer::{FileListOffer, ListView};
+use mb_core::protocol::messages::Guid16;
+use slint::{ComponentHandle, ModelRc, PhysicalPosition, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::mpsc;
@@ -123,8 +124,83 @@ pub(crate) fn fill_transfer(ui: &TransferWindow, p: Option<&TransferProgress>, m
     ui.set_can_cancel(p.state == TransferState::Running);
 }
 
+/// The copied-file list as a window shows it; `empty` is the summary when nothing waits ("" hides the list).
+pub(crate) fn pending_info(v: Option<&ListView>, empty: &str) -> PendingInfo {
+    let Some(v) = v.filter(|v| v.count > 0) else {
+        return PendingInfo { summary: empty.into(), ..Default::default() };
+    };
+    let note = match () {
+        _ if !v.known => "예전 버전 PC가 복사해서 목록을 볼 수 없어요. 개수와 크기만 보여요.",
+        _ if v.locked => "전송 중이라 뺄 수 없어요",
+        _ => "",
+    };
+    let rows: Vec<PendingRow> = v.items.iter().map(|i| PendingRow { name: i.name.as_str().into(), size: TransferProgress::size(i.bytes).into(), folder: i.folder }).collect();
+    PendingInfo {
+        summary: format!("{}에서 복사함 · {}개 · {}", v.from_label, v.count, TransferProgress::size(v.total_bytes)).into(),
+        note: note.into(),
+        rows: ModelRc::new(VecModel::from(rows)),
+        more: if v.more > 0 { format!("외 {}개", v.more).into() } else { Default::default() },
+        can_remove: !v.locked,
+    }
+}
+
+pub(crate) type ListFn = dyn Fn() -> Option<ListView>;
+pub(crate) type RemoveFn = dyn Fn(Option<&str>, Guid16, i32);
+
+/// The list a window last showed, so the 1 s refresh rebuilds rows only when it changed (keeps scroll and hover)
+/// and 빼기 names the list the person saw.
+#[derive(Default)]
+pub(crate) struct PendingShown(RefCell<Option<Option<ListView>>>);
+
+impl PendingShown {
+    /// The new contents when the list changed since the last call.
+    pub(crate) fn refresh(&self, list: &ListFn, empty: &str) -> Option<PendingInfo> {
+        let v = list().filter(|v| v.count > 0);
+        if self.0.borrow().as_ref() == Some(&v) {
+            return None;
+        }
+        let info = pending_info(v.as_ref(), empty);
+        *self.0.borrow_mut() = Some(v);
+        Some(info)
+    }
+
+    /// 빼기 on row `i` of the shown list; nothing while it is being sent.
+    pub(crate) fn remove(&self, i: i32, remove: &RemoveFn) {
+        let shown = self.0.borrow().clone().flatten();
+        if let Some(v) = shown.filter(|v| !v.locked) {
+            remove(v.owner.as_deref(), v.id, i);
+        }
+    }
+}
+
+/// Fills the transfer window's list and hooks its 빼기; returns the refill the 1 s timer calls.
+pub(crate) fn wire_pending(ui: &TransferWindow, list: impl Fn() -> Option<ListView> + 'static, remove: impl Fn(Option<&str>, Guid16, i32) + 'static) -> impl Fn(&TransferWindow) {
+    let shown = std::rc::Rc::new(PendingShown::default());
+    let s = shown.clone();
+    let fill = std::rc::Rc::new(move |ui: &TransferWindow| {
+        if let Some(p) = s.refresh(&list, "") {
+            ui.set_pending(p);
+        }
+    });
+    fill(ui);
+    let (w, f) = (ui.as_weak(), fill.clone());
+    ui.on_remove_pending(move |i| {
+        shown.remove(i, &remove);
+        if let Some(ui) = w.upgrade() {
+            f(&ui);
+        }
+    });
+    move |ui| fill(ui)
+}
+
 /// Opens the transfer window near the tray, or brings the open one forward (C# `TransferWindow.ShowOrFocus`).
-pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, cancel: impl Fn() -> bool + 'static, me: Option<String>) {
+pub fn show_transfer(
+    progress: impl Fn() -> Option<TransferProgress> + 'static,
+    cancel: impl Fn() -> bool + 'static,
+    me: Option<String>,
+    list: impl Fn() -> Option<ListView> + 'static,
+    remove: impl Fn(Option<&str>, Guid16, i32) + 'static,
+) {
     let open = TRANSFER.with(|t| t.borrow().as_ref().and_then(|(ui, _)| hwnd(ui.window())));
     if let Some(h) = open {
         mb_win::tray::bring_to_front(h);
@@ -138,6 +214,7 @@ pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, 
     let progress = std::rc::Rc::new(progress);
     let me = std::rc::Rc::new(me);
     fill_transfer(&ui, progress().as_ref(), me.as_deref());
+    let fill_list = wire_pending(&ui, list, remove);
     let (w, p, m) = (ui.as_weak(), progress.clone(), me.clone());
     ui.on_cancel(move || {
         cancel();
@@ -156,6 +233,7 @@ pub fn show_transfer(progress: impl Fn() -> Option<TransferProgress> + 'static, 
     timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
         if let Some(ui) = w.upgrade() {
             fill_transfer(&ui, progress().as_ref(), me.as_deref());
+            fill_list(&ui);
         }
     });
     let (cx, cy) = mb_win::tray::cursor_pos();
@@ -247,7 +325,7 @@ fn open_paste(peer: &str, offer: &FileListOffer, folder: &Path, tx: mpsc::Sender
 
 /// `--preview-windows`: the transfer window and a paste question (answer ignored), as the tray opens them.
 pub(crate) fn preview(offer: &FileListOffer, folder: &Path) {
-    show_transfer(|| None, || false, None);
+    show_transfer(|| None, || false, None, || None, |_, _, _| {});
     let (tx, _rx) = mpsc::channel();
     open_paste("서브컴퓨터", offer, folder, tx);
 }
@@ -261,6 +339,7 @@ pub fn ripple_at(x: i32, y: i32) {
 mod tests {
     use super::*;
     use mb_core::files::progress::TransferState;
+    use slint::Model;
 
     fn route(p: &TransferProgress, me: Option<&str>) -> (String, String, bool) {
         crate::render::offscreen().unwrap();
@@ -278,5 +357,38 @@ mod tests {
         // Three: the other PC's name and this PC's.
         assert_eq!(route(&p(false, "편집 PC"), Some("채팅 PC")), ("편집 PC".into(), "채팅 PC".into(), false));
         assert_eq!(route(&p(true, "편집 PC"), Some("메인컴")), ("메인컴".into(), "편집 PC".into(), true));
+    }
+
+    #[test]
+    fn transfer_window_lists_pending_files_and_removes() {
+        crate::render::offscreen().unwrap();
+        let ui = TransferWindow::new().unwrap();
+        let got = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let g = got.clone();
+        let shown = std::rc::Rc::new(RefCell::new(Some(crate::render::sample_list(3, false))));
+        let s = shown.clone();
+        let fill = wire_pending(&ui, move || s.borrow().clone(), move |owner, id, i| g.borrow_mut().push((owner.map(String::from), id, i)));
+        let p = ui.get_pending();
+        assert_eq!(p.rows.row_count(), 3);
+        assert_eq!(p.rows.row_data(0).unwrap().name, "방송_오프닝_2026.mp4");
+        assert!(p.rows.row_data(2).unwrap().folder);
+        ui.invoke_remove_pending(2);
+        assert_eq!(*got.borrow(), [(Some("EDIT".to_string()), [7u8; 16], 2)]);
+        // Being sent: no 빼기, and a click that slipped through is ignored.
+        shown.borrow_mut().as_mut().unwrap().locked = true;
+        fill(&ui);
+        assert!(!ui.get_pending().can_remove);
+        assert_eq!(ui.get_pending().note, "전송 중이라 뺄 수 없어요");
+        ui.invoke_remove_pending(0);
+        assert_eq!(got.borrow().len(), 1);
+        // An old build copied: counts only.
+        *shown.borrow_mut() = Some(ListView { known: false, items: Vec::new(), ..crate::render::sample_list(3, false) });
+        fill(&ui);
+        assert_eq!(ui.get_pending().note, "예전 버전 PC가 복사해서 목록을 볼 수 없어요. 개수와 크기만 보여요.");
+        assert_eq!(ui.get_pending().rows.row_count(), 0);
+        // Nothing copied: the list is hidden and the status line stays as it was.
+        *shown.borrow_mut() = None;
+        fill(&ui);
+        assert_eq!(ui.get_pending().summary, "");
     }
 }

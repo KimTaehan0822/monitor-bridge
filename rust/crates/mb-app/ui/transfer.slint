@@ -2,6 +2,7 @@
 // as colour chips, the file, a bar, the status line, 닫기 and 전송 취소. Rust (windows_view.rs) fills it once a second.
 import { Theme } from "theme.slint";
 import { SecondaryButton } from "widgets.slint";
+import { PendingList, PendingInfo } from "pending_list.slint";
 
 export component PcChip inherits Rectangle {
     in property <string> name;
@@ -42,8 +43,11 @@ export component TransferWindow inherits Window {
     in property <string> status;
     in property <int> status-kind; // 0 normal, 1 done, 2 failed or cancelled
     in property <bool> can-cancel;
+    // Copied files not yet pasted (empty summary: none, the status line above says what to do).
+    in property <PendingInfo> pending;
     callback close-window();
     callback cancel();
+    callback remove-pending(int);
 
     keys := FocusScope {
         key-pressed(e) => {
@@ -94,6 +98,20 @@ export component TransferWindow inherits Window {
             font-size: 12px;
             wrap: word-wrap;
             color: status-kind == 2 ? Theme.problem : status-kind == 1 ? Theme.ok : Theme.muted;
+        }
+        if pending.summary != "": VerticalLayout {
+            padding-top: 14px;
+            spacing: 10px;
+            Rectangle { height: 1px; background: Theme.border; }
+            PendingList {
+                summary: pending.summary;
+                note: pending.note;
+                rows: pending.rows;
+                more: pending.more;
+                can-remove: pending.can-remove;
+                max-rows: 6;
+                remove(i) => { root.remove-pending(i); }
+            }
         }
         HorizontalLayout {
             alignment: end;
