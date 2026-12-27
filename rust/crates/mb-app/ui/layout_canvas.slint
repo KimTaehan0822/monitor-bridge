@@ -12,6 +12,7 @@ export struct Tile {
     pc: int, // colour: 0 the game PC, 1..3 the receiving PCs in table order
     offline: bool, // its PC is away: dashed and faint, at its last spot
     bad: bool, // overlaps another monitor
+    selected: bool, // the arrow keys move it
 }
 
 // A dashed edge around its parent (Slint has no dashed border).
@@ -32,18 +33,25 @@ export component LayoutCanvas inherits Rectangle {
     in property <int> min-y;
     in property <int> max-x;
     in property <int> max-y;
+    // Rust moves the view: 1 = everything fits, and the virtual point in the middle.
+    in property <float> zoom: 1;
+    in property <float> center-x;
+    in property <float> center-y;
     in property <string> empty-hint;
     // Pointer in canvas pixels plus the current fit, so Rust can hit-test and convert.
     callback press(float, float, float, float, float);
-    callback drag(float, float);
+    callback drag(float, float, bool); // false: Alt is held, no snapping
     callback release();
+    callback wheel(float, float, float, float, float, float); // delta, then as press
+    callback double-click();
+    callback nudge(int, int); // arrow keys, virtual pixels
 
     // Leave room around the monitors so one can be dragged to any side (C# pad 0.35).
     property <float> span-w: max(1, (max-x - min-x) * 1.7);
     property <float> span-h: max(1, (max-y - min-y) * 1.7);
-    property <float> scale: min(root.width / 1px / span-w, root.height / 1px / span-h);
-    property <float> ox: root.width / 1px / 2 - (min-x + (max-x - min-x) / 2) * scale;
-    property <float> oy: root.height / 1px / 2 - (min-y + (max-y - min-y) / 2) * scale;
+    property <float> scale: min(root.width / 1px / span-w, root.height / 1px / span-h) * zoom;
+    property <float> ox: root.width / 1px / 2 - center-x * scale;
+    property <float> oy: root.height / 1px / 2 - center-y * scale;
 
     background: Theme.row;
     border-radius: 8px;
@@ -51,16 +59,37 @@ export component LayoutCanvas inherits Rectangle {
     border-color: Theme.border;
     clip: true;
 
+    // Focused by a press on the canvas; keys it does not use (Esc, Enter) go on to the window.
+    fs := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            let step = e.modifiers.shift ? 10 : 1;
+            if (e.text == Key.LeftArrow) { root.nudge(-step, 0); return accept; }
+            if (e.text == Key.RightArrow) { root.nudge(step, 0); return accept; }
+            if (e.text == Key.UpArrow) { root.nudge(0, -step); return accept; }
+            if (e.text == Key.DownArrow) { root.nudge(0, step); return accept; }
+            reject
+        }
+    }
+
     ta := TouchArea {
         mouse-cursor: self.pressed ? move : default;
         pointer-event(e) => {
             if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                fs.focus();
                 root.press(self.mouse-x / 1px, self.mouse-y / 1px, scale, ox, oy);
             } else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
                 root.release();
+            } else if (e.kind == PointerEventKind.move && self.pressed) {
+                root.drag(self.mouse-x / 1px, self.mouse-y / 1px, !e.modifiers.alt);
             }
         }
-        moved => { root.drag(self.mouse-x / 1px, self.mouse-y / 1px); }
+        scroll-event(e) => {
+            root.wheel(e.delta-y / 1px, self.mouse-x / 1px, self.mouse-y / 1px, scale, ox, oy);
+            accept
+        }
+        double-clicked => { root.double-click(); }
     }
 
     for t in tiles: Rectangle {
@@ -69,10 +98,10 @@ export component LayoutCanvas inherits Rectangle {
         width: t.w * scale * 1px;
         height: t.h * scale * 1px;
         border-radius: 5px;
-        border-width: t.bad ? 3px : t.offline ? 0px : 2px;
-        border-color: t.bad ? Theme.problem : Theme.pc-color(t.pc);
-        background: Theme.pc-color(t.pc).with-alpha(t.offline ? 0.06 : 0.18);
-        if t.offline && !t.bad: Dashes { dash-color: Theme.pc-color(t.pc); }
+        border-width: t.bad || t.selected ? 3px : t.offline ? 0px : 2px;
+        border-color: t.bad ? Theme.problem : t.selected ? Theme.text : Theme.pc-color(t.pc);
+        background: Theme.pc-color(t.pc).with-alpha(t.selected ? 0.32 : t.offline ? 0.06 : 0.18);
+        if t.offline && !t.bad && !t.selected: Dashes { dash-color: Theme.pc-color(t.pc); }
         VerticalLayout {
             alignment: center;
             spacing: 2px;

@@ -93,6 +93,10 @@ export component SettingsWindow inherits Window {
     in property <int> min-y;
     in property <int> max-x;
     in property <int> max-y;
+    in property <float> zoom: 1;
+    in property <float> center-x;
+    in property <float> center-y;
+    in property <string> layout-position; // the selected monitor's spot; empty = none selected
     in property <string> empty-hint;
     // The PC table (game PC) and the connection map.
     in property <[PcRow]> pc-rows;
@@ -116,8 +120,11 @@ export component SettingsWindow inherits Window {
     callback hotkey-clear(int);
     callback capturing(bool);
     callback canvas-press(float, float, float, float, float);
-    callback canvas-drag(float, float);
+    callback canvas-drag(float, float, bool);
     callback canvas-release();
+    callback canvas-wheel(float, float, float, float, float, float);
+    callback canvas-double-click();
+    callback canvas-nudge(int, int);
     callback pc-edited(int, string, string); // row, name, address
     callback pc-add();
     callback pc-remove(int);
@@ -537,7 +544,7 @@ export component SettingsWindow inherits Window {
                         PageTitle { text: "모니터 배치"; }
                         if show-receiver: Note { text: receiver-only; }
                         if show-receiver: Rectangle { vertical-stretch: 1; }
-                        if show-host: Note { text: "모니터를 책상 위 순서대로 끌어다 놓으세요"; }
+                        if show-host: Note { text: "모니터를 책상 위 순서대로 끌어서 옮기고, 방향키로 1픽셀씩 맞춰요. 휠로 확대해요."; }
                         if show-host: LayoutCanvas {
                             vertical-stretch: 1;
                             tiles: root.tiles;
@@ -545,10 +552,19 @@ export component SettingsWindow inherits Window {
                             min-y: root.min-y;
                             max-x: root.max-x;
                             max-y: root.max-y;
+                            zoom: root.zoom;
+                            center-x: root.center-x;
+                            center-y: root.center-y;
                             empty-hint: root.empty-hint;
                             press(x, y, s, ox, oy) => { root.canvas-press(x, y, s, ox, oy); }
-                            drag(x, y) => { root.canvas-drag(x, y); }
+                            drag(x, y, snap) => { root.canvas-drag(x, y, snap); }
                             release => { root.canvas-release(); }
+                            wheel(d, x, y, s, ox, oy) => { root.canvas-wheel(d, x, y, s, ox, oy); }
+                            double-click => { root.canvas-double-click(); }
+                            nudge(dx, dy) => { root.canvas-nudge(dx, dy); }
+                        }
+                        if show-host: Note {
+                            text: layout-position != "" ? layout-position : "Shift+방향키는 10픽셀, Alt를 누르고 끌면 달라붙지 않아요. 빈 곳을 두 번 누르면 전체 보기예요.";
                         }
                     }
                 }

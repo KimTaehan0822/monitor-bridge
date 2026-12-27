@@ -298,15 +298,25 @@ impl Item {
     }
 }
 
-/// Layout editor state (C# `LayoutCanvas`): drag, snap, overlap.
+/// Layout editor state (C# `LayoutCanvas`): selection, drag, snap, overlap, and the part of the desk in view.
 struct Canvas {
     items: Vec<Item>,
+    /// Last monitor pressed: the arrow keys move it.
+    selected: Option<usize>,
     /// (item, pointer at press, item position at press, scale)
     drag: Option<(usize, (f32, f32), (i32, i32), f32)>,
+    /// (pointer at press, center at press, scale)
+    pan: Option<((f32, f32), (f32, f32), f32)>,
     bounds: (i32, i32, i32, i32),
+    /// 1 = the whole desk (`bounds`) in view.
+    zoom: f32,
+    /// Desk point in the middle of the view.
+    center: (f32, f32),
 }
 
 impl Canvas {
+    const MAX_ZOOM: f32 = 20.0;
+
     /// `who`: a receiving PC's name and colour by pc_id. `away`: monitors of PCs that left, drawn after the others.
     fn new(layout: &VirtualLayout, host_pc_id: &str, who: &dyn Fn(&str) -> (String, i32), away: &[PlacedMonitor]) -> Canvas {
         let mut groups: Vec<(String, bool, Vec<&PlacedMonitor>)> = Vec::new();
@@ -325,10 +335,28 @@ impl Canvas {
                 items.push(Item { info: m.info.clone(), label: format!("{name} {}", n + 1), x: m.x, y: m.y, pc, offline });
             }
         }
-        let mut c = Canvas { items, drag: None, bounds: (0, 0, 1, 1) };
-        // shortcut: fitted once at open; C# also refits on resize. Refit there if monitors get dragged off view.
-        c.bounds = c.fit();
+        let mut c = Canvas { items, selected: None, drag: None, pan: None, bounds: (0, 0, 1, 1), zoom: 1.0, center: (0.0, 0.0) };
+        c.show_all();
         c
+    }
+
+    fn show_all(&mut self) {
+        self.bounds = self.fit();
+        let (x0, y0, x1, y1) = self.bounds;
+        self.zoom = 1.0;
+        self.center = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+    }
+
+    /// Zooms around the pointer. `delta`: 60 per wheel notch, up = closer. All the way out shows the whole desk again.
+    fn wheel(&mut self, delta: f32, mx: f32, my: f32, scale: f32, ox: f32, oy: f32) {
+        let zoom = (self.zoom * 1.25f32.powf(delta / 60.0)).min(Self::MAX_ZOOM);
+        if zoom <= 1.0 {
+            return self.show_all();
+        }
+        let k = self.zoom / zoom;
+        let (vx, vy) = ((mx - ox) / scale, (my - oy) / scale);
+        self.center = (vx + (self.center.0 - vx) * k, vy + (self.center.1 - vy) * k);
+        self.zoom = zoom;
     }
 
     fn fit(&self) -> (i32, i32, i32, i32) {
@@ -353,40 +381,62 @@ impl Canvas {
 
     fn press(&mut self, mx: f32, my: f32, scale: f32, ox: f32, oy: f32) {
         let (vx, vy) = ((mx - ox) / scale, (my - oy) / scale);
-        let hit = self.items.iter().rposition(|i| {
-            vx >= i.x as f32 && vx < (i.x + i.info.width) as f32 && vy >= i.y as f32 && vy < (i.y + i.info.height) as f32
-        });
-        self.drag = hit.map(|i| (i, (mx, my), (self.items[i].x, self.items[i].y), scale));
+        let on = |i: &Item| vx >= i.x as f32 && vx < (i.x + i.info.width) as f32 && vy >= i.y as f32 && vy < (i.y + i.info.height) as f32;
+        // The selected monitor is drawn on top, so it is hit first.
+        self.selected = self.selected.filter(|i| on(&self.items[*i])).or_else(|| self.items.iter().rposition(on));
+        self.drag = self.selected.map(|i| (i, (mx, my), (self.items[i].x, self.items[i].y), scale));
+        self.pan = self.selected.is_none().then_some(((mx, my), self.center, scale));
     }
 
-    fn drag_to(&mut self, mx: f32, my: f32) -> bool {
+    /// Moves the pressed monitor, or the view when the press was on the empty desk.
+    fn drag_to(&mut self, mx: f32, my: f32, snap: bool) -> bool {
+        if let Some(((px, py), (cx, cy), scale)) = self.pan {
+            self.center = (cx - (mx - px) / scale, cy - (my - py) / scale);
+            return true;
+        }
         let Some((i, (px, py), (sx, sy), scale)) = self.drag else { return false };
-        let x = sx + ((mx - px) / scale).round() as i32;
-        let y = sy + ((my - py) / scale).round() as i32;
-        let others: Vec<PlacedMonitor> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, o)| PlacedMonitor { info: o.info.clone(), x: o.x, y: o.y })
-            .collect();
-        let it = &self.items[i];
-        // Snap distance is ~8 screen pixels whatever the zoom.
-        let (x, y) = VirtualLayout::snap(x, y, it.info.width, it.info.height, &others, (8.0 / scale) as i32);
+        let mut x = sx + ((mx - px) / scale).round() as i32;
+        let mut y = sy + ((my - py) / scale).round() as i32;
+        if snap {
+            let others: Vec<PlacedMonitor> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, o)| PlacedMonitor { info: o.info.clone(), x: o.x, y: o.y })
+                .collect();
+            let it = &self.items[i];
+            // Snap distance is ~8 screen pixels whatever the zoom.
+            (x, y) = VirtualLayout::snap(x, y, it.info.width, it.info.height, &others, (8.0 / scale) as i32);
+        }
         self.items[i].x = x;
         self.items[i].y = y;
         true
     }
 
+    /// True if a monitor was being moved.
     fn release(&mut self) -> bool {
+        self.pan = None;
         self.drag.take().is_some()
     }
 
-    /// Drawing order puts the dragged monitor on top.
+    /// Arrow keys: exact pixels, no snapping. False if nothing is selected.
+    fn nudge(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(i) = self.selected else { return false };
+        self.items[i].x += dx;
+        self.items[i].y += dy;
+        true
+    }
+
+    /// Where the selected monitor is; empty if none.
+    fn position(&self) -> String {
+        self.selected.map(|i| &self.items[i]).map_or(String::new(), |i| format!("{} · 가로 {} · 세로 {}", i.label, i.x, i.y))
+    }
+
+    /// Drawing order puts the selected monitor on top.
     fn tiles(&self) -> Vec<Tile> {
-        let dragged = self.drag.map(|d| d.0);
-        let mut order: Vec<usize> = (0..self.items.len()).filter(|i| Some(*i) != dragged).collect();
-        order.extend(dragged);
+        let mut order: Vec<usize> = (0..self.items.len()).filter(|i| Some(*i) != self.selected).collect();
+        order.extend(self.selected);
         order
             .into_iter()
             .map(|i| {
@@ -401,6 +451,7 @@ impl Canvas {
                     pc: it.pc,
                     offline: it.offline,
                     bad: self.overlaps(i),
+                    selected: Some(i) == self.selected,
                 }
             })
             .collect()
@@ -809,6 +860,19 @@ fn apply_theme(ui: &SettingsWindow, dark: bool) {
     }
 }
 
+fn show_canvas(ui: &SettingsWindow, c: &Canvas) {
+    ui.set_tiles(ModelRc::new(VecModel::from(c.tiles())));
+    ui.set_layout_position(c.position().into());
+    let (x0, y0, x1, y1) = c.bounds;
+    ui.set_min_x(x0);
+    ui.set_min_y(y0);
+    ui.set_max_x(x1);
+    ui.set_max_y(y1);
+    ui.set_zoom(c.zoom);
+    ui.set_center_x(c.center.0);
+    ui.set_center_y(c.center.1);
+}
+
 /// Everything shown that follows from the state (problem, warnings, visibility, keys, layout).
 fn refresh(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     let v = st.visible();
@@ -821,7 +885,7 @@ fn refresh(ui: &SettingsWindow, st: &Settings, live: &SettingsLive) {
     ui.set_dirty(st.dirty());
     ui.set_admin_text(if live.is_admin { String::new() } else { mb_win::admin::settings(if st.form.host { Role::Host } else { Role::Receiver }) }.into());
     if let Some(c) = &st.canvas {
-        ui.set_tiles(ModelRc::new(VecModel::from(c.tiles())));
+        show_canvas(ui, c);
     }
     ui.set_can_add(st.form.pcs.len() < AppConfig::MAX_PCS);
     ui.set_add_note(st.add_note().into());
@@ -883,13 +947,6 @@ impl View {
             ui.set_main_name(live.main_name.as_str().into());
             ui.set_import_hint(import_hint().into());
             ui.set_version_text(format!("버전 {}", live.version).into());
-            if let Some(c) = &st.canvas {
-                let (a, b, x, y) = c.bounds;
-                ui.set_min_x(a);
-                ui.set_min_y(b);
-                ui.set_max_x(x);
-                ui.set_max_y(y);
-            }
             ui.set_empty_hint(match () {
                 _ if (live.connected)() => "",
                 _ if cfg.pcs.len() >= 2 => "PC와 연결되면 그 PC의 모니터도 여기에 나타나요.",
@@ -1037,16 +1094,43 @@ impl View {
             let mut st = s.borrow_mut();
             if let Some(c) = &mut st.canvas {
                 c.press(x, y, scale, ox, oy);
-                w.unwrap().set_tiles(ModelRc::new(VecModel::from(c.tiles())));
+                show_canvas(&w.unwrap(), c);
             }
         });
         let w = ui.as_weak();
         let s = state.clone();
-        ui.on_canvas_drag(move |x, y| {
+        ui.on_canvas_drag(move |x, y, snap| {
             let mut st = s.borrow_mut();
-            if let Some(c) = st.canvas.as_mut().filter(|c| c.drag.is_some()) {
-                c.drag_to(x, y);
-                w.unwrap().set_tiles(ModelRc::new(VecModel::from(c.tiles())));
+            if let Some(c) = &mut st.canvas {
+                if c.drag_to(x, y, snap) {
+                    show_canvas(&w.unwrap(), c);
+                }
+            }
+        });
+        let w = ui.as_weak();
+        let s = state.clone();
+        ui.on_canvas_wheel(move |delta, x, y, scale, ox, oy| {
+            let mut st = s.borrow_mut();
+            if let Some(c) = &mut st.canvas {
+                c.wheel(delta, x, y, scale, ox, oy);
+                show_canvas(&w.unwrap(), c);
+            }
+        });
+        let w = ui.as_weak();
+        let s = state.clone();
+        ui.on_canvas_double_click(move || {
+            let mut st = s.borrow_mut();
+            if let Some(c) = st.canvas.as_mut().filter(|c| c.selected.is_none()) {
+                c.show_all();
+                show_canvas(&w.unwrap(), c);
+            }
+        });
+        let w = ui.as_weak();
+        let (s, l) = (state.clone(), live.clone());
+        ui.on_canvas_nudge(move |dx, dy| {
+            let moved = s.borrow_mut().canvas.as_mut().is_some_and(|c| c.nudge(dx, dy));
+            if moved {
+                refresh(&w.unwrap(), &s.borrow(), &l);
             }
         });
         let w = ui.as_weak();
@@ -1445,7 +1529,7 @@ mod tests {
         c.press(10.0, 100.0, 1.0, 0.0, 0.0); // above 서브컴퓨터 1 (it starts at y 180): nothing to drag
         assert!(c.drag.is_none());
         c.press(10.0, 200.0, 1.0, 0.0, 0.0);
-        c.drag_to(10.0, 100.0);
+        c.drag_to(10.0, 100.0, true);
         c.release();
         assert!(s.dirty());
         let saved = s.save().expect("valid");
@@ -1639,13 +1723,142 @@ mod tests {
         assert!(!c.has_overlap());
         // Drag 서브컴퓨터 2 5 px into the game monitor: snaps back flush (threshold 8 at scale 1).
         c.press(4500.0, 200.0, 1.0, 0.0, 0.0);
-        c.drag_to(4500.0 - 5.0, 200.0);
+        c.drag_to(4500.0 - 5.0, 200.0, true);
         assert_eq!(c.items[1].x, 4480);
-        c.drag_to(4500.0 - 100.0, 200.0);
+        c.drag_to(4500.0 - 100.0, 200.0, true);
         assert_eq!(c.items[1].x, 4380);
         assert!(c.has_overlap() && c.tiles().last().unwrap().bad); // dragged one drawn last, marked
         assert!(c.release());
         assert!(!c.release());
+    }
+
+    #[test]
+    fn canvas_selection_stays_and_arrow_keys_move_it() {
+        let mut c = Canvas::new(&layout(), "game", &|_| ("서브컴퓨터".into(), 1), &[]);
+        assert!(!c.nudge(1, 0)); // nothing chosen yet
+        assert_eq!(c.position(), "");
+        c.press(4500.0, 200.0, 1.0, 0.0, 0.0);
+        c.release();
+        assert!(c.nudge(1, -10)); // 1 px from the game monitor: no snapping back
+        assert_eq!((c.items[1].x, c.items[1].y), (4481, 170));
+        assert_eq!(c.position(), "서브컴퓨터 2 · 가로 4481 · 세로 170");
+        assert_eq!(c.tiles().iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["서브컴퓨터 2"]);
+        c.press(10.0, 100.0, 1.0, 0.0, 0.0); // empty desk
+        assert!(!c.nudge(1, 0) && c.tiles().iter().all(|t| !t.selected));
+    }
+
+    #[test]
+    fn canvas_drag_without_snap_stops_where_it_is_put() {
+        let mut c = Canvas::new(&layout(), "game", &|_| ("서브컴퓨터".into(), 1), &[]);
+        c.press(4500.0, 200.0, 1.0, 0.0, 0.0);
+        c.drag_to(4503.0, 202.0, false);
+        assert_eq!((c.items[1].x, c.items[1].y), (4483, 182));
+    }
+
+    #[test]
+    fn canvas_zoom_keeps_the_point_under_the_mouse_and_stops_at_its_limits() {
+        let mut c = Canvas::new(&layout(), "game", &|_| ("서브컴퓨터".into(), 1), &[]);
+        assert_eq!((c.zoom, c.center), (1.0, (3200.0, 720.0))); // the whole desk: 0..6400 × 0..1440
+        // View 600 × 400 at scale 0.1, as the window draws it: origin = middle - center × scale.
+        let origin = |c: &Canvas| (300.0 - c.center.0 * 0.1 * c.zoom, 200.0 - c.center.1 * 0.1 * c.zoom);
+        let under = |c: &Canvas| ((500.0 - origin(c).0) / (0.1 * c.zoom), (90.0 - origin(c).1) / (0.1 * c.zoom));
+        let before = under(&c);
+        for _ in 0..3 {
+            let (ox, oy) = origin(&c);
+            c.wheel(60.0, 500.0, 90.0, 0.1 * c.zoom, ox, oy);
+        }
+        assert!(c.zoom > 1.5);
+        let after = under(&c);
+        assert!((after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5, "{before:?} {after:?}");
+        for _ in 0..50 {
+            c.wheel(60.0, 500.0, 90.0, 1.0, 0.0, 0.0);
+        }
+        assert_eq!(c.zoom, 20.0);
+        for _ in 0..50 {
+            c.wheel(-60.0, 500.0, 90.0, 1.0, 0.0, 0.0);
+        }
+        assert_eq!((c.zoom, c.center), (1.0, (3200.0, 720.0))); // all the way out: the whole desk again
+    }
+
+    #[test]
+    fn canvas_empty_drag_pans_and_show_all_refits() {
+        let mut c = Canvas::new(&layout(), "game", &|_| ("서브컴퓨터".into(), 1), &[]);
+        let before = c.placements();
+        c.press(10.0, 100.0, 0.5, 0.0, 0.0); // above 서브컴퓨터 1? y 200 is on it at 0.5
+        assert_eq!(c.selected, Some(0));
+        c.release();
+        c.press(10.0, 50.0, 0.5, 0.0, 0.0);
+        c.drag_to(30.0, 40.0, true);
+        assert_eq!(c.center, (3160.0, 740.0)); // the desk follows the mouse
+        assert!(!c.release()); // no monitor moved
+        c.drag_to(90.0, 90.0, true);
+        assert_eq!(c.center, (3160.0, 740.0));
+        assert_eq!(c.placements(), before);
+        c.items[1].x += 1000;
+        c.show_all();
+        assert_eq!((c.zoom, c.center, c.bounds), (1.0, (3700.0, 720.0), (0, 0, 7400, 1440)));
+    }
+
+    #[test]
+    fn layout_page_takes_mouse_wheel_and_arrow_keys() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        let v = view(&cfg(), host_live());
+        let window = crate::render::offscreen().unwrap();
+        window.set_size(slint::PhysicalSize::new(780, 660));
+        v.ui.show().unwrap();
+        v.ui.set_page(4);
+        window.draw_if_needed(|r| {
+            r.render(&mut vec![slint::Rgb8Pixel::default(); 780 * 660], 780);
+        });
+        let send = |e: WindowEvent| v.ui.window().dispatch_event(e);
+        let at = |x: f32, y: f32| slint::LogicalPosition::new(x, y);
+        let click = |x: f32, y: f32| {
+            send(WindowEvent::PointerMoved { position: at(x, y) });
+            send(WindowEvent::PointerPressed { position: at(x, y), button: PointerEventButton::Left });
+            send(WindowEvent::PointerReleased { position: at(x, y), button: PointerEventButton::Left });
+        };
+        let key = |k: Key| {
+            send(WindowEvent::KeyPressed { text: k.into() });
+            send(WindowEvent::KeyReleased { text: k.into() });
+        };
+        let game = || v.state.borrow().canvas.as_ref().unwrap().placements().into_iter().find(|p| p.key == "game/D1").map(|p| (p.x, p.y)).unwrap();
+
+        click(458.0, 370.0); // the game monitor is in the middle
+        assert_eq!(v.ui.get_layout_position().as_str(), "메인컴 1 · 가로 1920 · 세로 0");
+        key(Key::DownArrow);
+        assert_eq!(game(), (1920, 1));
+        send(WindowEvent::KeyPressed { text: Key::Shift.into() });
+        key(Key::UpArrow);
+        send(WindowEvent::KeyReleased { text: Key::Shift.into() });
+        assert_eq!(game(), (1920, -9));
+        assert!(v.ui.get_dirty());
+
+        // Alt while dragging: a few pixels stay a few pixels. Without it the same drag snaps back.
+        let drag = |alt: bool| {
+            if alt {
+                send(WindowEvent::KeyPressed { text: Key::Alt.into() });
+            }
+            send(WindowEvent::PointerMoved { position: at(458.0, 370.0) });
+            send(WindowEvent::PointerPressed { position: at(458.0, 370.0), button: PointerEventButton::Left });
+            send(WindowEvent::PointerMoved { position: at(458.0, 372.0) });
+            send(WindowEvent::PointerReleased { position: at(458.0, 372.0), button: PointerEventButton::Left });
+            if alt {
+                send(WindowEvent::KeyReleased { text: Key::Alt.into() });
+            }
+        };
+        drag(true);
+        assert!(game().1 > 0 && game().1 != 180, "{:?}", game());
+        drag(false);
+        assert_eq!(game().0, 1920);
+
+        send(WindowEvent::PointerScrolled { position: at(458.0, 370.0), delta_x: 0.0, delta_y: 60.0 });
+        assert!(v.ui.get_zoom() > 1.0);
+        for _ in 0..2 {
+            click(200.0, 560.0); // empty desk
+        }
+        assert_eq!(v.ui.get_zoom(), 1.0);
+        assert_eq!(v.ui.get_layout_position().as_str(), "");
+        v.ui.hide().unwrap();
     }
 
     #[test]
