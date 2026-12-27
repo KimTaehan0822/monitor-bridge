@@ -505,6 +505,16 @@ mod tests {
     }
 
     #[test]
+    fn push_where_the_game_monitor_sticks_out_enters_the_nearest_spot() {
+        let mut r = new_router();
+        for _ in 0..4 {
+            r.on_mouse_move(0, 100); // 80 px above the stream monitor's top
+        }
+        assert_eq!(r.active_pc_id(), "stream");
+        assert_eq!(r.position(), vp(1919, 0));
+    }
+
+    #[test]
     fn sub_pixel_jitter_at_edge_does_not_cross() {
         let mut r = new_router();
         for _ in 0..10 {

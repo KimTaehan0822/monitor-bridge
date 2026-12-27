@@ -55,13 +55,31 @@ impl VirtualLayout {
                 break;
             }
             let (nx, ny) = if horizontal { (dir, 0) } else { (0, dir) };
-            if self.neighbor(p, nx, ny).is_none() {
+            if self.neighbor(p, nx, ny).is_some() {
+                p = vp(p.x + nx, p.y + ny);
+            } else if let Some(q) = self.jump(&m, p, nx, ny) {
+                p = q;
+            } else {
                 break;
             }
-            if horizontal { p.x += dir } else { p.y += dir }
             d -= dir;
         }
         p
+    }
+
+    /// Nothing touches `m` at its edge point `p`: the nearest point of a monitor further that way (over a gap, or
+    /// beside a part of `m` that sticks out), changing the other axis least. Only monitors facing `m` count, so
+    /// pushing on a taskbar or a corner never throws the cursor to a diagonal one.
+    fn jump(&self, m: &PlacedMonitor, p: VPoint, nx: i32, ny: i32) -> Option<VPoint> {
+        self.monitors
+            .iter()
+            .filter(|o| if nx != 0 { o.y < m.bottom() && m.y < o.bottom() } else { o.x < m.right() && m.x < o.right() })
+            .map(|o| vp(p.x.clamp(o.x, o.right() - 1), p.y.clamp(o.y, o.bottom() - 1)))
+            .filter(|q| (q.x - p.x) * nx + (q.y - p.y) * ny > 0)
+            .min_by_key(|q| {
+                let (dx, dy) = ((q.x - p.x).abs(), (q.y - p.y).abs());
+                if nx != 0 { (dy, dx) } else { (dx, dy) }
+            })
     }
 
     fn clamp_to_nearest(&self, p: VPoint) -> VPoint {
@@ -154,8 +172,42 @@ mod tests {
     }
 
     #[test]
-    fn move_edge_without_overlap_stops() {
-        assert_eq!(layout().move_by(vp(1930, -180), -50, 0), vp(1920, -180));
+    fn move_from_overhang_lands_on_the_nearest_point() {
+        // B sticks out 180 px above and below A: the leftover move goes on along A's edge row.
+        assert_eq!(layout().move_by(vp(1930, -180), -50, 0), vp(1880, 0));
+        assert_eq!(layout().move_by(vp(1930, 1259), -50, 0), vp(1880, 1079));
+    }
+
+    /// Monitors of one PC as (x, y, width, height).
+    fn desk(m: &[(i32, i32, i32, i32)]) -> VirtualLayout {
+        let ms: Vec<_> = m.iter().enumerate().map(|(i, t)| MonitorInfo { device_name: i.to_string(), width: t.2, height: t.3, ..a() }).collect();
+        let ps = ms.iter().zip(m).map(|(i, t)| p(i, t.0, t.1)).collect();
+        VirtualLayout::new(ms, ps)
+    }
+
+    #[test]
+    fn move_skips_a_gap_in_every_direction() {
+        let l = desk(&[(0, 0, 100, 100), (107, 0, 100, 100), (0, 103, 100, 100)]);
+        assert_eq!(l.move_by(vp(99, 50), 1, 0), vp(107, 50));
+        assert_eq!(l.move_by(vp(107, 50), -1, 0), vp(99, 50));
+        assert_eq!(l.move_by(vp(50, 99), 0, 1), vp(50, 103));
+        assert_eq!(l.move_by(vp(50, 103), 0, -1), vp(50, 99));
+    }
+
+    #[test]
+    fn move_toward_a_diagonal_monitor_stops() {
+        let l = desk(&[(0, 0, 100, 100), (100, 100, 100, 100)]); // they touch only at a corner
+        assert_eq!(l.move_by(vp(99, 99), 5, 0), vp(99, 99));
+        assert_eq!(l.move_by(vp(99, 99), 0, 5), vp(99, 99));
+    }
+
+    #[test]
+    fn move_from_overhang_picks_the_least_sideways_jump_then_the_nearest() {
+        // Tall monitor, to its right: one flush at the top, two (near and far) lower down behind a gap.
+        let l = desk(&[(0, 0, 100, 400), (100, 0, 100, 100), (320, 200, 100, 100), (110, 200, 100, 100)]);
+        assert_eq!(l.move_by(vp(99, 120), 1, 0), vp(100, 99));
+        assert_eq!(l.move_by(vp(99, 190), 1, 0), vp(110, 200));
+        assert_eq!(l.move_by(vp(99, 250), 1, 0), vp(110, 250));
     }
 
     #[test]
