@@ -6,6 +6,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub struct VirtualLayout {
     pub monitors: Vec<PlacedMonitor>,
+    /// Off: only monitors that touch at the cursor connect, as before `jump`.
+    pub edge_assist: bool,
 }
 
 impl VirtualLayout {
@@ -24,7 +26,7 @@ impl VirtualLayout {
             let x = list.iter().map(|pm| pm.right()).max().unwrap_or(0);
             list.push(PlacedMonitor { info: m, x, y: 0 });
         }
-        Self { monitors: list }
+        Self { monitors: list, edge_assist: true }
     }
 
     pub fn monitor_at(&self, p: VPoint) -> Option<PlacedMonitor> {
@@ -57,7 +59,7 @@ impl VirtualLayout {
             let (nx, ny) = if horizontal { (dir, 0) } else { (0, dir) };
             if self.neighbor(p, nx, ny).is_some() {
                 p = vp(p.x + nx, p.y + ny);
-            } else if let Some(q) = self.jump(&m, p, nx, ny) {
+            } else if let Some(q) = self.edge_assist.then(|| self.jump(&m, p, nx, ny)).flatten() {
                 p = q;
             } else {
                 break;
@@ -69,13 +71,21 @@ impl VirtualLayout {
 
     /// Nothing touches `m` at its edge point `p`: the nearest point of a monitor further that way (over a gap, or
     /// beside a part of `m` that sticks out), changing the other axis least. Only monitors facing `m` count, so
-    /// pushing on a taskbar or a corner never throws the cursor to a diagonal one.
+    /// pushing on a taskbar or a corner never throws the cursor to a diagonal one; nor does one behind another.
     fn jump(&self, m: &PlacedMonitor, p: VPoint, nx: i32, ny: i32) -> Option<VPoint> {
-        self.monitors
+        let faces = |a: &PlacedMonitor, b: &PlacedMonitor| if nx != 0 { a.y < b.bottom() && b.y < a.bottom() } else { a.x < b.right() && b.x < a.right() };
+        // `b` lies wholly past `a` in the push direction.
+        let past = |a: &PlacedMonitor, b: &PlacedMonitor| match (nx, ny) {
+            (1, _) => b.x >= a.right(),
+            (-1, _) => b.right() <= a.x,
+            (_, 1) => b.y >= a.bottom(),
+            _ => b.bottom() <= a.y,
+        };
+        let ahead: Vec<_> = self.monitors.iter().filter(|o| faces(m, o) && past(m, o)).collect();
+        ahead
             .iter()
-            .filter(|o| if nx != 0 { o.y < m.bottom() && m.y < o.bottom() } else { o.x < m.right() && m.x < o.right() })
+            .filter(|o| !ahead.iter().any(|c| past(c, o) && faces(c, o)))
             .map(|o| vp(p.x.clamp(o.x, o.right() - 1), p.y.clamp(o.y, o.bottom() - 1)))
-            .filter(|q| (q.x - p.x) * nx + (q.y - p.y) * ny > 0)
             .min_by_key(|q| {
                 let (dx, dy) = ((q.x - p.x).abs(), (q.y - p.y).abs());
                 if nx != 0 { (dy, dx) } else { (dx, dy) }
@@ -195,10 +205,31 @@ mod tests {
     }
 
     #[test]
+    fn move_with_edge_assist_off_stops_at_gaps_and_overhangs() {
+        let mut l = desk(&[(0, 0, 100, 100), (107, 0, 100, 100), (0, 100, 200, 100)]);
+        l.edge_assist = false;
+        assert_eq!(l.move_by(vp(99, 50), 5, 0), vp(99, 50)); // gap
+        assert_eq!(l.move_by(vp(150, 100), 0, 5), vp(150, 105));
+        assert_eq!(l.move_by(vp(104, 100), 0, -5), vp(104, 100)); // between the two above
+        assert_eq!(l.move_by(vp(50, 99), 0, 5), vp(50, 104)); // touching monitors still cross
+    }
+
+    #[test]
     fn move_toward_a_diagonal_monitor_stops() {
         let l = desk(&[(0, 0, 100, 100), (100, 100, 100, 100)]); // they touch only at a corner
         assert_eq!(l.move_by(vp(99, 99), 5, 0), vp(99, 99));
         assert_eq!(l.move_by(vp(99, 99), 0, 5), vp(99, 99));
+    }
+
+    #[test]
+    fn move_from_overhang_never_skips_the_monitor_next_door() {
+        // stream 1 | game 1 | stream 2 (portrait, highest) and game 2 up right, touching nothing.
+        let l = desk(&[(0, 240, 2560, 1440), (2560, 480, 2560, 1440), (5120, 80, 1080, 1920), (6200, -1440, 2560, 1440)]);
+        for y in [80, 300, 479] {
+            assert_eq!(l.move_by(vp(5120, y), -1, 0), vp(5119, 480), "from y {y}"); // game 1, not stream 1 behind it
+        }
+        assert_eq!(l.move_by(vp(6199, 80), 1, 0), vp(6199, 80)); // game 2 is only diagonal
+        assert_eq!(l.move_by(vp(6199, 80), 0, -1), vp(6199, 80));
     }
 
     #[test]

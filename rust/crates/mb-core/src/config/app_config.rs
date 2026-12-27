@@ -89,6 +89,8 @@ pub struct AppConfig {
     pub stream_deck_plugin: bool,
     /// Game PC: lock the cursor here as soon as the app starts.
     pub start_locked: bool,
+    /// Game PC: the cursor also crosses gaps and edges that stick out (C# builds ignore the key).
+    pub edge_assist: bool,
     /// Password sealed on disk, 8+ characters, lockout after wrong tries. Both PCs must match.
     pub enhanced_security: bool,
     /// Window theme: "Dark", "Light" or "System" (ruling R13; C# builds ignore the key).
@@ -122,6 +124,7 @@ impl Default for AppConfig {
             hide_receiver_cursor: true,
             stream_deck_plugin: false,
             start_locked: false,
+            edge_assist: true,
             enhanced_security: false,
             theme: "Dark".into(),
             pc_name: String::new(),
@@ -345,6 +348,7 @@ mod tests {
         assert!(c.hide_receiver_cursor);
         assert!(!c.stream_deck_plugin);
         assert!(!c.start_locked); // older configs keep starting unlocked
+        assert!(c.edge_assist);
     }
 
     #[test]
@@ -353,7 +357,7 @@ mod tests {
         let mut c = AppConfig {
             role: Role::Receiver, password: "pw".into(), pcs: vec![pc("서브컴퓨터", "192.168.0.5")],
             auto_start: true, file_speed_limit_mbps: 0, stream_deck_plugin: true, start_locked: true,
-            file_speed_fast_mbps: 80, speed_hotkey: "Ctrl+F11".into(),
+            file_speed_fast_mbps: 80, speed_hotkey: "Ctrl+F11".into(), edge_assist: false,
             ..Default::default()
         };
         c.placements.push(Placement { key: "game/X".into(), x: 10, y: -20 });
@@ -362,7 +366,7 @@ mod tests {
         assert_eq!(back.role, Role::Receiver);
         assert_eq!(back.password, "pw");
         assert_eq!(back.receiver_address, "192.168.0.5");
-        assert!(back.auto_start && back.stream_deck_plugin && back.start_locked);
+        assert!(back.auto_start && back.stream_deck_plugin && back.start_locked && !back.edge_assist);
         assert_eq!(back.file_speed_limit_mbps, 0); // 0 = no limit, kept as chosen
         assert_eq!((back.file_speed_fast_mbps, back.speed_hotkey.as_str()), (80, "Ctrl+F11"));
         assert_eq!(back.placements, vec![Placement { key: "game/X".into(), x: 10, y: -20 }]);

@@ -51,6 +51,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> show-password;
     in-out property <bool> enhanced;
     in-out property <bool> start-locked;
+    in-out property <bool> edge-assist: true;
     in-out property <string> file-limit;
     in-out property <string> speed;
     in-out property <string> fast-speed;
@@ -205,6 +206,10 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                                 if show-host: Text { text: "연결할 PC"; color: Theme.text; font-size: Theme.body; font-weight: 700; }
+                                if show-host: Note {
+                                    text: "실험적 기능: 서브컴퓨터를 2대 이상 연결하는 기능은 아직 시험 중이라 문제가 생길 수 있어요.";
+                                    color: Theme.accent;
+                                }
                                 if show-host: PcTable {
                                     rows: root.pc-rows;
                                     found: root.found;
@@ -544,6 +549,11 @@ export component SettingsWindow inherits Window {
                         PageTitle { text: "모니터 배치"; }
                         if show-receiver: Note { text: receiver-only; }
                         if show-receiver: Rectangle { vertical-stretch: 1; }
+                        if show-host: SettingRow {
+                            label: "마우스 경계 보정";
+                            hint: "모니터 크기가 달라 튀어나온 곳이나 조금 벌어진 틈에서도 커서가 옆 모니터로 넘어가요. 끄면 맞닿은 곳에서만 넘어가요.";
+                            Toggle { label: "마우스 경계 보정"; on <=> root.edge-assist; toggled => { root.changed(); } }
+                        }
                         if show-host: Note { text: "모니터를 책상 위 순서대로 끌어서 옮기고, 방향키로 1픽셀씩 맞춰요. 휠로 확대해요."; }
                         if show-host: LayoutCanvas {
                             vertical-stretch: 1;

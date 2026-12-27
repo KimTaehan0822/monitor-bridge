@@ -145,6 +145,7 @@ struct LayoutState {
     /// The current arrangement (`None` before `start`).
     current: Option<VirtualLayout>,
     placements: Vec<Placement>,
+    edge_assist: bool,
     /// Each connected receiving PC's monitors, by pc_id.
     remote: BTreeMap<String, Vec<MonitorInfo>>,
     /// The monitors of PCs that left this run, by pc_id: the settings window draws them dashed at their spot.
@@ -215,7 +216,7 @@ impl Shared {
 
     fn build_layout(&self, ls: &LayoutState) -> VirtualLayout {
         let monitors = self.desktop.monitors(&self.pc_id).into_iter().chain(ls.remote.values().flatten().cloned()).collect();
-        VirtualLayout::new(monitors, ls.placements.clone())
+        VirtualLayout { edge_assist: ls.edge_assist, ..VirtualLayout::new(monitors, ls.placements.clone()) }
     }
 
     fn has_host_monitor(&self, layout: &VirtualLayout) -> bool {
@@ -888,7 +889,7 @@ impl HostService {
     }
 
     pub fn with(cfg: Arc<AppConfig>, notify: Box<dyn Fn(&str) + Send + Sync>, desktop: Arc<dyn Desktop>, hooks: HookFactory) -> HostService {
-        let placements = cfg.placements.clone();
+        let (placements, edge_assist) = (cfg.placements.clone(), cfg.edge_assist);
         let port = u16::try_from(cfg.port).unwrap_or_default();
         let slots = links::dedup(Peers::from_config(&cfg).0, port)
             .into_iter()
@@ -903,7 +904,7 @@ impl HostService {
             links: Mutex::new(Vec::new()),
             slots: Mutex::new(slots),
             handshaking: Mutex::new(HashMap::new()),
-            layout: Mutex::new(LayoutState { current: None, placements, remote: BTreeMap::new(), away: BTreeMap::new(), missing_notified: HashSet::new() }),
+            layout: Mutex::new(LayoutState { current: None, placements, edge_assist, remote: BTreeMap::new(), away: BTreeMap::new(), missing_notified: HashSet::new() }),
             locked: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop_loops: Mutex::new(Vec::new()),
@@ -1070,6 +1071,11 @@ impl HostService {
         let ls = lock(&self.sh.layout);
         let spot = |m: &MonitorInfo| ls.placements.iter().find(|p| p.key == m.key()).map(|p| PlacedMonitor { info: m.clone(), x: p.x, y: p.y });
         ls.away.values().flatten().filter_map(spot).collect()
+    }
+
+    /// Takes effect with the next `apply_layout`.
+    pub fn set_edge_assist(&self, on: bool) {
+        lock(&self.sh.layout).edge_assist = on;
     }
 
     /// Rebuilds the layout (new placements from the settings window, or `None` to just re-read monitors).
@@ -1532,6 +1538,10 @@ pub(crate) mod tests {
         wait_for(&fx.events, 5, |e| *e == Ev::Placements(moved.clone()));
         let l = fx.host.layout().expect("layout after start");
         assert_eq!(l.monitors.iter().map(|m| (m.info.key(), m.x, m.y)).collect::<Vec<_>>(), vec![(key, 5, 7)]);
+        assert!(l.edge_assist);
+        fx.host.set_edge_assist(false);
+        fx.host.apply_layout(None);
+        assert!(!fx.host.layout().unwrap().edge_assist);
         fx.host.stop();
     }
 

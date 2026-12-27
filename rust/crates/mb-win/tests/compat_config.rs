@@ -25,6 +25,7 @@ fn csharp_reads_rust_config() {
     c.hide_receiver_cursor = false;
     c.stream_deck_plugin = true;
     c.start_locked = true;
+    c.edge_assist = false; // unknown to C#
     c.enhanced_security = true;
     c.save(&path, &Dpapi).unwrap();
 

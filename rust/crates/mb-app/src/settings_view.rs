@@ -158,6 +158,7 @@ struct Form {
     quick_key: String,
     speed_key: String,
     start_locked: bool,
+    edge_assist: bool,
     file_limit: String,
     speed: String,
     fast_speed: String,
@@ -499,6 +500,7 @@ impl Settings {
             quick_key: cfg.quick_switch_hotkey.clone(),
             speed_key: cfg.speed_hotkey.clone(),
             start_locked: cfg.start_locked,
+            edge_assist: cfg.edge_assist,
             file_limit: cfg.file_size_limit_mb.clamp(1, MAX_FILE_LIMIT_MB).to_string(),
             speed: cfg.file_speed_limit_mbps.clamp(0, MAX_SPEED_MBPS).to_string(),
             fast_speed: cfg.file_speed_fast_mbps.clamp(0, MAX_SPEED_MBPS).to_string(),
@@ -754,6 +756,7 @@ impl Settings {
         c.auto_start = f.auto_start;
         c.stream_deck_plugin = f.stream_deck;
         c.start_locked = f.start_locked;
+        c.edge_assist = f.edge_assist;
         c.pc_name = f.pc_name.trim().into();
         if let Some(canvas) = &self.canvas {
             // Spots of monitors not on the canvas (a PC away since before this run) stay for when they come back.
@@ -815,6 +818,7 @@ fn read_form(ui: &SettingsWindow, f: &mut Form) {
     f.password = ui.get_password().into();
     f.enhanced = ui.get_enhanced();
     f.start_locked = ui.get_start_locked();
+    f.edge_assist = ui.get_edge_assist();
     f.file_limit = ui.get_file_limit().into();
     f.speed = ui.get_speed().into();
     f.fast_speed = ui.get_fast_speed().into();
@@ -833,6 +837,7 @@ fn write_form(ui: &SettingsWindow, f: &Form) {
     ui.set_password(f.password.as_str().into());
     ui.set_enhanced(f.enhanced);
     ui.set_start_locked(f.start_locked);
+    ui.set_edge_assist(f.edge_assist);
     ui.set_file_limit(f.file_limit.as_str().into());
     ui.set_speed(f.speed.as_str().into());
     ui.set_fast_speed(f.fast_speed.as_str().into());
@@ -1519,6 +1524,7 @@ mod tests {
         f.lock_key = "F8".into();
         f.quick_key = "".into();
         f.start_locked = true;
+        f.edge_assist = false;
         f.file_limit = "800".into();
         f.speed = "0".into();
         f.auto_start = true;
@@ -1538,7 +1544,7 @@ mod tests {
         assert_eq!(n.pcs, [pc("서브컴퓨터", "10.0.0.2")]);
         assert_eq!(n.port, 5000);
         assert_eq!(n.password, "longpassword");
-        assert!(n.enhanced_security && !n.hide_receiver_cursor && n.start_locked && n.auto_start && n.stream_deck_plugin);
+        assert!(n.enhanced_security && !n.hide_receiver_cursor && n.start_locked && !n.edge_assist && n.auto_start && n.stream_deck_plugin);
         assert_eq!((n.lock_hotkey.as_str(), n.quick_switch_hotkey.as_str()), ("F8", ""));
         assert_eq!((n.file_size_limit_mb, n.file_speed_limit_mbps), (800, 0));
         assert!(saved.uac_helper);
@@ -1614,6 +1620,7 @@ mod tests {
         f.enhanced = true;
         f.hide_cursor = !f.hide_cursor;
         f.start_locked = true;
+        f.edge_assist = false;
         f.file_limit = "8".into();
         f.speed = "9".into();
         f.fast_speed = "90".into();

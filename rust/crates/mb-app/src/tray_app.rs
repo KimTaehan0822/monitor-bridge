@@ -172,6 +172,7 @@ pub fn apply_in_place(cfg: &mut AppConfig, next: &AppConfig) {
     cfg.hide_receiver_cursor = next.hide_receiver_cursor;
     cfg.stream_deck_plugin = next.stream_deck_plugin;
     cfg.start_locked = next.start_locked;
+    cfg.edge_assist = next.edge_assist;
     cfg.placements = next.placements.clone();
     cfg.theme = next.theme.clone();
 }
@@ -1113,6 +1114,7 @@ impl App {
             }
             match &l.service {
                 Service::Host(h) => {
+                    h.set_edge_assist(next.edge_assist);
                     h.apply_layout(Some(next.placements.clone()));
                     h.set_speed_key(&next.speed_hotkey);
                 }
@@ -1444,6 +1446,7 @@ mod tests {
         b.auto_start = true;
         b.stream_deck_plugin = true;
         b.start_locked = true;
+        b.edge_assist = false;
         b.theme = "Light".into();
         b.placements = vec![mb_core::layout::monitor_info::Placement { key: "a/b".into(), x: 1, y: 2 }];
         assert!(same_connection(&a, &b));

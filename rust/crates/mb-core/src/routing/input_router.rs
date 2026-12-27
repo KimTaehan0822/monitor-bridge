@@ -319,7 +319,7 @@ impl InputRouter {
     fn enter_remote_os(&mut self) {
         let ms: Vec<_> = self.layout.monitors.iter().filter(|m| m.info.pc_id == self.active_pc_id).map(|m| m.info.clone()).collect();
         let placements = ms.iter().map(|m| Placement { key: m.key(), x: m.os_x, y: m.os_y }).collect();
-        self.remote_os = Some(VirtualLayout::new(ms, placements));
+        self.remote_os = Some(VirtualLayout { edge_assist: self.layout.edge_assist, ..VirtualLayout::new(ms, placements) });
         let (_, ox, oy) = self.layout.to_os(self.position);
         self.position = vp(ox, oy);
     }
@@ -724,6 +724,18 @@ mod tests {
         assert_eq!(r.active_pc_id(), "stream");
         assert_eq!(single(&res.out), &mv(1924, 320));
         assert_eq!(single(&r.on_mouse_move(1270, 720).out), &mv(1914, 320)); // and back into A
+    }
+
+    #[test]
+    fn remote_lock_keeps_edge_assist_off() {
+        let mut l = layout();
+        l.edge_assist = false;
+        l.monitors.iter_mut().filter(|m| m.info.key() == c().key()).for_each(|m| m.info.os_y = 1000); // C hangs 1000 px lower in Windows
+        let mut r = InputRouter::new(l, "game", vp(5, 500));
+        r.switch_to("stream"); // middle of A
+        r.toggle_remote_lock();
+        r.on_mouse_move(1280 + 1500, 720);
+        assert_eq!(r.position(), vp(1919, 540));
     }
 
     #[test]
