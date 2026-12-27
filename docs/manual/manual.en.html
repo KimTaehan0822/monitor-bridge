@@ -7,15 +7,19 @@
 </head>
 <body>
 <h1>Monitor Bridge Manual (English)</h1>
-<p><time datetime="2026-12-23">2026-12-23 (v0.8.0)</time></p>
-<p>A Windows program that lets one keyboard and mouse on your gaming PC also control your streaming PC. It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
-<p>Example: if your desk has <code>Stream 1 | Game | Stream 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
+<p><time datetime="2026-12-28">2026-12-28 (v0.9.0)</time></p>
+<p>A Windows program that lets one keyboard and mouse on your main PC (the gaming PC) also control your sub PC (such as a streaming PC). It is similar to Input Director, but you can <strong>arrange every monitor freely</strong>.</p>
+<p>Example: if your desk has <code>Sub 1 | Main | Sub 2</code>, the cursor crosses in that order. It feels like one PC with three monitors.</p>
 <ul>
-<li><p>Mouse and keyboard sharing (gaming PC → streaming PC)</p></li>
+<li><p>Mouse and keyboard sharing (main PC → sub PC)</p></li>
 <li><p>Shared clipboard (both ways): text, images, files</p></li>
 <li><p>Lock key: keep the cursor on the PC it is on (for gaming)</p></li>
 <li><p>Quick-switch key: jump to the other PC with one key. A ripple at the landing spot helps you find the cursor</p></li>
-<li><p>While connected and the cursor is on the gaming PC, the streaming PC's cursor is hidden (no arrow left on the broadcast). Moving the streaming PC's own mouse shows it right away, and hiding can be turned off in the settings</p></li>
+<li><p>While connected and the cursor is on the main PC, the sub PC's cursor is hidden (no arrow left on the broadcast). Moving the sub PC's own mouse shows it right away, and hiding can be turned off in the settings</p></li>
+<li><p><strong>Edge assist</strong> from 0.9.0: the cursor also crosses where a monitor sticks out past its neighbor or a small gap is left. It can be turned off</p></li>
+<li><p>From 0.9.0 the monitor layout can be zoomed, and arrow keys move a monitor 1 pixel at a time</p></li>
+<li><p>From 0.9.0 you can see the copied files and take some out, and switch between two transfer speeds (normal and fast)</p></li>
+<li><p>From 0.9.0 up to 3 sub PCs can be connected (<strong>experimental</strong>: still being tested, so problems may occur)</p></li>
 <li><p>New settings window from 0.8.0: choose a dark or light theme, and settings are grouped into 연결 (connection), 단축키 (hotkeys), 파일 (files), 이 PC (this PC) and 모니터 배치 (monitor layout)</p></li>
 <li><p>Rebuilt in Rust from 0.8.0: the download zip is about 9MB (0.7.0 was about 68MB)</p></li>
 </ul>
@@ -23,78 +27,92 @@
 <p>Made by: <strong>김탄2</strong></p>
 <section><h2>Requirements</h2>
 <ul>
-<li><p>Two 64-bit PCs with Windows 10 (22H2) or Windows 11 (one gaming PC, one streaming PC)</p></li>
+<li><p>Two 64-bit PCs with Windows 10 (22H2) or Windows 11 (one main PC, one sub PC). Connecting 2–3 sub PCs is experimental</p></li>
 <li><p>Both PCs on the same router (LAN)</p></li>
-<li><p>A keyboard and mouse for the streaming PC, only during first setup</p></li>
+<li><p>A keyboard and mouse for the sub PC, only during first setup</p></li>
 </ul>
 <p>Nothing else needs to be installed.</p>
 </section>
 <section><h2>Quick start</h2>
-<h3>1. Plug a keyboard and mouse into the streaming PC for now</h3>
-<p>First setup must be done on the streaming PC itself. Until the program runs and connects, the gaming PC cannot control it. Unplug them when you're done.</p>
+<h3>1. Plug a keyboard and mouse into the sub PC for now</h3>
+<p>First setup must be done on the sub PC itself. Until the program runs and connects, the main PC cannot control it. Unplug them when you're done.</p>
 <h3>2. Close programs like Input Director</h3>
 <p>Running Input Director, Mouse Without Borders, Barrier and similar tools <strong>at the same time tangles the input.</strong> Close or remove them on both PCs.</p>
 <h3>3. Run <code>MonitorBridge.exe</code> on both PCs</h3>
 <p>Put the exe in any folder and run it. The settings window opens the first time.</p>
-<p><strong>On the streaming PC:</strong></p>
+<p><strong>On the sub PC:</strong></p>
 <ol>
-<li><p>In <strong>이 PC는</strong> (This PC is), choose <strong>송출컴</strong> (streaming PC).</p></li>
-<li><p>Enter a <strong>비밀번호</strong> (password). The gaming PC needs the same one.</p></li>
+<li><p>In <strong>이 PC는</strong> (This PC is), choose <strong>서브컴퓨터</strong> (sub PC).</p></li>
+<li><p>Enter a <strong>비밀번호</strong> (password). The main PC needs the same one.</p></li>
 <li><p>Note the <strong>이 PC의 IP</strong> (this PC's IP) in the <strong>연결</strong> (connection) section (e.g. <code>192.168.0.10</code>).</p></li>
 <li><p>In the <strong>이 PC</strong> (this PC) section, turn on <strong>윈도우 로그인 시 관리자 권한으로 자동 실행</strong> (start as administrator at Windows sign-in) and save. Click <strong>Yes</strong> on the admin prompt.</p></li>
 <li><p>When the firewall's <strong>Allow access</strong> window appears, tick <strong>Private networks</strong> and allow.</p></li>
 </ol>
-<p><strong>On the gaming PC:</strong></p>
+<p><strong>On the main PC:</strong></p>
 <ol>
-<li><p>In <strong>이 PC는</strong>, choose <strong>게임컴</strong> (gaming PC).</p></li>
-<li><p>Enter the streaming PC's IP in <strong>송출컴 IP</strong>.</p></li>
-<li><p>Enter the same <strong>비밀번호</strong> as the streaming PC.</p></li>
+<li><p>In <strong>이 PC는</strong>, choose <strong>메인컴</strong> (main PC).</p></li>
+<li><p>In the <strong>연결할 PC</strong> (PCs to connect) table, enter the sub PC's IP under <strong>주소</strong> (address). If there is no empty row, click <strong>+ PC 추가</strong> (add PC). You can also click <strong>네트워크에서 찾기</strong> (find on the network) to find sub PCs that are running Monitor Bridge.</p></li>
+<li><p>Enter the same <strong>비밀번호</strong> as the sub PC.</p></li>
 <li><p>Save to connect. When the icon at the right of the taskbar turns <strong>teal</strong>, you're connected. The picture at the top of the settings window also shows a line between the two PCs.</p></li>
 </ol>
 <h3>4. Arrange the monitors like your desk</h3>
-<p>Double-click the gaming PC's tray icon to open settings. In <strong>모니터 배치</strong> (monitor layout) in the list on the left, drag the monitor boxes into the order on your desk and save.</p>
+<p>Double-click the main PC's tray icon to open settings. In <strong>모니터 배치</strong> (monitor layout) in the list on the left, drag the monitor boxes into the order on your desk and save.</p>
 <ul>
-<li><p>Grey boxes are gaming PC monitors; blue boxes are streaming PC monitors.</p></li>
-<li><p>A box snaps to its neighbor when dragged close.</p></li>
+<li><p>Grey boxes are main PC monitors; blue boxes are sub PC monitors. With several sub PCs each has its own color, and monitors of a disconnected PC are dashed.</p></li>
+<li><p>A box snaps to its neighbor when dragged close. Hold <strong>Alt</strong> while dragging to stop snapping.</p></li>
+<li><p>Click a monitor to select it; its position appears below the picture. <strong>Arrow keys</strong> move it 1 pixel, <strong>Shift+arrow keys</strong> 10 pixels.</p></li>
+<li><p>The <strong>mouse wheel</strong> zooms, and dragging an empty spot moves the view. Double-click an empty spot to see everything again.</p></li>
 <li><p>A red border means monitors overlap. Move one aside.</p></li>
+<li><p><strong>마우스 경계 보정</strong> (edge assist, on by default): pushing where a monitor sticks out, or across a gap, takes the cursor to the nearest spot of the next monitor that way. It never jumps to a monitor that is only diagonal, so place monitors so that their sides, or top and bottom, face each other at least partly. When off, the cursor crosses only where monitors touch.</p></li>
 </ul>
-<h3>5. Check, then unplug the streaming PC's keyboard and mouse</h3>
-<p>Once the gaming PC's mouse moves onto the streaming PC's screens, you can unplug the streaming PC's keyboard and mouse.</p>
+<h3>5. Check, then unplug the sub PC's keyboard and mouse</h3>
+<p>Once the main PC's mouse moves onto the sub PC's screens, you can unplug the sub PC's keyboard and mouse.</p>
+<h3>Connecting 3–4 PCs (experimental)</h3>
+<p>One main PC can connect to up to 3 sub PCs. <strong>This is still being tested, so problems may occur.</strong> With one sub PC everything works as before.</p>
+<ul>
+<li><p>Set up each sub PC as above and add a row for each one to the main PC's <strong>연결할 PC</strong> table. The password and enhanced security mode must be the same on every PC.</p></li>
+<li><p>A key set under <strong>바로 가기 키</strong> (shortcut key) in the table jumps straight to that PC. The quick-switch key goes around in table order.</p></li>
+<li><p>Text and images copied on any PC can be pasted on every PC. Files go directly between the PC that copied and the PC that pastes.</p></li>
+<li><p>Each PC does one file transfer at a time. A later transfer waits for the earlier one to finish.</p></li>
+</ul>
 </section>
 <section><h2>Hotkeys</h2>
 <table><thead><tr><th>Feature</th><th>Default key</th><th>Description</th></tr></thead><tbody>
 <tr><td>Lock (가두기)</td><td><code>Scroll Lock</code></td><td>Keeps the cursor on the current PC. Press again to release. While locked the tray icon is orange. The quick-switch key still moves you to the other PC, and the lock carries over to the PC you land on, in both directions. While locked only the quick-switch key moves between PCs, and pressing the lock key again on either PC ends the lock completely</td></tr>
-<tr><td>Quick switch (빠른 전환)</td><td><code>Ctrl + Alt + `</code></td><td>Jumps to the other PC, at the spot you last left it, with a short ripple there. A ripple on the streaming PC briefly shows on the broadcast too</td></tr>
+<tr><td>Quick switch (빠른 전환)</td><td><code>Ctrl + Alt + `</code></td><td>Jumps to the other PC (with 3 or more PCs, in the order of the <strong>연결할 PC</strong> table), at the spot you last left it, with a short ripple there. A ripple on the sub PC briefly shows on the broadcast too</td></tr>
+<tr><td>Change transfer speed (전송 속도 바꾸기)</td><td>None</td><td>Switches file transfers between the normal and fast speed, on every PC</td></tr>
+<tr><td>Per-PC shortcut (바로 가기)</td><td>None</td><td>Jumps straight to that PC. Set in each row of the <strong>연결할 PC</strong> table</td></tr>
 </tbody></table>
 <ul>
 <li><p><strong>Changing a key</strong>: click a hotkey box in settings. It changes color and shows "새 키를 누르세요" (press a new key). Current hotkeys don't fire meanwhile, so just press the key you want (Esc: cancel).</p></li>
 <li><p><strong>Not using one</strong>: empty the box (<strong>[지우기]</strong> (clear) button, or click it and press Backspace). The feature is off and the key isn't intercepted.</p></li>
-<li><p>Locking on the gaming PC stops this program from watching the keyboard and mouse at all, so games aren't affected.</p></li>
-<li><p>Locking on the streaming PC keeps the cursor on its monitors. It then follows <strong>the streaming PC's Windows display arrangement</strong>, so you can move between streaming monitors even if a gaming monitor sits between them on your desk.</p></li>
-<li><p>While you drag on the streaming PC (a mouse button held), the cursor also follows the streaming PC's Windows display arrangement, so you can drag a window straight between streaming monitors. Releasing the button goes back to the desk layout.</p></li>
+<li><p>Locking on the main PC stops this program from watching the keyboard and mouse at all, so games aren't affected.</p></li>
+<li><p>Locking on the sub PC keeps the cursor on its monitors. It then follows <strong>the sub PC's Windows display arrangement</strong>, so you can move between sub PC monitors even if a main PC monitor sits between them on your desk.</p></li>
+<li><p>While you drag on the sub PC (a mouse button held), the cursor also follows the sub PC's Windows display arrangement, so you can drag a window straight between sub PC monitors. Releasing the button goes back to the desk layout.</p></li>
 <li><p>While not connected, the program doesn't touch any key or mouse input, hotkeys included. Other programs using the same keys keep working.</p></li>
 </ul>
 <h3>Stream Deck plugin</h3>
-<p>On the PC your Stream Deck is connected to (usually the streaming PC), turn on <strong>스트림덱 플러그인 설치</strong> (Install Stream Deck plugin) in the settings window and save. Monitor Bridge installs a plugin into the Stream Deck app, so no hotkey has to be set up.</p>
+<p>On the PC your Stream Deck is connected to (usually the sub PC), turn on <strong>스트림덱 플러그인 설치</strong> (Install Stream Deck plugin) in the settings window and save. Monitor Bridge installs a plugin into the Stream Deck app, so no hotkey has to be set up.</p>
 <ul>
 <li><p><strong>The Stream Deck app restarts</strong>: when you turn it on or off and save, the Stream Deck app closes for a moment and starts again so the plugin can change. Finish any edits in the Stream Deck app first.</p></li>
-<li><p>In the Stream Deck app's action list, drag <strong>가두기</strong> (lock) and <strong>빠른 전환</strong> (quick switch) from the <strong>Monitor Bridge</strong> category onto keys. Pressing them works exactly like pressing the hotkeys on the gaming PC.</p></li>
+<li><p>In the Stream Deck app's action list, drag <strong>가두기</strong> (lock), <strong>빠른 전환</strong> (quick switch), <strong>PC로 이동</strong> (go to PC) and <strong>전송 속도</strong> (transfer speed) from the <strong>Monitor Bridge</strong> category onto keys. Lock and quick switch work exactly like pressing the hotkeys on the main PC.</p></li>
+<li><p><strong>PC로 이동</strong> jumps to the PC chosen in the key's settings. <strong>전송 속도</strong> switches between normal and fast. Both are new in 0.9.0.</p></li>
 <li><p>The <strong>lock</strong> key has two states: "풀림" (unlocked) and "가둠" (locked, orange padlock). Locking on either PC shows "가둠".</p></li>
-<li><p>The <strong>quick switch</strong> key has two states for the PC the mouse is on: "게임컴" (gaming PC) and "송출컴" (streaming PC). While the cursor is locked, an orange padlock appears at the bottom right of its image.</p></li>
+<li><p>The <strong>quick switch</strong> key has two states, on the main PC and on a sub PC, and shows the name of the PC the mouse is on. While the cursor is locked, an orange padlock appears at the bottom right of its image.</p></li>
 <li><p><strong>Changing each state's image and name</strong>: select the key in the Stream Deck app and states 1 and 2 appear in the settings below. You can set an image and title for each state.</p></li>
 <li><p><strong>Note</strong>: if you set your own image for a state, that key no longer shows the quick switch key's padlock or the grey picture while disconnected. Stream Deck does not let plugins draw over an image the user chose. Going back to the original image brings them back.</p></li>
-<li><p>Both keys turn grey while Monitor Bridge is not running or the two PCs are not connected.</p></li>
-<li><p>Changing the hotkeys on the gaming PC needs no change on the Stream Deck.</p></li>
+<li><p>All keys turn grey while Monitor Bridge is not running or the two PCs are not connected.</p></li>
+<li><p>Changing the hotkeys on the main PC needs no change on the Stream Deck.</p></li>
 <li><p>Turning it off and saving removes only this plugin. Other plugins and Stream Deck settings stay as they are.</p></li>
 <li><p>After you update Monitor Bridge, its first start updates the plugin to the same version, and the Stream Deck app restarts once then too.</p></li>
-<li><p>The lock state and mouse position on the keys need version 0.5.0 or later on both PCs. With an older gaming PC the keys still work but always show "lock off, gaming PC".</p></li>
+<li><p>The lock state and mouse position on the keys need version 0.5.0 or later on both PCs. With an older main PC the keys still work but always show "lock off, main PC".</p></li>
 </ul>
 <h3>Using the hotkeys from a Stream Deck</h3>
-<p>You can also use hotkeys instead of the plugin. Pressing the lock or quick-switch key from a Stream Deck connected to the streaming PC (or the streaming PC's keyboard) works exactly like pressing it on the gaming PC. Put the same key as in the gaming PC's settings into a Stream Deck <strong>Hotkey</strong> action.</p>
+<p>You can also use hotkeys instead of the plugin. Pressing the lock or quick-switch key from a Stream Deck connected to the sub PC (or the sub PC's keyboard) works exactly like pressing it on the main PC. Put the same key as in the main PC's settings into a Stream Deck <strong>Hotkey</strong> action.</p>
 <ul>
 <li><p><strong>When assigning the key</strong>: while Monitor Bridge runs it intercepts this key, so the Stream Deck hotkey box doesn't register it.</p></li>
-<li><p>To assign it, <strong>exit</strong> Monitor Bridge from the streaming PC's tray for a moment, then type the key with a keyboard plugged into the streaming PC or the On-Screen Keyboard (search "On-Screen Keyboard" in the Start menu). Start Monitor Bridge again afterwards.</p></li>
-<li><p>If you change a hotkey in the gaming PC's settings, change the Stream Deck key too.</p></li>
+<li><p>To assign it, <strong>exit</strong> Monitor Bridge from the sub PC's tray for a moment, then type the key with a keyboard plugged into the sub PC or the On-Screen Keyboard (search "On-Screen Keyboard" in the Start menu). Start Monitor Bridge again afterwards.</p></li>
+<li><p>If you change a hotkey in the main PC's settings, change the Stream Deck key too.</p></li>
 </ul>
 </section>
 <section><h2>Moving files</h2>
@@ -107,11 +125,13 @@
 <li><p>When done, a "다 받았어요" (received) notice appears; click it to open the folder.</p></li>
 </ol>
 <ul>
+<li><p><strong>List of copied files</strong>: the progress window and the <strong>파일</strong> (files) tab in settings show what will be sent. <strong>빼기</strong> (take out) removes an item from this transfer only, on every PC's list. The original file stays. Items cannot be taken out during a transfer.</p></li>
 <li><p>Normal Ctrl+V pasting is untouched.</p></li>
 <li><p>Existing names are never overwritten; the copy is saved as <code>name (2)</code>.</p></li>
 <li><p><strong>Cancel</strong>: click <strong>[전송 취소]</strong> in the progress window or <strong>파일 전송 취소</strong> in the tray menu. Either PC stops both sides. Partly received files are deleted automatically; <strong>the sender's original files are never deleted or changed.</strong></p></li>
 <li><p><strong>Copy limit</strong>: 500MB by default, up to 100,000MB. You can send <strong>up to the smaller of the two PCs' limits.</strong> When they differ, settings show a red warning and the tray menu shows both limits.</p></li>
-<li><p><strong>Transfer speed</strong>: files are sent at up to <strong>30MB/s</strong> by default. A file filling the network cable can push back the streaming PC's broadcast upload and drop the stream. Change it in <strong>파일 전송 속도</strong> (file transfer speed) in settings (up to 1,000MB/s); <strong>0 means no limit</strong>. The <strong>smaller of the two PCs' values</strong> is used (0 counts as the largest, since it means no limit), and a change saved mid-transfer applies right away.</p></li>
+<li><p><strong>Transfer speed</strong>: files are sent at up to <strong>30MB/s</strong> by default. A file filling the network cable can push back the sub PC's broadcast upload and drop the stream. Change it in <strong>기본 속도</strong> (normal speed) on the <strong>파일</strong> tab in settings (up to 1,000MB/s); <strong>0 means no limit</strong>. The <strong>smaller of the two PCs' values</strong> is used (0 counts as the largest, since it means no limit), and a change saved mid-transfer applies right away.</p></li>
+<li><p><strong>Fast transfer</strong>: set a separate <strong>빠른 전송 속도</strong> (fast speed; 0 by default, no limit) and switch to it from the progress window, tray menu, hotkey or Stream Deck key. Handy for big files after a stream. Both speeds and the current mode apply to every PC, and Monitor Bridge always starts at the normal speed.</p></li>
 </ul>
 <h3>Speed guide</h3>
 <ul>
@@ -129,28 +149,31 @@
 </section>
 <section><h2>Settings</h2>
 <table><thead><tr><th>Item</th><th>Default</th><th>Meaning</th></tr></thead><tbody>
-<tr><td>이 PC는 (This PC is)</td><td></td><td>게임컴 (gaming PC, has the keyboard and mouse) or 송출컴 (streaming PC)</td></tr>
-<tr><td>송출컴 IP (streaming PC IP)</td><td></td><td>Gaming PC only. The IP shown in the streaming PC's settings</td></tr>
-<tr><td>비밀번호 (password)</td><td></td><td>Same on both PCs. Used to encrypt the connection. Tick <strong>보기</strong> (show) next to it to see the text</td></tr>
-<tr><td>향상된 보안 모드 (enhanced security mode)</td><td>Off</td><td>Both PCs must have it on to connect. Stores the password encrypted and requires 8+ characters. The streaming PC blocks an address for 3 minutes after 5 wrong passwords</td></tr>
-<tr><td>이 PC 커서 숨기기 (hide this PC's cursor)</td><td>On</td><td>Streaming PC only. Off = never hide the streaming PC's cursor. Even when on, moving the streaming PC's own mouse shows it right away</td></tr>
-<tr><td>Lock key / quick-switch key</td><td><code>Scroll Lock</code> / <code>Ctrl+Alt+`</code></td><td>Gaming PC only. Leave empty to turn the feature off</td></tr>
-<tr><td>Start locked</td><td>Off</td><td>Gaming PC only. When on, the cursor lock turns on as soon as Monitor Bridge starts (auto start too). Saving settings does not lock it</td></tr>
+<tr><td>이 PC는 (This PC is)</td><td></td><td>메인컴 (main PC, has the keyboard and mouse) or 서브컴퓨터 (sub PC)</td></tr>
+<tr><td>이 PC 이름 (this PC's name)</td><td>메인컴 / 서브컴퓨터</td><td>The name shown in the connection picture and on the other PCs</td></tr>
+<tr><td>연결할 PC (PCs to connect)</td><td></td><td>Main PC only. Each sub PC's name, address (the IP shown in its settings) and shortcut key. Two or more is experimental</td></tr>
+<tr><td>포트 / 파일 전송 포트 (port / file transfer port)</td><td>24850 / automatic (24851)</td><td>The file transfer port is for files sent directly between sub PCs. If you change it, enter the same number on every sub PC</td></tr>
+<tr><td>비밀번호 (password)</td><td></td><td>Same on every PC. Used to encrypt the connection. Tick <strong>보기</strong> (show) next to it to see the text</td></tr>
+<tr><td>향상된 보안 모드 (enhanced security mode)</td><td>Off</td><td>Every PC must have it on to connect. Stores the password encrypted and requires 8+ characters. The sub PC blocks an address for 3 minutes after 5 wrong passwords</td></tr>
+<tr><td>이 PC 커서 숨기기 (hide this PC's cursor)</td><td>On</td><td>Sub PC only. Off = never hide the sub PC's cursor. Even when on, moving the sub PC's own mouse shows it right away</td></tr>
+<tr><td>Lock key / quick-switch key</td><td><code>Scroll Lock</code> / <code>Ctrl+Alt+`</code></td><td>Main PC only. Leave empty to turn the feature off</td></tr>
+<tr><td>Start locked</td><td>Off</td><td>Main PC only. When on, the cursor lock turns on as soon as Monitor Bridge starts (auto start too). Saving settings does not lock it</td></tr>
 <tr><td>File copy limit</td><td>500MB</td><td>Up to 100,000MB. The smaller of the two PCs applies</td></tr>
-<tr><td>파일 전송 속도 (file transfer speed)</td><td>30MB/s</td><td>Up to 1,000. 0 = no limit. The smaller of the two PCs applies. <strong>속도 기준 보기</strong> (show speed guide) opens the guide</td></tr>
-<tr><td>Install Stream Deck plugin</td><td>Off</td><td>Installs the lock and quick-switch keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment</td></tr>
-<tr><td>Auto start</td><td></td><td>Starts at Windows sign-in. Streaming PC as administrator</td></tr>
-<tr><td>사용자 계정 컨트롤 창도 게임컴에서 조작 (control UAC prompts from the gaming PC)</td><td>Off</td><td>Streaming PC only. Lets the gaming PC's mouse and keyboard click admin prompts (UAC) on the streaming PC. See <strong>Controlling UAC prompts</strong> below</td></tr>
+<tr><td>기본 속도 / 빠른 전송 속도 (normal / fast speed)</td><td>30MB/s / 0</td><td>Up to 1,000. 0 = no limit. A change on any PC applies to every PC. <strong>속도 기준 보기</strong> (show speed guide) opens the guide</td></tr>
+<tr><td>Install Stream Deck plugin</td><td>Off</td><td>Installs the Monitor Bridge keys into the Stream Deck app. Turning it on or off and saving restarts the Stream Deck app for a moment</td></tr>
+<tr><td>Auto start</td><td></td><td>Starts at Windows sign-in. Sub PC as administrator</td></tr>
+<tr><td>사용자 계정 컨트롤 창도 메인컴에서 조작 (control UAC prompts from the main PC)</td><td>Off</td><td>Sub PC only. Lets the main PC's mouse and keyboard click admin prompts (UAC) on the sub PC. See <strong>Controlling UAC prompts</strong> below</td></tr>
 <tr><td>테마 (theme)</td><td>어둡게 (dark)</td><td>Colors of the settings window and the small windows: 어둡게 (dark), 밝게 (light), 윈도우 따라 (follow Windows' app mode)</td></tr>
-<tr><td>모니터 배치 (monitor layout)</td><td></td><td>Gaming PC only. Match your desk</td></tr>
+<tr><td>마우스 경계 보정 (edge assist)</td><td>On</td><td>Main PC only (<strong>모니터 배치</strong> tab). The cursor also crosses where a monitor sticks out or a gap is left</td></tr>
+<tr><td>모니터 배치 (monitor layout)</td><td></td><td>Main PC only. Match your desk</td></tr>
 </tbody></table>
-<p>The connection uses TCP port <code>24850</code>. The <strong>종료</strong> (exit) button at the bottom left of the settings window closes Monitor Bridge without saving.</p>
+<p>The connection uses TCP port <code>24850</code>. <strong>네트워크에서 찾기</strong> uses UDP <code>24850</code>, and files between sub PCs use TCP <code>24851</code>. The <strong>종료</strong> (exit) button at the bottom left of the settings window closes Monitor Bridge without saving.</p>
 <h3>Controlling UAC prompts</h3>
 <p>Windows protects the admin prompt, so even a program running as administrator cannot send input to it. With this setting on, a small helper running as SYSTEM types the input instead, only while a prompt is open.</p>
 <ul>
-<li><p>Turning it on registers the service <code>MonitorBridgeUac</code> and puts the helper in <code>C:\Program Files\Monitor Bridge</code>. The helper runs only while Monitor Bridge runs as administrator on the streaming PC, and it stops when Monitor Bridge stops.</p></li>
-<li><p>If Monitor Bridge is not running as administrator, an admin prompt appears once when you turn it on. The gaming PC cannot click that one yet: click <strong>Yes</strong> with a mouse plugged into the streaming PC.</p></li>
-<li><p><strong>Caution:</strong> with it on, whoever uses the gaming PC can click <strong>Yes</strong> on the streaming PC's admin prompts. Leave it off if you share the gaming PC.</p></li>
+<li><p>Turning it on registers the service <code>MonitorBridgeUac</code> and puts the helper in <code>C:\Program Files\Monitor Bridge</code>. The helper runs only while Monitor Bridge runs as administrator on the sub PC, and it stops when Monitor Bridge stops.</p></li>
+<li><p>If Monitor Bridge is not running as administrator, an admin prompt appears once when you turn it on. The main PC cannot click that one yet: click <strong>Yes</strong> with a mouse plugged into the sub PC.</p></li>
+<li><p><strong>Caution:</strong> with it on, whoever uses the main PC can click <strong>Yes</strong> on the sub PC's admin prompts. Leave it off if you share the main PC.</p></li>
 <li><p><strong>Turn this setting off before you delete Monitor Bridge.</strong> Turning it off removes the service and the helper file.</p></li>
 </ul>
 </section>
@@ -163,29 +186,32 @@
 <tr><td><code>버전 · 한도 · 속도</code> line</td><td>This PC's Monitor Bridge version, file copy limit and transfer speed. When the two PCs differ, it splits into lines with both values</td></tr>
 <tr><td>권한: 관리자 아님 (not admin) line / 관리자 권한으로 다시 켜기 (restart as admin)</td><td>Shown only without admin rights. Click it, choose "Yes" in the Windows prompt, and Monitor Bridge restarts as admin</td></tr>
 <tr><td>파일 전송 보기 / 파일 전송 취소</td><td>Open the progress window / stop the transfer</td></tr>
+<tr><td>빠른 전송 켜기 / 끄기</td><td>Switch file transfers to the fast speed / back to normal</td></tr>
 <tr><td>설정 / 종료</td><td>Open settings / exit Monitor Bridge</td></tr>
 </tbody></table>
 <p>The menu closes when you click outside it or switch to another window. Double-clicking the tray icon opens settings directly.</p>
 </section>
 <section><h2>Troubleshooting</h2>
 <table><thead><tr><th>Symptom</th><th>Cause</th><th>What to do</th></tr></thead><tbody>
-<tr><td>Won't connect (grey icon)</td><td>Program not running on the streaming PC, firewall, IP changed</td><td>Check it runs on the streaming PC → allow MonitorBridge under "Windows Defender Firewall → Allow an app" (or open TCP 24850) → recheck the streaming PC's IP (reserve it in your router)</td></tr>
+<tr><td>Won't connect (grey icon)</td><td>Program not running on the sub PC, firewall, IP changed</td><td>Check it runs on the sub PC → allow MonitorBridge under "Windows Defender Firewall → Allow an app" (or open TCP 24850) → recheck the sub PC's IP (reserve it in your router)</td></tr>
 <tr><td>"비밀번호가 달라서 연결하지 못했어요" (password mismatch)</td><td>Passwords differ</td><td>Enter the same password on both PCs</td></tr>
 <tr><td>"두 PC의 Monitor Bridge 버전이 달라요" (versions differ)</td><td>Only one PC was updated</td><td>Keyboard and mouse keep working. Put both PCs on the same version</td></tr>
-<tr><td>Can't use the streaming PC's sign-in screen</td><td>The program starts after sign-in</td><td>Turn on auto sign-in on the streaming PC, or plug in a keyboard just to sign in</td></tr>
-<tr><td>Installer/uninstaller windows or programs like OBS ignore input</td><td>That program runs as administrator but Monitor Bridge on the streaming PC does not (for example, started by double-clicking the exe). A notice appears at start and settings show a red note</td><td>Turn on <strong>관리자 권한으로 자동 실행</strong> on the streaming PC and restart the PC, or right-click the exe → <strong>Run as administrator</strong></td></tr>
-<tr><td>Lock/quick-switch keys and cursor moves do nothing in a game (only after Alt+Tab)</td><td>Monitor Bridge on the gaming PC runs without admin rights. A notice appears at start and the tray menu and settings show it</td><td>Click <strong>관리자 권한으로 다시 켜기</strong> (restart as admin) in the notice, tray menu or settings. To do it every time, turn on auto start</td></tr>
-<tr><td>No cursor on the stream PC when no mouse is plugged into it (control still works)</td><td>Windows draws no cursor while no mouse is connected</td><td>From 0.6.0 Monitor Bridge on the stream PC turns on Windows <strong>Mouse Keys</strong> then, so the cursor shows. It is turned back off when a mouse is plugged in again or the app exits. With Num Lock on, the numpad still types numbers</td></tr>
+<tr><td>Can't use the sub PC's sign-in screen</td><td>The program starts after sign-in</td><td>Turn on auto sign-in on the sub PC, or plug in a keyboard just to sign in</td></tr>
+<tr><td>Installer/uninstaller windows or programs like OBS ignore input</td><td>That program runs as administrator but Monitor Bridge on the sub PC does not (for example, started by double-clicking the exe). A notice appears at start and settings show a red note</td><td>Turn on <strong>관리자 권한으로 자동 실행</strong> on the sub PC and restart the PC, or right-click the exe → <strong>Run as administrator</strong></td></tr>
+<tr><td>Lock/quick-switch keys and cursor moves do nothing in a game (only after Alt+Tab)</td><td>Monitor Bridge on the main PC runs without admin rights. A notice appears at start and the tray menu and settings show it</td><td>Click <strong>관리자 권한으로 다시 켜기</strong> (restart as admin) in the notice, tray menu or settings. To do it every time, turn on auto start</td></tr>
+<tr><td>No cursor on the sub PC when no mouse is plugged into it (control still works)</td><td>Windows draws no cursor while no mouse is connected</td><td>From 0.6.0 Monitor Bridge on the sub PC turns on Windows <strong>Mouse Keys</strong> then, so the cursor shows. It is turned back off when a mouse is plugged in again or the app exits. With Num Lock on, the numpad still types numbers</td></tr>
 <tr><td>After updating, Windows still starts the old version</td><td>Auto start runs the exe in the old folder (each version unzips to a differently named folder)</td><td>From 0.6.1 starting the new exe moves auto start to it. Without admin rights a notice appears; press <strong>저장</strong> (save) in settings to move it</td></tr>
+<tr><td>"두 PC가 직접 연결되지 않아요" (the two PCs cannot connect directly)</td><td>A firewall blocks files between sub PCs</td><td>Allow MonitorBridge in the firewall on both sub PCs (or open TCP 24851)</td></tr>
+<tr><td>The cursor does not cross to the next monitor</td><td>The two monitors are only diagonal, or edge assist is off</td><td>In <strong>모니터 배치</strong>, move them so that their sides, or top and bottom, face each other at least partly, and turn on <strong>마우스 경계 보정</strong></td></tr>
 <tr><td>Right-click item missing</td><td>Windows 11's new menu, or the program never ran</td><td><strong>Show more options</strong> or Shift+right-click; run Monitor Bridge once</td></tr>
 <tr><td>"Monitor Bridge가 실행 중이 아니에요" (not running)</td><td>Off on that PC</td><td>Start it on that PC first</td></tr>
 <tr><td>File copy fails</td><td>Over the limit, not enough free space</td><td>Check both limits. Files are first written to a hidden folder (<code>.MonitorBridge-받는중</code>) inside the target folder, so that drive needs the space</td></tr>
 <tr><td>Received files couldn't be moved into the folder</td><td>Antivirus etc. holds the file</td><td>Nothing is deleted; the files stay in the hidden folder named in the notice</td></tr>
-<tr><td>Streaming PC cursor is invisible</td><td>Normal while connected</td><td>Move the streaming PC's own mouse and it shows right away; it also shows when the gaming PC's cursor moves over. To stop hiding it, turn off <strong>이 PC 커서 숨기기</strong> in the settings</td></tr>
+<tr><td>Sub PC cursor is invisible</td><td>Normal while connected</td><td>Move the sub PC's own mouse and it shows right away; it also shows when the main PC's cursor moves over. To stop hiding it, turn off <strong>이 PC 커서 숨기기</strong> in the settings</td></tr>
 <tr><td>"향상된 보안 모드를 켜 주세요" (turn on enhanced security mode)</td><td>Only one PC has enhanced security mode on</td><td>Turn it on, or off, on both PCs</td></tr>
 <tr><td>"비밀번호가 5번 틀려서 3분 동안 연결을 막았어요" (blocked for 3 minutes)</td><td>Wrong password 5 times in enhanced security mode</td><td>Make the passwords match, then wait 3 minutes</td></tr>
 <tr><td>"저장된 비밀번호를 이 PC에서 열 수 없어요" (saved password can't be opened)</td><td>A config saved in enhanced security mode was moved from another PC or Windows account</td><td>Enter the password again in the settings</td></tr>
-<tr><td>The mouse freezes when an admin prompt (UAC) opens on the streaming PC</td><td>Windows protects that prompt, so input does not reach it even when Monitor Bridge runs as administrator</td><td>Turn on <strong>사용자 계정 컨트롤 창도 게임컴에서 조작</strong> on the streaming PC. Monitor Bridge there must run as administrator</td></tr>
+<tr><td>The mouse freezes when an admin prompt (UAC) opens on the sub PC</td><td>Windows protects that prompt, so input does not reach it even when Monitor Bridge runs as administrator</td><td>Turn on <strong>사용자 계정 컨트롤 창도 메인컴에서 조작</strong> on the sub PC. Monitor Bridge there must run as administrator</td></tr>
 <tr><td>Keys act stuck after Ctrl+Alt+Del</td><td>Key releases can't be seen on that screen</td><td>Press and release Ctrl and Alt once</td></tr>
 </tbody></table>
 <p>If something goes wrong, check <code>%AppData%\MonitorBridge\log.txt</code>. Settings are saved in <code>config.json</code> in the same folder.</p>
@@ -193,8 +219,8 @@
 <section><h2>Not supported</h2>
 <ul>
 <li><p>The Ctrl+Alt+Del screen, the sign-in screen, the lock screen (UAC prompts work once you turn on the setting)</p></li>
-<li><p>Gaming while the cursor is on the streaming PC (game on the gaming PC with the lock key on)</p></li>
-<li><p>Three or more PCs</p></li>
+<li><p>Gaming while the cursor is on the sub PC (game on the main PC with the lock key on)</p></li>
+<li><p>Five or more PCs (up to 3 sub PCs; 2 or more is experimental)</p></li>
 <li><p>Connecting outside the same router (LAN)</p></li>
 </ul>
 </section>
@@ -202,9 +228,9 @@
 <ol>
 <li><p>Exit Monitor Bridge from the tray on both PCs.</p></li>
 <li><p>Overwrite <code>MonitorBridge.exe</code> on both PCs with the new file, in the same place, so the firewall rule and auto start stay. If you unzip it to another folder instead, from 0.6.1 the new exe moves auto start to itself when it starts (without admin rights a notice appears; press save in settings).</p></li>
-<li><p>Start it again, streaming PC first, then gaming PC.</p></li>
+<li><p>Start it again, sub PC first, then main PC.</p></li>
 </ol>
-<p>Updating from 0.7.0 to 0.8.0 keeps your settings (password, monitor layout, hotkeys), auto start, the right-click menu and the Stream Deck plugin. Mixing 0.7.0 and 0.8.0 still gives you keyboard and mouse, copy and paste, and file moving.</p>
+<p>Updating from 0.8.0 to 0.9.0 keeps your settings (password, monitor layout, hotkeys), auto start, the right-click menu and the Stream Deck plugin. Mixing 0.8.0 and 0.9.0 still gives you keyboard and mouse, copy and paste, and file moving with the main PC. The list of copied files and the shared transfer speed need 0.9.0 on every PC.</p>
 <p>Different versions keep the keyboard and mouse connected, but some new features may not work, so keep both PCs on the same version.</p>
 </section>
 <section><h2>Notices</h2>
